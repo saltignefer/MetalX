@@ -379,8 +379,8 @@ From a copy you legally own and dumped yourself. We cannot help obtain game file
 
 ## Contributing
 
-Contributions from people **and AI coding agents** are welcome.
-- Read `docs/architecture.md` and `docs/asset-policy.md` before contributing.
+Contributions from people **and AI coding agents** are welcome. Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full workflow, verification gates, performance-measurement standards, and open areas (including [docs/standalone-macos-launcher.md](docs/standalone-macos-launcher.md)).
+- Read [docs/architecture.md](docs/architecture.md) and [docs/asset-policy.md](docs/asset-policy.md) before contributing.
 - Never commit anything from the game. Run `cargo xtask install-hooks` so `cargo xtask policy` and the `ast-grep` gate run on every commit.
 - Include exact verification commands and output in your PR.
 
