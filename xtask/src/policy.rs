@@ -14,7 +14,7 @@ const MAX_FILE_SIZE: usize = 512 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "metal", "ps1", "cmd", "sh",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "svg", "hlsl", "hlsli", "metal", "ps1", "cmd", "sh",
     // The Metal unixlib (native/victorymetal) and macOS helpers: our C,
     // Objective-C, and Objective-C++ sources, dxmt's/Wine's LGPL ones, and build scripts.
     "c", "h", "m", "mm", "py",

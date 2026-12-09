@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 220" width="940" height="220" role="img" aria-label="MetalX Roadmap and Milestone Status">
+  <rect x="1" y="1" width="938" height="218" rx="18" fill="#0E0B1A" stroke="#2D264A" stroke-width="1.5"/>
+  <rect x="28" y="1.5" width="884" height="3" rx="1.5" fill="#22C55E" fill-opacity="0.75"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18.5" font-weight="700">Project Roadmap &amp; Status</text>
+  <text x="908" y="40" text-anchor="end" fill="#86EFAC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" font-weight="600">5 of 7 milestones complete · P4 active</text>
+
+  <!-- Track background -->
+  <rect x="74" y="88" width="796" height="6" rx="3" fill="#231D3B"/>
+  <!-- Completed track through P3 (x=74..614) -->
+  <rect x="74" y="88" width="540" height="6" rx="3" fill="#22C55E"/>
+  <!-- In-progress segment to P4 (x=614..746) -->
+  <rect x="614" y="88" width="132" height="6" rx="3" fill="#9333EA"/>
+
+  <!-- 7 Milestone nodes: x = 74, 209, 344, 479, 614, 746, 868 -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" text-anchor="middle">
+    <!-- P0 -->
+    <circle cx="74" cy="91" r="15" fill="#16A34A" stroke="#86EFAC" stroke-width="2"/>
+    <polygon points="67,91.2 69.2,89 72.2,92 79.4,84.8 81.6,87 72.2,96.4" fill="#FFFFFF"/>
+    <text x="74" y="130" fill="#F8FAFC" font-size="12.5" font-weight="700">P0 · Bridge</text>
+    <text x="74" y="147" fill="#94A3B8" font-size="10.5">Zero-copy UMA</text>
+    <text x="74" y="162" fill="#94A3B8" font-size="10.5">victorymetal</text>
+
+    <!-- P1 -->
+    <circle cx="209" cy="91" r="15" fill="#16A34A" stroke="#86EFAC" stroke-width="2"/>
+    <polygon points="202,91.2 204.2,89 207.2,92 214.4,84.8 216.6,87 207.2,96.4" fill="#FFFFFF"/>
+    <text x="209" y="130" fill="#F8FAFC" font-size="12.5" font-weight="700">P1 · Compute</text>
+    <text x="209" y="147" fill="#94A3B8" font-size="10.5">MSC in-process</text>
+    <text x="209" y="162" fill="#94A3B8" font-size="10.5">GPU detiling</text>
+
+    <!-- Stability -->
+    <circle cx="344" cy="91" r="15" fill="#16A34A" stroke="#86EFAC" stroke-width="2"/>
+    <polygon points="337,91.2 339.2,89 342.2,92 349.4,84.8 351.6,87 342.2,96.4" fill="#FFFFFF"/>
+    <text x="344" y="130" fill="#F8FAFC" font-size="12.5" font-weight="700">Stability</text>
+    <text x="344" y="147" fill="#94A3B8" font-size="10.5">Rosetta AVX fix</text>
+    <text x="344" y="162" fill="#94A3B8" font-size="10.5">0 GPU faults</text>
+
+    <!-- P2 -->
+    <circle cx="479" cy="91" r="15" fill="#16A34A" stroke="#86EFAC" stroke-width="2"/>
+    <polygon points="472,91.2 474.2,89 477.2,92 484.4,84.8 486.6,87 477.2,96.4" fill="#FFFFFF"/>
+    <text x="479" y="130" fill="#F8FAFC" font-size="12.5" font-weight="700">P2 · Full 3D</text>
+    <text x="479" y="147" fill="#94A3B8" font-size="10.5">VS/PS/Mesh</text>
+    <text x="479" y="162" fill="#94A3B8" font-size="10.5">Native present</text>
+
+    <!-- P3 -->
+    <circle cx="614" cy="91" r="15" fill="#16A34A" stroke="#86EFAC" stroke-width="2"/>
+    <polygon points="607,91.2 609.2,89 612.2,92 619.4,84.8 621.6,87 612.2,96.4" fill="#FFFFFF"/>
+    <text x="614" y="130" fill="#F8FAFC" font-size="12.5" font-weight="700">P3 · RT &amp; FX</text>
+    <text x="614" y="147" fill="#94A3B8" font-size="10.5">Native RT · FG</text>
+    <text x="614" y="162" fill="#94A3B8" font-size="10.5">GUI Launcher</text>
+
+    <!-- P4 (Active) -->
+    <circle cx="746" cy="91" r="19" fill="#7C3AED" fill-opacity="0.3" stroke="#C084FC" stroke-width="1.5"/>
+    <circle cx="746" cy="91" r="12" fill="#9333EA" stroke="#E9D5FF" stroke-width="2"/>
+    <circle cx="746" cy="91" r="4" fill="#FFFFFF"/>
+    <text x="746" y="62" fill="#E9D5FF" font-size="10" font-weight="700">IN PROGRESS</text>
+    <text x="746" y="130" fill="#E9D5FF" font-size="12.5" font-weight="700">P4 · 30+ FPS</text>
+    <text x="746" y="147" fill="#CBD5E1" font-size="10.5">Series S ≤33 ms</text>
+    <text x="746" y="162" fill="#CBD5E1" font-size="10.5">Faster SX RT</text>
+
+    <!-- Later -->
+    <circle cx="868" cy="91" r="14" fill="#1E1935" stroke="#475569" stroke-width="2"/>
+    <text x="868" y="130" fill="#94A3B8" font-size="12.5" font-weight="700">Next</text>
+    <text x="868" y="147" fill="#64748B" font-size="10.5">ARM64 Wine</text>
+    <text x="868" y="162" fill="#64748B" font-size="10.5">+ FEX (no R2)</text>
+  </g>
+
+  <!-- Bottom note -->
+  <text x="470" y="199" text-anchor="middle" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11">
+    Binary PSO archive + splash gate (~254 ms warm hold)  ·  Z3 / TLA+ / loom &amp; ast-grep gates enforced in CI
+  </text>
+</svg>
