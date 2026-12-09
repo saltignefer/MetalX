@@ -29,25 +29,25 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 **MetalX 去掉了第二层转译**：渲染器直接调用 **Metal**，通过 `newBufferWithBytesNoCopy` + `MTLResidencySet` 将游戏内存**零拷贝**交给 GPU；着色器在进程内通过 **Apple Metal Shader Converter** 与 Direct MSL 路径编译并缓存到磁盘二进制 PSO 归档。
 
-**当前进展（2026 年 12 月）：** 原生 Metal 完整 3D 渲染（`VICTORY_METAL=render`）已端到端跑通，支持计算/图形/Mesh/间接绘制、零拷贝 GPU 纹理反平铺、MetalFX 时域/空间超分与帧生成（`VICTORY_METALFX_FG=1`）、原生硬件光追（`VICTORY_RT=native`）以及原生 macOS 图形启动器。在 Apple M3 Max（关闭帧生成）上，预热后的 Series S 配置达到 **15.9–16.1 FPS（轻场景最高 ~32 FPS）**，Series X 原生光追配置达到 **13.0–14.9 FPS**。目前仍处于活跃优化阶段，目标推进至稳定 30+ FPS。
+**当前进展（2026 年 12 月）：** 原生 Metal 完整 3D 渲染（`VICTORY_METAL=render`）已端到端跑通，支持计算/图形/Mesh/间接绘制、零拷贝 GPU 纹理反平铺、MetalFX 时域/空间超分与帧生成（`VICTORY_METALFX_FG=1`）、原生硬件光追（`VICTORY_RT=native`）以及原生 macOS 图形启动器。在 Apple M3 Max（关闭帧生成，0 冷 PSO 卡顿，0 GPU fault）上，Series S 配置达到 **18.0–18.9 FPS（轻场景最高 32.3 FPS）**，Series X 原生光追配置达到 **13.5–15.9 FPS（峰值 25.8 FPS）**；开启 MetalFX 帧生成后观感帧率最高可达约 2 倍。
 
 ---
 
 ## 实测性能与 FPS（Apple M3 Max）
 
-测试环境：**Apple M3 Max（macOS 15+）**，稳定 3D 窗口（300–360 帧，0 GPU fault，0 Swapouts，除注明外均关闭帧生成 `VICTORY_METALFX_FG=0`）：
+测试环境：**Apple M3 Max（macOS 15+）**，无卡顿稳定 3D 窗口（300–366 帧，0 GPU fault，0 Swapouts，`cold_pso_flag=0`，除注明外均关闭帧生成 `VICTORY_METALFX_FG=0`）：
 
-| 配置 / 路径 | 分辨率与特性 | 整体 3D FPS（p50 / 均值） | 帧时间（p50 / 均值） | 分场景 p50 | GPU 占用 |
+| 配置 / 路径 | 分辨率与特性 | 稳定 3D FPS（p50 / 均值） | 帧时间（p50 / 均值） | 峰值 / 分场景 p50 | GPU 占用 |
 | --- | --- | --- | --- | --- | --- |
 | **D3DMetal（旧两层路径）** | 拷贝+哈希模拟统一内存 | **~1–2 FPS** | ~500–1000 ms | — | 带宽受限 |
-| **启动、菜单与加载（2D）** | 原生 Metal / Wine | **20–30+ FPS** | 33–50 ms | — | — |
-| **原生 Metal — Xbox Series S（已预热，0 卡顿）** | `720p → 1080p` MetalFX Temporal，关光追，关插帧 | **15.9 FPS** p50 / **16.1 FPS** 均值 | `63 ms` / `62.3 ms` | 轻：**31.3 FPS** (`32 ms`)<br>中：**20.0 FPS** (`50 ms`)<br>重：**14.3 FPS** (`70 ms`) | `54.1 ms/f` |
-| **原生 Metal — Xbox Series S（基准）** | `720p → 1080p` MetalFX Temporal，关光追，关插帧 | **15.2 FPS** p50 / **13.5 FPS** 均值 | `66 ms` / `73.9 ms` | 轻：**32.3 FPS** (`31 ms`)<br>中：**22.2 FPS** (`45 ms`)<br>重：**13.7 FPS** (`73 ms`) | `55.2 ms/f` |
-| **原生 Metal — Xbox Series X（原生光追）** | `1440p`，原生 Metal 硬件光追（`VICTORY_RT=native`），关插帧，热 PSO 归档 | **13.5–14.9 FPS** p50 / **13.0 FPS** 均值 | `67–74 ms` / `76.9–77.1 ms` | 中：**16.7–20.0 FPS** (`50–60 ms`)<br>重：**11.8–13.2 FPS** (`76–85 ms`) | `59.8–66.9 ms/f` |
+| **启动、菜单与加载（2D）** | 原生 Metal / Wine | **30 FPS**（游戏锁帧） | ~33 ms | 可设 `VICTORY_FRAME_INTERVAL_MS=0` 解锁 | — |
+| **原生 Metal — Xbox Series S** | `720p → 1080p` MetalFX Temporal，关光追，关插帧，热 PSO（`r4k-ss-clean`） | **18.9 FPS** p50 / **18.0 FPS** 均值 | `53 ms` / `55.6 ms` | 轻：最高 **32.3 FPS** (`31 ms`)<br>中：**21.3–25.0 FPS** (`40–47 ms`)<br>重：**17.2–17.5 FPS** (`57–58 ms`) | `47.6 ms/f` |
+| **原生 Metal — Xbox Series X（原生光追）** | `1440p`，原生 Metal 硬件光追（`VICTORY_RT=native`），关插帧，热 PSO（`r4k-b0-qos-ab` / `r4k-sh1a-remat-ab`） | **14.9–15.9 FPS** p50 / **13.5–14.1 FPS** 均值 | `63–67 ms` / `70.8–74.2 ms` | 2 秒峰值：**25.8 FPS** (`38.8 ms`)<br>轻：**24.4 FPS** (`41 ms`)<br>中：**16.9 FPS** (`59 ms`)<br>重：**14.1 FPS** (`71 ms`) | `59.6 ms/f` |
 
-- **Series X 原生光追优化进展：** 通过 14 项默认开启的运行时/GPU 优化、Apple Silicon P 核 QoS 调度、二进制 PSO 归档预热（`held_ms ~253 ms`，0 冷 PSO 卡顿）与 PGO 构建，帧时间从 `100.7 ms` 均值 / `89.5 ms` p50（`9.9–11.2 FPS`）降至 `76.9–77.1 ms` 均值 / `67–74 ms` p50（`13.0–14.9 FPS`），画质零损失。
+- **Series S 突破（`r4k-ss-clean`）：** 热 PSO 归档下（`held_ms=254 ms`，0 冷 PSO 卡顿，0 Swapouts），GPU 占用降至 **`47.6 ms/帧`**，原生 3D 达到 **18.9 FPS** 中位数 / **18.0 FPS** 均值（中场景 21–25 FPS，轻场景最高 32.3 FPS）。
+- **Series X 原生光追优化进展：** 通过 14 项默认开启的运行时/GPU 优化、Apple Silicon P 核 QoS 调度、二进制 PSO 归档预热与 PGO 构建，帧时间从 `100.7 ms` 均值 / `89.5 ms` p50（`9.9–11.2 FPS`）降至 `70.8–74.2 ms` 均值 / `63–67 ms` p50（`13.5–15.9 FPS`，峰值 `25.8 FPS`），画质零损失。
 - **异步计算重叠：** 开启 `VICTORY_METAL_ASYNC_COMPUTE_QUEUE=1` 可实现最高 **46%** 的计算/渲染重叠（隐藏 `4.8 ms/帧` GPU 时间）。
-- **MetalFX 帧生成：** 开启 `VICTORY_METALFX_FG=1` 可调用 Apple 原生 `MTLFXFrameInterpolator` 与时域超分共享运动矢量，在真实帧之间插入生成帧以提升观感流畅度（会自动将 `VICTORY_METAL_MAX_IN_FLIGHT` 限制为 `1` 以保证平滑节奏）。
+- **MetalFX 帧生成：** 开启 `VICTORY_METALFX_FG=1` 可调用 Apple 原生 `MTLFXFrameInterpolator` 与时域超分共享运动矢量，在真实帧之间插入生成帧（Series S 上观感约 30–36+ FPS，会自动将 `VICTORY_METAL_MAX_IN_FLIGHT` 限制为 `1`）。
 
 ---
 

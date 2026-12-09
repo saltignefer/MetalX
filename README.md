@@ -29,27 +29,27 @@ Most attempts to run console games on a Mac stack translation layers: the game's
 
 Apple Silicon *has* unified memory, just like the console. **MetalX drops the second translation layer.** Its renderer talks to **Metal directly** and hands the game's own memory to the GPU **without copying** (`newBufferWithBytesNoCopy` + `MTLResidencySet`). Shaders compile through **Apple's Metal Shader Converter** (linked in-process) and a Direct MSL path, backed by on-disk binary PSO archives. The ceiling is set by the GPU and submission overhead, not by memcpy.
 
-**Where it stands (December 2026):** full native Metal 3D rendering (`VICTORY_METAL=render`) is working end-to-end — compute, graphics (VS/PS), mesh/amplification pipelines, indirect draws, zero-copy GPU texture detiling, MetalFX upscaling + Frame Generation, native Metal hardware ray tracing (BLAS/TLAS + lifted RT shaders), and a native macOS GUI launcher. On an Apple M3 Max (with Frame Generation off), 3D runs at **~15.9–16.1 FPS** on a warm Series S profile (**up to ~32 FPS** in light scenes) and **~13.0–14.9 FPS** on the Series X profile with native hardware ray tracing enabled. It is still experimental and actively being optimized toward steady 30+ FPS.
+**Where it stands (December 2026):** full native Metal 3D rendering (`VICTORY_METAL=render`) is working end-to-end — compute, graphics (VS/PS), mesh/amplification pipelines, indirect draws, zero-copy GPU texture detiling, MetalFX upscaling + Frame Generation, native Metal hardware ray tracing (BLAS/TLAS + lifted RT shaders), and a native macOS GUI launcher. On an Apple M3 Max (with Frame Generation off, zero cold-PSO hitches, zero GPU faults), 3D runs at **18.0–18.9 FPS sustained (up to 32.3 FPS in light scenes)** on Xbox Series S and **13.5–15.9 FPS sustained (up to 25.8 FPS peak)** on Xbox Series X with native hardware ray tracing enabled. Enabling MetalFX Frame Generation (`VICTORY_METALFX_FG=1`) interpolates presentation up to ~2× display rate (~30–36+ FPS perceived on Series S).
 
 ---
 
 ## Performance & FPS (Apple M3 Max)
 
-Measured on an **Apple M3 Max (macOS 15+)** in steady 3D gameplay/cutscene windows (`300–360` 3D frames, `0` GPU faults, `0` swapouts, `VICTORY_METALFX_FG=0` raw native frames unless noted):
+Measured on an **Apple M3 Max (macOS 15+)** across clean zero-hitch 3D runs (`300–366` 3D frames, `0` GPU faults, `0` swapouts, `cold_pso_flag=0`, `VICTORY_METALFX_FG=0` raw native frames unless noted):
 
-| Profile / Path | Resolution & Features | Overall 3D FPS (p50 / Mean) | Frame Time (p50 / Mean) | Scene Breakdown (p50) | GPU Busy |
+| Profile / Path | Resolution & Features | Sustained 3D FPS (p50 / Mean) | Frame Time (p50 / Mean) | Peak / Scene Breakdown (p50) | GPU Busy |
 | --- | --- | --- | --- | --- | --- |
 | **D3DMetal (legacy two-layer path)** | Copy + hash unified memory emulation | **~1–2 FPS** | ~500–1000 ms | — | Copy-bound |
-| **Boot, menus & loading (2D)** | Native Metal / Wine | **20–30+ FPS** | 33–50 ms | — | — |
-| **Native Metal — Xbox Series S (warm, 0 hitches)** | `720p → 1080p` MetalFX Temporal, RT off, FG off, `cold_pso_flag=0` | **15.9 FPS** p50 / **16.1 FPS** mean | `63 ms` p50 / `62.3 ms` mean | Light: **31.3 FPS** (`32 ms`)<br>Mid: **20.0 FPS** (`50 ms`)<br>Heavy: **14.3 FPS** (`70 ms`) | `54.1 ms/f` |
-| **Native Metal — Xbox Series S (baseline)** | `720p → 1080p` MetalFX Temporal, RT off, FG off | **15.2 FPS** p50 / **13.5 FPS** mean | `66 ms` p50 / `73.9 ms` mean | Light: **32.3 FPS** (`31 ms`)<br>Mid: **22.2 FPS** (`45 ms`)<br>Heavy: **13.7 FPS** (`73 ms`) | `55.2 ms/f` |
-| **Native Metal — Xbox Series X (Native RT)** | `1440p`, Native Metal Hardware RT (`VICTORY_RT=native`), FG off, warm PSO archive (`cold_pso_flag=0`) | **13.5–14.9 FPS** p50 / **13.0 FPS** mean | `67–74 ms` p50 / `76.9–77.1 ms` mean | Mid: **16.7–20.0 FPS** (`50–60 ms`)<br>Heavy: **11.8–13.2 FPS** (`76–85 ms`) | `59.8–66.9 ms/f` |
+| **Boot, menus & loading (2D)** | Native Metal / Wine | **30 FPS** *(title cap)* | ~33 ms | Unlockable via `VICTORY_FRAME_INTERVAL_MS=0` | — |
+| **Native Metal — Xbox Series S** | `720p → 1080p` MetalFX Temporal, RT off, FG off, warm PSO (`r4k-ss-clean`) | **18.9 FPS** p50 / **18.0 FPS** mean | `53 ms` p50 / `55.6 ms` mean | Light: **up to 32.3 FPS** (`31 ms`)<br>Mid: **21.3–25.0 FPS** (`40–47 ms`)<br>Heavy: **17.2–17.5 FPS** (`57–58 ms`) | `47.6 ms/f` |
+| **Native Metal — Xbox Series X (Native RT)** | `1440p`, Native Metal Hardware RT (`VICTORY_RT=native`), FG off, warm PSO (`r4k-b0-qos-ab` / `r4k-sh1a-remat-ab`) | **14.9–15.9 FPS** p50 / **13.5–14.1 FPS** mean | `63–67 ms` p50 / `70.8–74.2 ms` mean | Peak 2s window: **25.8 FPS** (`38.8 ms`)<br>Light: **24.4 FPS** (`41 ms`)<br>Mid: **16.9 FPS** (`59 ms`)<br>Heavy: **14.1 FPS** (`71 ms`) | `59.6 ms/f` |
 
 **Performance notes:**
-- **Optimization progress on Series X Native RT:** frame times dropped from **`100.7 ms` mean / `89.5 ms` p50 (`9.9–11.2 FPS`)** down to **`76.9–77.1 ms` mean / `67–74 ms` p50 (`13.0–14.9 FPS`)** with zero visual regression via 14 default-on runtime/GPU optimizations, Apple Silicon P-core QoS scheduling, warm binary PSO archives (`held_ms ~253 ms`, `0` cold PSO hitches), and PGO builds.
+- **Series S breakthrough (`r4k-ss-clean`):** clean warm PSO archive (`held_ms=254 ms`, `0` cold PSO hitches, `0` swapouts) cuts GPU busy time to **`47.6 ms/frame`** and delivers **18.9 FPS** median / **18.0 FPS** mean raw native 3D frames (**21–25 FPS** in mid scenes, hitting the title's **~30–32 FPS** ceiling in light scenes).
+- **Series X Native RT progress:** frame times dropped from **`100.7 ms` mean / `89.5 ms` p50 (`9.9–11.2 FPS`)** down to **`70.8–74.2 ms` mean / `63–67 ms` p50 (`13.5–15.9 FPS`, peaks up to `25.8 FPS`)** with zero visual regression via 14 default-on runtime/GPU optimizations, Apple Silicon P-core QoS scheduling, warm binary PSO archives, and PGO builds.
 - **Async compute overlap:** enabling `VICTORY_METAL_ASYNC_COMPUTE_QUEUE=1` achieves up to **46% compute/render overlap** (`4.8 ms/frame` hidden on GPU).
-- **MetalFX Frame Generation:** all numbers above are **raw native rendered frames** (`VICTORY_METALFX_FG=0`). Enabling `VICTORY_METALFX_FG=1` activates native `MTLFXFrameInterpolator`, inserting an interpolated frame before each real present to boost perceived smoothness up to ~2× display rate (see [MetalFX Upscaling & Frame Generation](#metalfx-upscaling--frame-generation)).
-- **Current bottlenecks:** frame time is split between GPU compute/RT workloads (`~54–67 ms/f`) and CPU submission/encoding (`metal-submit` + `refresh`). Active work targets cutting both toward `≤ 30 ms` (33+ FPS) and beyond.
+- **MetalFX Frame Generation:** all numbers above are **raw native rendered frames** (`VICTORY_METALFX_FG=0`). Enabling `VICTORY_METALFX_FG=1` activates native `MTLFXFrameInterpolator`, inserting an interpolated frame before each real present to boost perceived smoothness up to ~2× display rate (~30–36+ FPS on Series S; see [MetalFX Upscaling & Frame Generation](#metalfx-upscaling--frame-generation)).
+- **Current bottlenecks:** frame time is split between GPU compute/RT workloads (`~48–60 ms/f`) and CPU submission/encoding (`metal-submit` + `refresh`). Active work targets cutting both below `33 ms` (steady 30+ raw native FPS) and beyond.
 
 ---
 
@@ -112,7 +112,7 @@ flowchart TB
 | Binary PSO archive & compile splash gate | ✅ Working (~250 ms splash hold on warm cache, 0 cold PSO hitches) |
 | macOS GUI Launcher (`launcher/macos`) | ✅ Working (`MetalVI Launcher.app`, profiles, warm-up, saves) |
 | Stability | ✅ 0 GPU faults across steady 300–360+ frame runs; Rosetta masked-store & Wine fixes landed |
-| 30+ FPS performance target | 🚧 In progress (currently ~15.9–16.1 FPS warm Series S, up to ~32 FPS in light scenes on M3 Max, FG off) |
+| 30+ FPS performance target | 🚧 In progress (currently **18.0–18.9 FPS** sustained on Series S, **21–32 FPS** in mid/light scenes, **13.5–15.9 FPS** on Series X Native RT with peaks to **25.8 FPS** on M3 Max, FG off) |
 
 ---
 
@@ -368,7 +368,7 @@ export WINE_ROOT="$WINE_STAGE"
 ## FAQ
 
 **Can I play GTA VI on my Mac with this today?**
-It boots, renders the 3D world natively on Metal (including optional native hardware ray tracing, MetalFX upscaling, and MetalFX Frame Generation), and runs at ~15.9–16.1 FPS warm on Series S (~20–32 FPS in light/medium scenes) and ~13.0–14.9 FPS on Series X with native RT on an M3 Max without frame generation. It is an active research project — expect rough edges and ongoing optimization work before calling it smoothly playable.
+It boots, renders the 3D world natively on Metal (including optional native hardware ray tracing, MetalFX upscaling, and MetalFX Frame Generation), and runs at **18.0–18.9 FPS sustained** on Series S (**21–32 FPS** in mid/light scenes, or ~30–36+ FPS perceived with `VICTORY_METALFX_FG=1`) and **13.5–15.9 FPS sustained (up to 25.8 FPS peak)** on Series X with native RT on an M3 Max. It is an active research project — expect rough edges while optimization toward steady 30+ raw native FPS continues.
 
 **Which Macs are supported?**
 Any Apple Silicon Mac (M1 or newer) running macOS 15+. More GPU cores and unified memory directly improve frame times; M3 or newer is recommended for Apple9 shader tuning and hardware ray tracing.
