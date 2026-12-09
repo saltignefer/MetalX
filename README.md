@@ -163,6 +163,8 @@ The launcher provides:
 - Per-profile isolated shader & PSO caches with one-click warm-up
 - MetalFX mode & Frame Generation toggles, runner selection, and save management
 
+> **Packaging a standalone plug-and-play `.dmg` release:** see [docs/standalone-macos-launcher.md](docs/standalone-macos-launcher.md) for the full contributor/agent implementation and release guide (direct `Kind::Play` Wine launch without external scripts, bundling `victory.exe` + `victorymetal`, auto-provisioning Apple MSC, and GitHub Release packaging).
+
 ### 4. Option B — Run from the command line
 
 #### Step 4.1: Configure paths (outside the repository)
