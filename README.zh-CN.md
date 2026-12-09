@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="MetalX logo" width="180">
+</p>
+
 <h1 align="center">MetalX</h1>
 
 <p align="center">
