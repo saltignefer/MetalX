@@ -1,0 +1,13 @@
+# ast-grep (https://ast-grep.github.io) project config. Run `ast-grep scan`,
+# never `sg` (on Linux that is util-linux). Every rule is a warning: what the
+# tree holds today is the baseline in .ast-grep/baseline.txt, and
+# scripts/lint/ast_grep_gate.py (run by .githooks/pre-commit) fails on any
+# finding beyond it. `ast-grep test` runs the fixtures in .ast-grep/rule-tests.
+ruleDirs:
+  - .ast-grep/rules
+testConfigs:
+  - testDir: .ast-grep/rule-tests
+# Objective-C (.m) and Objective-C++ (.mm) parse as C: the C rules
+# (gpu-fault-info-ungated) match identifiers, which both grammars agree on.
+languageGlobs:
+  c: ["*.m", "*.mm"]

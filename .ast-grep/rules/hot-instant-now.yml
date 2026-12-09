@@ -1,0 +1,31 @@
+id: hot-instant-now
+language: rust
+severity: warning
+message: direct Instant::now() in a hot encode path
+note: |
+  Under Wine and Rosetta one clock read costs about 400 ns. A telemetry timer
+  in these files goes through crate::clock_diet (`start`, `keeps`) so
+  VICTORY_METAL_CLOCK_DIET=1 can drop it; a frame-profile stage scope goes
+  through metal_frame_profile. Reads that decide something (deadlines,
+  back-offs) are the baseline in .ast-grep/baseline.txt.
+# The hot encode paths: the Metal backend, by directory, so a split or a new
+# file stays covered. Tests and benches time on purpose.
+files:
+  - crates/victory-gpu/src/backend/**/*.rs
+ignores:
+  - "**/*_tests.rs"
+  - "**/tests.rs"
+  - "**/tests/**"
+  - "**/*bench*.rs"
+  - "**/*bench*/**"
+  - crates/victory-gpu/src/backend/metal_frame_profile.rs
+# Instant::now as a call or as a function value (`.then(Instant::now)`), any
+# path prefix (std::time::, time::).
+rule:
+  kind: scoped_identifier
+  regex: (^|::)Instant::now$
+  not:
+    inside:
+      kind: mod_item
+      regex: '^(pub\s+)?mod tests'
+      stopBy: end

@@ -1,0 +1,56 @@
+id: py-rt-mode-or
+snapshots:
+  "def armed(env):\n    return env.get(\"VICTORY_METAL_NATIVE_RT\") == \"1\" or env.get(\"VICTORY_RT\") == \"native\" or env.get(\"X\")\n":
+    labels:
+    - source: env.get("VICTORY_METAL_NATIVE_RT") == "1" or env.get("VICTORY_RT") == "native"
+      style: primary
+      start: 27
+      end: 105
+    - source: "\"VICTORY_RT\""
+      style: secondary
+      start: 80
+      end: 92
+    - source: env.get("VICTORY_RT") == "native"
+      style: secondary
+      start: 72
+      end: 105
+    - source: "\"VICTORY_METAL_NATIVE_RT\""
+      style: secondary
+      start: 35
+      end: 60
+    - source: env.get("VICTORY_METAL_NATIVE_RT") == "1"
+      style: secondary
+      start: 27
+      end: 68
+    - source: or
+      style: secondary
+      start: 69
+      end: 71
+  "def rt_enabled(env):\n    env = env or {}\n    return env.get(\"VICTORY_RT\") == \"native\" or env.get(\"VICTORY_METAL_NATIVE_RT\") not in (None, \"\", \"0\")\n":
+    labels:
+    - source: >-
+        env.get("VICTORY_RT") == "native" or env.get("VICTORY_METAL_NATIVE_RT") not in
+        (None, "", "0")
+      style: primary
+      start: 52
+      end: 146
+    - source: "\"VICTORY_RT\""
+      style: secondary
+      start: 60
+      end: 72
+    - source: env.get("VICTORY_RT") == "native"
+      style: secondary
+      start: 52
+      end: 85
+    - source: "\"VICTORY_METAL_NATIVE_RT\""
+      style: secondary
+      start: 97
+      end: 122
+    - source: env.get("VICTORY_METAL_NATIVE_RT") not in (None, "", "0")
+      style: secondary
+      start: 89
+      end: 146
+    - source: or
+      style: secondary
+      start: 86
+      end: 88

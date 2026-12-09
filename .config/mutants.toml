@@ -1,0 +1,41 @@
+# cargo-mutants profile for MetalVI (V4 of VERIFICATION_PYRAMID, board #5902).
+# Committed from Loopy's copy (/work/metalvi-team/loopy/mutants/mutants.toml).
+# Scope: victory-shader IR passes + the sync_heap / rt state machines. Nothing else.
+# cargo-mutants 27.1: with this config, -f does not narrow examine_globs (rt.rs: 1502 mutants
+# with `--config ... -f crates/victory-gpu/src/rt.rs -p victory-gpu`, 519 with `--no-config -f`).
+# Narrow a run by function with --re, e.g. on devbox:
+#   heavy-slot -c 4 -- cargo mutants --config .config/mutants.toml -p victory-gpu --re 'Mode::parse' -- --lib rt::tests
+# The Windows-only backend code is listed but its tests do not run on the host; use
+# `--list` there, and the host-port probe kits for kills.
+
+examine_globs = [
+    # victory-shader: IR and lowering passes
+    "crates/victory-shader/src/ir.rs",
+    "crates/victory-shader/src/phases.rs",
+    "crates/victory-shader/src/spill.rs",
+    "crates/victory-shader/src/structure.rs",
+    "crates/victory-shader/src/emit/bitcode/opt.rs",
+    "crates/victory-shader/src/emit/bitcode/opt/*.rs",
+    "crates/victory-shader/src/emit/bitcode/wave_schedule.rs",
+    "crates/victory-shader/src/emit/bitcode/wave_spills.rs",
+    "crates/victory-shader/src/emit/lower/*.rs",
+    # state machines: RT mode / settle, sync heap pool
+    "crates/victory-gpu/src/rt.rs",
+    "crates/victory-gpu/src/backend/metal_parallel_sync_heap.rs",
+    "crates/victory-gpu/src/backend/metal_rt_ordered_settle.rs",
+]
+
+exclude_globs = [
+    "**/*_tests.rs",
+    "**/tests.rs",
+]
+
+# Logging, Display/Debug and telemetry counters only make noise.
+exclude_re = [
+    "impl (Debug|Display) for",
+    "tracing::",
+    "fn fmt",
+    "fn (log|trace|census|stats|counters?)_",
+]
+
+timeout_multiplier = 3.0

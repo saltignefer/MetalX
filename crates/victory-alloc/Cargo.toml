@@ -1,0 +1,16 @@
+[package]
+name = "victory-alloc"
+description = "The global allocator of victory.exe on Windows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The MSVC build uses C++17 with clang-cl or MSVC, whose Microsoft
+# extensions enable the .CRT$XL* TLS callbacks used by mimalloc.
+[target.'cfg(windows)'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
+[lints]
+workspace = true

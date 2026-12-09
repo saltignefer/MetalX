@@ -1,0 +1,26 @@
+id: hot-instant-now
+snapshots:
+  "fn f() -> Instant { Instant::now() }\n":
+    labels:
+    - source: Instant::now
+      style: primary
+      start: 20
+      end: 32
+  "fn f() -> std::time::Instant { std::time::Instant::now() }\n":
+    labels:
+    - source: std::time::Instant::now
+      style: primary
+      start: 31
+      end: 54
+  "fn f() -> time::Instant { time::Instant::now() }\n":
+    labels:
+    - source: time::Instant::now
+      style: primary
+      start: 26
+      end: 44
+  "fn f(timed: bool) -> Option<Instant> { timed.then(Instant::now) }\n":
+    labels:
+    - source: Instant::now
+      style: primary
+      start: 50
+      end: 62

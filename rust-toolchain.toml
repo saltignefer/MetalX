@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.100.1"
+targets = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"]
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,56 @@
+# Removes the reads of one on-by-default lever whose off branch nothing
+# selects (victory_flags, `OffBranch::Dead`). Not a lint rule: it lives
+# outside ruleDirs and runs through scripts/lint/dead_flag.py, which puts the
+# flag's name in place of __FLAG__.
+#
+#   if std::env::var_os("X").is_none_or(|v| v != "0") { body }   ->  { body }
+#   !std::env::var_os("X").is_none_or(|v| v != "0")              ->  false
+#   std::env::var_os("X").is_none_or(|v| v != "0")               ->  true
+id: dead-default-on-if
+language: rust
+severity: hint
+message: dead default-on lever read in an `if`
+# A bare `if` statement (no `else`): its block takes its place, so the
+# body's bindings, shadowing and temporaries keep their scope.
+rule:
+  kind: expression_statement
+  has:
+    kind: if_expression
+    pattern: |
+      if std::env::var_os($KEY).is_none_or(|$V| $V != "0") { $$$BODY }
+constraints:
+  KEY:
+    regex: ^"__FLAG__"$
+fix: |-
+  {
+      $$$BODY
+  }
+---
+id: dead-default-on-not
+language: rust
+severity: hint
+message: dead default-on lever read, negated
+rule:
+  pattern: "!std::env::var_os($KEY).is_none_or(|$V| $V != \"0\")"
+constraints:
+  KEY:
+    regex: ^"__FLAG__"$
+fix: "false"
+---
+id: dead-default-on
+language: rust
+severity: hint
+message: dead default-on lever read
+rule:
+  pattern: std::env::var_os($KEY).is_none_or(|$V| $V != "0")
+  not:
+    any:
+      - inside:
+          kind: if_expression
+          field: condition
+      - inside:
+          kind: unary_expression
+constraints:
+  KEY:
+    regex: ^"__FLAG__"$
+fix: "true"

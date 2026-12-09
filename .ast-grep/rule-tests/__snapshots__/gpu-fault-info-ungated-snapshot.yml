@@ -1,0 +1,8 @@
+id: gpu-fault-info-ungated
+snapshots:
+  "static void make(MTLCommandBufferDescriptor *desc) {\n  desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;\n}\n":
+    labels:
+    - source: MTLCommandBufferErrorOptionEncoderExecutionStatus
+      style: primary
+      start: 75
+      end: 124

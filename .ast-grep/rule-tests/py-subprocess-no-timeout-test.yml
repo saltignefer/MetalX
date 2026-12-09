@@ -1,0 +1,7 @@
+id: py-subprocess-no-timeout
+valid:
+  - subprocess.run(["git", "status"], check=True, timeout=30)
+  - subprocess.Popen(["tail", "-f", "log"])
+invalid:
+  - subprocess.run(["git", "status"], check=True)
+  - out = subprocess.check_output(["xcrun", "metal", "-v"])

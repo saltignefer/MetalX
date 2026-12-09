@@ -1,0 +1,25 @@
+id: victory-env-adhoc
+language: rust
+severity: warning
+message: ad-hoc read of a VICTORY_* switch
+note: |
+  Switches are read in one place: register a new one in
+  crates/victory-flags/src/lib.rs (owner, wave, TTL <= 2 waves, default) and
+  read it with victory_flags::flag_var! / flag_var_os!. Existing reads are the
+  baseline in .ast-grep/baseline.txt and may only go away.
+# Every spelling of the std reads, imported ones included. A name held in a
+# const or built by a macro is the victory-switch-literal rule's.
+rule:
+  any:
+    - pattern: std::env::var($KEY)
+    - pattern: std::env::var_os($KEY)
+    - pattern: ::std::env::var($KEY)
+    - pattern: ::std::env::var_os($KEY)
+    - pattern: env::var($KEY)
+    - pattern: env::var_os($KEY)
+    - pattern: var($KEY)
+    - pattern: var_os($KEY)
+constraints:
+  KEY:
+    kind: string_literal
+    regex: ^"VICTORY_

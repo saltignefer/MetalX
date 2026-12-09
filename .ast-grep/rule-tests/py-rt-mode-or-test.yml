@@ -1,0 +1,19 @@
+id: py-rt-mode-or
+valid:
+  - |
+    def rt_enabled(env):
+        return env.get("VICTORY_RT") == "native" and env.get("VICTORY_METAL_NATIVE_RT") == "1"
+  - |
+    def rt_value(env):
+        return env.get("VICTORY_RT") or "off"
+  - |
+    def rt_off(env):
+        return env.get("VICTORY_RT") == "off" or env.get("VICTORY_RT") == "0"
+invalid:
+  - |
+    def rt_enabled(env):
+        env = env or {}
+        return env.get("VICTORY_RT") == "native" or env.get("VICTORY_METAL_NATIVE_RT") not in (None, "", "0")
+  - |
+    def armed(env):
+        return env.get("VICTORY_METAL_NATIVE_RT") == "1" or env.get("VICTORY_RT") == "native" or env.get("X")

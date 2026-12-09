@@ -1,0 +1,15 @@
+id: rs-snap-absolute-frame
+valid:
+  - |
+    fn due(frames_3d: u64, get: impl Fn(&str) -> Option<String>) -> bool {
+        let every = get("VICTORY_METAL_SNAP_EVERY").and_then(|v| v.parse().ok()).unwrap_or(150);
+        frames_3d % every == 0
+    }
+  - |
+    fn parity(frame: u64) -> bool { frame % 2 == 0 }
+invalid:
+  - |
+    fn due(frame: u64) -> bool {
+        let every: u64 = std::env::var("VICTORY_METAL_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+        frame % every == 0
+    }

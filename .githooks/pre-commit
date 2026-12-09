@@ -1,0 +1,39 @@
+#!/bin/sh
+# Enforces the asset policy on every commit. Install with: cargo xtask install-hooks
+#
+# First the ast-grep rules (sgconfig.yml) over what is staged: no finding
+# beyond .ast-grep/baseline.txt. Without ast-grep or python3 the gate says so
+# and passes.
+if command -v python3 >/dev/null 2>&1; then
+    python3 -B scripts/lint/ast_grep_gate.py --staged || exit 1
+else
+    echo "ast-grep gate: python3 not found; skipping the static rules" >&2
+fi
+#
+# A prebuilt xtask is current when its stamp (`<bin>.srchash`) matches the hash
+# of xtask's sources in this checkout. A fresh worktree's sources all carry the
+# checkout's mtime, so an mtime test alone would call every shared binary stale
+# and start cargo on the Mac. A binary newer than the sources is still accepted
+# (and stamped).
+src_hash() {
+    cat xtask/Cargo.toml xtask/src/*.rs 2>/dev/null | shasum -a 256 | cut -d' ' -f1
+}
+HASH=$(src_hash)
+RUNTIME_ROOT="${METALVI_RUNTIME_DIR:-$HOME/metalvi-runtime}"
+for XTASK_BIN in "${CARGO_TARGET_DIR:-$RUNTIME_ROOT/cargo-target}/debug/xtask" target/debug/xtask; do
+    [ -x "$XTASK_BIN" ] || continue
+    if [ -n "$HASH" ] && [ "$(cat "$XTASK_BIN.srchash" 2>/dev/null)" = "$HASH" ]; then
+        exec "$XTASK_BIN" policy --staged
+    fi
+    for source in xtask/Cargo.toml xtask/src/*.rs; do
+        [ "$XTASK_BIN" -nt "$source" ] || continue 2
+    done
+    [ -n "$HASH" ] && echo "$HASH" > "$XTASK_BIN.srchash" 2>/dev/null
+    exec "$XTASK_BIN" policy --staged
+done
+if [ -f "$RUNTIME_ROOT/.gpu-worker.lock/mode" ] &&
+    [ "$(cat "$RUNTIME_ROOT/.gpu-worker.lock/mode")" = quiet ]; then
+    echo "asset policy: no current xtask binary; build it outside the quiet GPU run (CARGO_TARGET_DIR=$RUNTIME_ROOT/cargo-target cargo build -p xtask)" >&2
+    exit 1
+fi
+exec cargo xtask policy --staged

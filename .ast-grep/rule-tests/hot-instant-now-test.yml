@@ -1,0 +1,17 @@
+id: hot-instant-now
+valid:
+  - |
+    fn f(timed: bool) -> Option<Instant> { crate::clock_diet::start(timed) }
+  - |
+    mod tests {
+        fn t() { let _ = Instant::now(); }
+    }
+invalid:
+  - |
+    fn f() -> Instant { Instant::now() }
+  - |
+    fn f() -> std::time::Instant { std::time::Instant::now() }
+  - |
+    fn f(timed: bool) -> Option<Instant> { timed.then(Instant::now) }
+  - |
+    fn f() -> time::Instant { time::Instant::now() }

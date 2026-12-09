@@ -1,0 +1,16 @@
+id: rs-snap-absolute-frame
+language: rust
+severity: warning
+message: "Snapshot cadence counts absolute present frames; count from the first 3D frame so SNAP_EVERY never samples the loading screens."
+note: "From Loopy (#5902 R3, RULES_LEDGER): R1 picture set had every .ppm 00160..06300 before the first 3D frame (~6371)."
+rule:
+  pattern: $FRAME % $EVERY
+  inside:
+    kind: function_item
+    stopBy: end
+    has:
+      pattern: '"VICTORY_METAL_SNAP_EVERY"'
+      stopBy: end
+constraints:
+  FRAME:
+    regex: '^frame$'

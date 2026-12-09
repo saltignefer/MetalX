@@ -1,0 +1,26 @@
+id: victory-env-adhoc
+snapshots:
+  "fn f() -> Option<String> { env::var(\"VICTORY_NEW_LEVER\").ok() }\n":
+    labels:
+    - source: env::var("VICTORY_NEW_LEVER")
+      style: primary
+      start: 27
+      end: 56
+  "fn f() -> bool { ::std::env::var_os(\"VICTORY_NEW_LEVER\").is_some() }\n":
+    labels:
+    - source: "::std::env::var_os(\"VICTORY_NEW_LEVER\")"
+      style: primary
+      start: 17
+      end: 56
+  "fn f() -> bool { std::env::var_os(\"VICTORY_NEW_LEVER\").is_some_and(|v| v == \"1\") }\n":
+    labels:
+    - source: std::env::var_os("VICTORY_NEW_LEVER")
+      style: primary
+      start: 17
+      end: 54
+  "use std::env::var;\nfn f() -> Option<String> { var(\"VICTORY_NEW_LEVER\").ok() }\n":
+    labels:
+    - source: var("VICTORY_NEW_LEVER")
+      style: primary
+      start: 46
+      end: 70

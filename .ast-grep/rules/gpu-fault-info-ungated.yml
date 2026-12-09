@@ -1,0 +1,21 @@
+id: gpu-fault-info-ungated
+language: c
+severity: warning
+message: encoder execution status requested without the VICTORY_METAL_GPU_FAULT_INFO gate
+note: |
+  MTLCommandBufferErrorOptionEncoderExecutionStatus makes Metal track every
+  encoder of the buffer. Only VICTORY_METAL_GPU_FAULT_INFO=1 asks for it: the
+  enclosing function must call gpu_fault_info_enabled().
+rule:
+  kind: identifier
+  regex: ^MTLCommandBufferErrorOptionEncoderExecutionStatus$
+  not:
+    inside:
+      kind: function_definition
+      stopBy: end
+      has:
+        stopBy: end
+        kind: call_expression
+        has:
+          field: function
+          regex: ^gpu_fault_info_enabled$

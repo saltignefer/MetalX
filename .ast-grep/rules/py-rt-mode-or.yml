@@ -1,0 +1,30 @@
+id: py-rt-mode-or
+language: python
+severity: warning
+message: RT mode decided by `or` over separate switches
+note: |
+  VICTORY_RT=native runs natively only with VICTORY_METAL_NATIVE_RT=1, and the
+  arming switch alone does nothing (victory_gpu::rt::Mode::parse). An `or`
+  of the two calls a logging or off run native (the gpuq report.py
+  `rt_enabled` bug). Require both, or read the mode the run logged.
+# No `files:`: the rule runs wherever this config scans, gpuq's report.py
+# included (`ast-grep scan -c <MetalVI>/sgconfig.yml <gpuq>`). It needs one
+# comparison on each switch, so `== "off" or == "0"` on one key is fine.
+rule:
+  kind: boolean_operator
+  has:
+    field: operator
+    regex: ^or$
+  all:
+    - has:
+        kind: comparison_operator
+        has:
+          stopBy: end
+          kind: string
+          regex: ^["']VICTORY_RT["']$
+    - has:
+        kind: comparison_operator
+        has:
+          stopBy: end
+          kind: string
+          regex: ^["']VICTORY_METAL_NATIVE_RT["']$

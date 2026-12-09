@@ -1,0 +1,16 @@
+id: victory-env-adhoc
+valid:
+  - |
+    fn f() -> bool { victory_flags::flag_var_os!("VICTORY_NEW_LEVER").is_some() }
+  - |
+    fn f() -> Option<String> { std::env::var("HOME").ok() }
+invalid:
+  - |
+    fn f() -> bool { std::env::var_os("VICTORY_NEW_LEVER").is_some_and(|v| v == "1") }
+  - |
+    fn f() -> Option<String> { env::var("VICTORY_NEW_LEVER").ok() }
+  - |
+    use std::env::var;
+    fn f() -> Option<String> { var("VICTORY_NEW_LEVER").ok() }
+  - |
+    fn f() -> bool { ::std::env::var_os("VICTORY_NEW_LEVER").is_some() }

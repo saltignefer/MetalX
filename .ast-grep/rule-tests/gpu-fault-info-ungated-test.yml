@@ -1,0 +1,13 @@
+id: gpu-fault-info-ungated
+valid:
+  - |
+    static void make(MTLCommandBufferDescriptor *desc) {
+      if (!gpu_fault_info_enabled())
+        return;
+      desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    }
+invalid:
+  - |
+    static void make(MTLCommandBufferDescriptor *desc) {
+      desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    }

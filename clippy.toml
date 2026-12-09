@@ -1,0 +1,5 @@
+# The real floor is rust-toolchain.toml; atomics' try_update needs 1.95.
+# rust-version in Cargo.toml stays 1.88 because victory-shader's build.rs hashes
+# the workspace manifest into the shader cache key. Drop this file when the
+# manifest's rust-version moves with a shader-seed refresh.
+msrv = "1.95"

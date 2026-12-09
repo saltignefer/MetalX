@@ -1,0 +1,20 @@
+id: rs-snap-absolute-frame
+snapshots:
+  "fn due(frame: u64) -> bool {\n    let every: u64 = std::env::var(\"VICTORY_METAL_SNAP_EVERY\").ok().and_then(|v| v.parse().ok()).unwrap_or(150);\n    frame % every == 0\n}\n":
+    labels:
+    - source: frame % every
+      style: primary
+      start: 146
+      end: 159
+    - source: "\"VICTORY_METAL_SNAP_EVERY\""
+      style: secondary
+      start: 64
+      end: 90
+    - source: |-
+        fn due(frame: u64) -> bool {
+            let every: u64 = std::env::var("VICTORY_METAL_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+            frame % every == 0
+        }
+      style: secondary
+      start: 0
+      end: 166

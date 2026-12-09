@@ -1,0 +1,9 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# Since Rust 1.100 the gnullvm target asks the linker driver for a static
+# libunwind (`--unwindlib=libunwind -static-libgcc`) instead of passing
+# `-lunwind`; `zig cc` (cargo zigbuild) ignores that, so std's _Unwind_*
+# symbols stay undefined. Naming the library links zig's libunwind as 1.98 did.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]

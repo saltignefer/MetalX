@@ -1,0 +1,22 @@
+id: py-subprocess-no-timeout
+language: python
+severity: warning
+message: subprocess call without timeout=
+note: |
+  A wedged child (Wine, xcrun, a GPU run) hangs the script and whoever waits
+  on it. Pass timeout= and handle subprocess.TimeoutExpired.
+files:
+  - scripts/**/*.py
+rule:
+  pattern: subprocess.$FN($$$)
+  not:
+    has:
+      field: arguments
+      has:
+        kind: keyword_argument
+        has:
+          field: name
+          regex: ^timeout$
+constraints:
+  FN:
+    regex: ^(run|call|check_call|check_output)$

@@ -1,0 +1,23 @@
+id: victory-switch-literal
+valid:
+  - |
+    fn f() -> Option<String> { victory_flags::flag_var!("VICTORY_REGISTERED") }
+  - |
+    fn f() -> bool { std::env::var_os("VICTORY_COVERED_BY_ENV_RULE").is_some() }
+  - |
+    const CALLER_LEVERS: [&str; 2] = ["VICTORY_A", "VICTORY_B"];
+  - |
+    fn f() { tracing::info!("VICTORY_X=1: on"); }
+  - |
+    mod tests {
+        fn t() { assert_eq!(name(), "VICTORY_IN_A_TEST"); }
+    }
+invalid:
+  - |
+    fn levers() -> [&'static str; 1] { ["VICTORY_IN_A_LOCAL_ARRAY"] }
+  - |
+    const NAME: &str = "VICTORY_NEW_LEVER";
+  - |
+    fn f() -> bool { matches!(read("VICTORY_NEW_LEVER").as_deref(), Some("1")) }
+  - |
+    fn f() { println!("{}", std::env::var("VICTORY_IN_A_MACRO").unwrap_or_default()); }

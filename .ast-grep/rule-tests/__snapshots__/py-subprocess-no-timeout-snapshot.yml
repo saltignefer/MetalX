@@ -1,0 +1,14 @@
+id: py-subprocess-no-timeout
+snapshots:
+  "out = subprocess.check_output([\"xcrun\", \"metal\", \"-v\"])":
+    labels:
+    - source: subprocess.check_output(["xcrun", "metal", "-v"])
+      style: primary
+      start: 6
+      end: 55
+  "subprocess.run([\"git\", \"status\"], check=True)":
+    labels:
+    - source: subprocess.run(["git", "status"], check=True)
+      style: primary
+      start: 0
+      end: 45

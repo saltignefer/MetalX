@@ -1,0 +1,26 @@
+id: victory-switch-literal
+snapshots:
+  "const NAME: &str = \"VICTORY_NEW_LEVER\";\n":
+    labels:
+    - source: "\"VICTORY_NEW_LEVER\""
+      style: primary
+      start: 19
+      end: 38
+  "fn f() -> bool { matches!(read(\"VICTORY_NEW_LEVER\").as_deref(), Some(\"1\")) }\n":
+    labels:
+    - source: "\"VICTORY_NEW_LEVER\""
+      style: primary
+      start: 31
+      end: 50
+  "fn f() { println!(\"{}\", std::env::var(\"VICTORY_IN_A_MACRO\").unwrap_or_default()); }\n":
+    labels:
+    - source: "\"VICTORY_IN_A_MACRO\""
+      style: primary
+      start: 38
+      end: 58
+  "fn levers() -> [&'static str; 1] { [\"VICTORY_IN_A_LOCAL_ARRAY\"] }\n":
+    labels:
+    - source: "\"VICTORY_IN_A_LOCAL_ARRAY\""
+      style: primary
+      start: 36
+      end: 62

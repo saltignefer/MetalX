@@ -1,0 +1,42 @@
+id: victory-switch-literal
+language: rust
+severity: warning
+message: VICTORY_* switch name outside the registry
+note: |
+  A switch name as a string anywhere but an env read (victory-env-adhoc's), a
+  const or static list (the launcher's CALLER_LEVERS, the shader cache's
+  TRANSLATION_SWITCHES, profiles) or a test: a `const NAME: &str`, a name
+  inside a macro (println!, matches!, env!), a helper's argument. Register the
+  switch in crates/victory-flags/src/lib.rs and read it with flag_var!. Existing
+  names are the baseline in .ast-grep/baseline.txt.
+# The gate labels a finding with its text (the name), as victory-env-adhoc's.
+metadata:
+  label: text
+rule:
+  kind: string_literal
+  regex: ^"VICTORY_[A-Z0-9_]+"$
+  not:
+    any:
+      - inside:
+          kind: call_expression
+          stopBy: end
+          has: { field: function, regex: '(^|::)var(_os)?$' }
+      - inside:
+          kind: array_expression
+          stopBy: end
+          inside:
+            any: [{ kind: const_item }, { kind: static_item }]
+            stopBy: end
+      - inside:
+          kind: macro_invocation
+          stopBy: end
+          has: { field: macro, regex: '(^|::)flag_var(_os)?$' }
+      - inside:
+          kind: mod_item
+          regex: '^(pub\s+)?mod tests'
+          stopBy: end
+ignores:
+  - crates/victory-flags/src/lib.rs
+  - "**/*_tests.rs"
+  - "**/tests.rs"
+  - "**/tests/**"
