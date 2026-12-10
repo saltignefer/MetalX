@@ -5,8 +5,8 @@
 <h1 align="center">MetalX</h1>
 
 <p align="center">
-<b>Open-source native Metal runtime for running the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs — zero-copy unified memory, MetalFX upscaling &amp; frame generation, and native hardware ray tracing.</b><br>
-M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine · Metal · MetalFX · Metal Shader Converter
+<b>Open-source native Metal runtime for running Xbox Series X|S D3D12.X / GDK titles on Apple Silicon Macs — zero-copy unified memory, MetalFX upscaling &amp; frame generation, and native hardware ray tracing.</b><br>
+M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ (tested on macOS 27.3) &nbsp;|&nbsp; Rust · Wine · Metal · MetalFX · Metal Shader Converter
 </p>
 
 <p align="center">
@@ -34,8 +34,9 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 | Profile | Setup | Sustained 3D (p50 / Mean) | Scenes (p50) | GPU Busy |
 | --- | --- | --- | --- | --- |
-| **Series S** (`r4k-ss-clean`) | `720p → 1080p` MetalFX Temporal, RT off, FG off | **18.9 / 18.0 FPS** (`53 / 55.6 ms`) | Light **32.3** · Mid **21.3–25.0** · Heavy **17.2–17.5 FPS** | `47.6 ms/f` |
-| **Series X RT** (`r4k-b0-qos-ab` / `r4k-sh1a-remat-ab`) | `1440p`, Hardware RT (`VICTORY_RT=native`), FG off | **14.9–15.9 / 13.5–14.1 FPS** (`63–67 / 70.8–74.2 ms`) | Peak 2s **25.8** · Light **24.4** · Mid **16.9** · Heavy **14.1 FPS** | `59.6 ms/f` |
+| **Series S** (`r4k-ss-tbdr-ab-r2` / `r4k-ss-async-ab`) | `720p → 1080p` MetalFX Temporal, RT off, FG off | **21.7 / 19.4 FPS** (`46 / 51.6 ms`) · 18.6s ctrl `18.9 / 18.0` | Light **32.3** · Mid **22.2–24.4** · Heavy **20.4 FPS** | `41.4–43.0 ms/f` |
+| **Series X RT** (`r4k-b0-qos-ab` / `r4k-sh1a-remat-ab`) | `1440p`, Hardware RT (`VICTORY_RT=native`, `XBOX_DECODE=0`), FG off | **14.9–15.9 / 13.5–14.1 FPS** (`63–67 / 70.8–74.2 ms`) | Peak 2s **25.8** · Light **24.4** · Mid **16.9** · Heavy **14.1 FPS** | `59.6 ms/f` |
+| **Series X RT (full BVH)** (`r4k-rt-xbox-decode-v3-1`) | `1440p`, Hardware RT + full Xbox BVH decode (`XBOX_DECODE=1`), FG off | **11.1 / 9.3 FPS** (`90 / 107.2 ms`) | Light **20.4** · Mid **16.9** · Heavy **9.7 FPS** (`0` faults) | `94.7 ms/f` |
 | **D3DMetal (legacy)** | Copy + hash UMA emulation | **~1–2 FPS** (`500–1000 ms`) | — | Copy-bound |
 
 </details>
@@ -52,7 +53,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 ## Quick Start (macOS)
 
-**Prerequisites:** Apple Silicon Mac (**macOS 15+**, M3+ recommended for Apple9 & Hardware RT), **Rosetta 2**, a Wine build with `macdrv_functions` (CrossOver or GameHub Wine-Proton), **Apple Metal Shader Converter** (`/usr/local/lib/libmetalirconverter.dylib`), and your own game dump stored **outside** this repo.
+**Prerequisites:** Apple Silicon Mac (**macOS 15+**, tested on **macOS 27.3**; M3+ recommended for Apple9 & Hardware RT), **Rosetta 2**, a Wine build with `macdrv_functions` (CrossOver or GameHub Wine-Proton), **Apple Metal Shader Converter** (`/usr/local/lib/libmetalirconverter.dylib`), and your own game dump stored **outside** this repo.
 
 ```bash
 # 1. Install build tools (Rust 1.100.1 is pinned in rust-toolchain.toml)
@@ -119,7 +120,7 @@ VICTORY_NO_HANG_WATCHDOG=1 WINEMSYNC=1 \
 | `VICTORY_METALFX_FG` | `1` to enable `MTLFXFrameInterpolator` (caps `MAX_IN_FLIGHT=1` automatically; `0` for raw benchmarks) |
 | `VICTORY_METALFX_SHARPEN` / `_OUTPUT` | `0.0`–`1.0` contrast-adaptive sharpening / `rgba16` intermediate output |
 | `VICTORY_RT` + `VICTORY_METAL_NATIVE_RT` + `VICTORY_RT_LIFT` | `native` + `1` + `1` enables native Metal BLAS/TLAS hardware ray tracing |
-| `VICTORY_METAL_ASYNC_COMPUTE_QUEUE` | `1` to overlap async compute with render (up to 46% overlap) |
+| `VICTORY_METAL_ASYNC_COMPUTE_QUEUE` | `1` to overlap async compute with render (up to 49% overlap) |
 | `VICTORY_NATIVE_1440P` / `VICTORY_MSC_GPU_FAMILY` | `1` for 1440p (Series X) / `apple9` for M3+ |
 | `VICTORY_FRAME_INTERVAL_MS` | `0` to unlock the title's built-in 30 FPS cap |
 | `VICTORY_NO_HANG_WATCHDOG` / `VICTORY_AUDIO_MUTE` | `1` to disable title watchdog / mute audio |
@@ -155,13 +156,13 @@ See [docs/architecture.md](docs/architecture.md) for the crate map, guest buffer
 
 ## FAQ
 
-- **Is it playable today?** It boots and renders 3D natively on Metal at **18.0–18.9 FPS sustained** on Series S (**21–32 FPS** in mid/light scenes; ~30–36+ FPS perceived with `VICTORY_METALFX_FG=1`) and **13.5–15.9 FPS** on Series X with Native RT on M3 Max. Active work continues toward steady 30+ raw native FPS.
-- **Which Macs work?** Any Apple Silicon Mac (M1–M5) on macOS 15+. M3+ is recommended for Apple9 shaders and hardware ray tracing.
+- **Is it playable today?** It boots and renders 3D natively on Metal at **19.4 mean / 21.7 p50 FPS** on Series S (**22–32 FPS** in mid/light scenes; ~30–36+ FPS perceived with `VICTORY_METALFX_FG=1`) and **13.5–15.9 FPS** on Series X with Native Metal RT (`9.3–11.1 FPS` with full console BVH decode) on Apple M3 Max (30c, 36 GB). Active work continues toward steady 30+ raw native FPS.
+- **Which Macs work?** Any Apple Silicon Mac (M1–M5) on macOS 15+ (tested on macOS 27.3). M3+ is recommended for Apple9 shaders and hardware ray tracing.
 - **Where do I get the game?** From your own legally owned dump. Issues/PRs requesting or linking game files will be closed.
 
 ## Contributing, Legal & Credits
 
 - **Contributing:** People and AI coding agents welcome — read **[CONTRIBUTING.md](CONTRIBUTING.md)** and [docs/asset-policy.md](docs/asset-policy.md) (`cargo xtask install-hooks` before committing).
-- **Legal:** Independent research project; **not affiliated with or endorsed by** Rockstar Games, Take-Two Interactive, Microsoft, or Apple. No game files, keys, or proprietary Apple/Wine binaries are included.
+- **Legal:** Independent research project; **not affiliated with or endorsed by** any game developer or publisher, Microsoft, or Apple. All trademarks belong to their respective owners. No game files, keys, or proprietary Apple/Wine binaries are included.
 - **Licenses:** **GPL-3.0-or-later** ([LICENSE](LICENSE)); `native/victorymetal` is **LGPL-2.1-or-later** (`native/victorymetal/NOTICE.md`).
 - **Credits:** Built on [Marvisak/VIctory](https://github.com/Marvisak/VIctory), [3Shain/dxmt](https://github.com/3Shain/dxmt), [pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS), [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd), and [Zettrox/ztrx](https://github.com/Zettrox/ztrx).

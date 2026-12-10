@@ -5,8 +5,8 @@
 <h1 align="center">MetalX</h1>
 
 <p align="center">
-<b>在 Apple Silicon Mac 上运行 Xbox Series 版 Grand Theft Auto VI 的开源原生 Metal 运行时：统一内存零拷贝、MetalFX 超分与插帧、原生硬件光线追踪。</b><br>
-M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine · Metal · MetalFX · Metal Shader Converter
+<b>在 Apple Silicon Mac 上运行 Xbox Series X|S D3D12.X / GDK 游戏的开源原生 Metal 运行时：统一内存零拷贝、MetalFX 超分与插帧、原生硬件光线追踪。</b><br>
+M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+（实测于 macOS 27.3） &nbsp;|&nbsp; Rust · Wine · Metal · MetalFX · Metal Shader Converter
 </p>
 
 <p align="center">
@@ -29,8 +29,8 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
   <img src="docs/img/perf-fps.svg" alt="MetalX 3D Performance on Apple M3 Max" width="100%">
 </p>
 
-- **Xbox Series S**（`720p → 1080p` MetalFX Temporal，关光追/关插帧，`r4k-ss-clean`）：稳定 **18.9 FPS** p50 / **18.0 FPS** 均值（`53 / 55.6 ms`，GPU `47.6 ms/帧`）；轻场景最高 **32.3 FPS**，中场景 **21.3–25.0 FPS**；开启 `VICTORY_METALFX_FG=1` 观感可达 **~30–36+ FPS**。
-- **Xbox Series X 原生光追**（`1440p`，`VICTORY_RT=native`，关插帧）：稳定 **14.9–15.9 FPS** p50 / **13.5–14.1 FPS** 均值（峰值 **25.8 FPS**，GPU `59.6 ms/帧`），较早期 `9.9 FPS` 提升 +60%。
+- **Xbox Series S**（`720p → 1080p` MetalFX Temporal，关光追/关插帧，`r4k-ss-tbdr-ab-r2` / `r4k-ss-async-ab`）：稳定 **21.7 FPS** p50 / **19.4 FPS** 均值（`46 / 51.6 ms`，GPU `41.4–43.0 ms/帧`，异步计算重叠 `49%`；长对照 `18.9 / 18.0 FPS`）；轻场景最高 **32.3 FPS**，中场景 **22.2–24.4 FPS**；开启 `VICTORY_METALFX_FG=1` 观感可达 **~30–36+ FPS**。
+- **Xbox Series X 原生光追**（`1440p`，`VICTORY_RT=native`，关插帧）：`XBOX_DECODE=0` 时稳定 **14.9–15.9 FPS** p50 / **13.5–14.1 FPS** 均值（峰值 **25.8 FPS**，GPU `59.6 ms/帧`）；开启完整主机 BVH 解码（`XBOX_DECODE=1`）时为 **11.1 p50 / 9.3 均值**（`0` GPU 故障，`0` swapouts）。
 
 ## 为什么直接走 Metal？
 
@@ -40,7 +40,7 @@ M1 · M2 · M3 · M4 · M5 &nbsp;|&nbsp; macOS 15+ &nbsp;|&nbsp; Rust · Wine ·
 
 ## 快速开始（macOS）
 
-准备：Apple Silicon Mac（macOS 15+，光追与 Apple9 建议 M3+）、Rosetta 2、带 `macdrv_functions` 的 Wine（CrossOver / GameHub）、Apple Metal Shader Converter（`/usr/local/lib/libmetalirconverter.dylib`）以及仓库外部的游戏副本。
+准备：Apple Silicon Mac（macOS 15+，已在 macOS 27.3 实测；光追与 Apple9 建议 M3+）、Rosetta 2、带 `macdrv_functions` 的 Wine（CrossOver / GameHub）、Apple Metal Shader Converter（`/usr/local/lib/libmetalirconverter.dylib`）以及仓库外部的游戏副本。
 
 ```bash
 brew install zig llvm@22 lld@22
@@ -83,5 +83,5 @@ Series X 原生光追命令、完整开关列表与音频补丁详见 **[README.
 
 ## 法律与许可
 
-- MetalX 是独立开源研究项目，与 Rockstar Games、Take-Two Interactive、Microsoft 或 Apple 无关；不含任何游戏资源、密钥或专有二进制。
+- MetalX 是独立开源研究项目，与任何游戏开发商/发行商、Microsoft 或 Apple 无关；所有商标归各自所有者所有；不含任何游戏资源、密钥或专有二进制。
 - 许可证：**GPL-3.0-or-later**（[LICENSE](LICENSE)）；`native/victorymetal` 为 **LGPL-2.1-or-later**。

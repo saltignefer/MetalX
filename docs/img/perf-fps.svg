@@ -49,7 +49,7 @@
 
   <!-- Row 2: Series X Native RT (15.9 sustained = 238px; peak 25.8 = 387px -> ends at x=677) -->
   <text x="32" y="192" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Series X · Native Metal RT</text>
-  <text x="32" y="209" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11">1440p · Hardware RT · FG off · GPU 59.6 ms</text>
+  <text x="32" y="209" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11">1440p · HW RT (decode=0; 11.1 full BVH) · FG off</text>
   <!-- Peak bar (25.8 FPS = 387px, x=290..677) -->
   <rect x="290" y="178" width="387" height="30" rx="7" fill="#3B1D6E" fill-opacity="0.7" stroke="#C084FC" stroke-opacity="0.8" stroke-width="1.2"/>
   <!-- Sustained bar (15.9 FPS = 238px, x=290..528) -->
@@ -57,14 +57,14 @@
   <text x="304" y="198" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" font-weight="700">14.9–15.9 FPS (63–67 ms)</text>
   <text x="602" y="198" text-anchor="middle" fill="#F3E8FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="700">Peak 25.8 FPS</text>
 
-  <!-- Row 3: Series S Native Metal (18.9 sustained = 284px; light 32.3 = 484px -> ends at x=774) -->
+  <!-- Row 3: Series S Native Metal (21.7 sustained p50 = 326px; light 32.3 = 484px -> ends at x=774) -->
   <text x="32" y="256" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Series S · MetalFX Temporal</text>
-  <text x="32" y="273" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11">720p → 1080p · RT off · FG off · GPU 47.6 ms</text>
+  <text x="32" y="273" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11">720p → 1080p · RT off · FG off · GPU 41.4–43.0 ms</text>
   <!-- Light scene bar (32.3 FPS = 484px, x=290..774) -->
   <rect x="290" y="242" width="484" height="30" rx="7" fill="#143D29" fill-opacity="0.8" stroke="#4ADE80" stroke-opacity="0.85" stroke-width="1.2"/>
-  <!-- Sustained bar (18.9 FPS = 284px, x=290..574) -->
-  <rect x="290" y="242" width="284" height="30" rx="7" fill="#16A34A"/>
-  <text x="304" y="262" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" font-weight="700">18.0–18.9 FPS (53 ms)</text>
+  <!-- Sustained bar (21.7 FPS = 326px, x=290..616) -->
+  <rect x="290" y="242" width="326" height="30" rx="7" fill="#16A34A"/>
+  <text x="304" y="262" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" font-weight="700">19.4 mean / 21.7 p50 (46 ms)</text>
   <!-- Pill over light-scene extension so it never collides with 30 FPS dashed line -->
   <rect x="784" y="245" width="112" height="24" rx="6" fill="#122B1E" stroke="#4ADE80" stroke-opacity="0.6"/>
   <text x="840" y="261" text-anchor="middle" fill="#86EFAC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="700">Light 32.3 FPS</text>
@@ -78,6 +78,6 @@
   <!-- Footer strip -->
   <rect x="24" y="390" width="892" height="30" rx="8" fill="#17122B" stroke="#2D264A"/>
   <text x="470" y="409" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">
-    Series X RT progress: 9.9 → 15.9 FPS (+60%)  ·  Async compute overlap: up to 46%  ·  2D / Menus: 30 FPS cap (unlockable)
+    Series X RT progress: 9.9 → 15.9 FPS (+60%)  ·  Async compute overlap: 49%  ·  2D / Menus: 30 FPS cap (unlockable)
   </text>
 </svg>

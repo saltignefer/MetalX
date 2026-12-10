@@ -49,7 +49,7 @@
   <rect x="26" y="214" width="888" height="122" rx="14" fill="#0F1F1A" stroke="#22C55E" stroke-opacity="0.7" stroke-width="1.4"/>
   <rect x="42" y="226" width="184" height="23" rx="11.5" fill="#052E16" stroke="#4ADE80" stroke-opacity="0.85"/>
   <text x="134" y="241.5" text-anchor="middle" fill="#86EFAC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11" font-weight="700">METALX DIRECT PATH</text>
-  <text x="896" y="242" text-anchor="end" fill="#4ADE80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Zero-Copy UMA · 18.9 FPS+ (32 FPS light)</text>
+  <text x="896" y="242" text-anchor="end" fill="#4ADE80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Zero-Copy UMA · 21.7 FPS p50 (32 FPS light)</text>
 
   <!-- MetalX boxes & explicit green vector arrows -->
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" text-anchor="middle">
