@@ -81,6 +81,14 @@ step (an age or reclaim flush, the start close before an upload), and every
 invariant must still hold.
 `KeepMix` (C: X, WaitG, X; D: P, B, SigG, T) puts direct work right behind
 an open compute buffer.
+`KeepUpload` (C: X, Y; E2, `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE=1`): a
+boundary's slot writes may commit one texture upload between the compute
+packets, a primary-queue buffer that waits for the compute lane's committed
+boundary; compute buffers begun after it wait for it (wait_uploads). With
+KeepC the open compute buffer commits first. `UploadOrder`: the upload runs
+after compute work encoded before it and before compute work encoded after
+it; `NoUploadCommitWait`: no compute commit waits on the CPU for an upload
+committed after its buffer began (`upload_commit_waits = 0`).
 
 The base must pass every scenario, `Aggr` and `Fault` off and on; each
 mutation must be killed in at least one. `GpuOnly` takes the CPU settle out
@@ -112,6 +120,8 @@ Script(q) ==
       [] Scn = "DirectP" -> IF q = "C" THEN <<>> ELSE <<"P", "B", "T">>
       [] Scn = "Burst" -> IF q = "C" THEN <<>> ELSE <<"B", "B", "B", "B">>
       [] Scn = "KeepMix" -> IF q = "C" THEN <<"X", "WaitG", "X">> ELSE <<"P", "B", "SigG", "T">>
+      [] Scn = "KeepUpload" -> IF q = "C" THEN <<"X", "Y">> ELSE <<>>
+CompOps == {"P", "R", "X", "Y"}
 SigOf(o) == IF o \in {"SigF", "WaitF"} THEN "F" ELSE "G"
 NoBuf == [lane |-> "none", ops |-> <<>>, w |-> 0]
 Idle == [st |-> "idle", op |-> "-", q |-> "-", n |-> 0]
@@ -119,13 +129,18 @@ Max(a, b) == IF a > b THEN a ELSE b
 SetMax(S) == IF S = {} THEN 0 ELSE CHOOSE x \in S : \A y \in S : y <= x
 Range(s) == {s[i] : i \in 1..Len(s)}
 Parts == 0..2
+\* E2: the boundary upload (KeepUpload): not yet, or committed as the
+\* direct-lane buffer `b`, after the compute ops `pre` were encoded; `after`:
+\* committed after the open compute buffer began; `cw`: a compute commit
+\* waited for it on the CPU (order_commit); `bad`: an order it needs broken.
+NoUp == [st |-> "none", b |-> 0, pre |-> {}, after |-> FALSE, cw |-> FALSE, bad |-> FALSE]
 
 VARIABLES bufs, open, gdone, grun, done, enc, comp, table, reg, missing, dropped,
           bad, reuseBad, owed, latest, sig, pc, lastSer, cpu, cur, used, last,
-          tornUsed, escaped, stalled, shut, stallAt, spent, respent, probeOnly, phantomBad, spurious
+          tornUsed, escaped, stalled, shut, stallAt, spent, respent, probeOnly, phantomBad, spurious, up
 vars == <<bufs, open, gdone, grun, done, enc, comp, table, reg, missing, dropped,
           bad, reuseBad, owed, latest, sig, pc, lastSer, cpu, cur, used, last,
-          tornUsed, escaped, stalled, shut, stallAt, spent, respent, probeOnly, phantomBad, spurious>>
+          tornUsed, escaped, stalled, shut, stallAt, spent, respent, probeOnly, phantomBad, spurious, up>>
 rd == <<tornUsed, escaped, stalled, shut, stallAt, spent, respent, probeOnly, phantomBad, spurious>>
 
 Front(q) == IF pc[q] <= Len(Script(q)) THEN Script(q)[pc[q]] ELSE "end"
@@ -157,7 +172,7 @@ Init ==
         /\ lastSer = [q \in Lanes |-> 0] /\ cpu = Idle
         /\ tornUsed = FALSE /\ escaped = FALSE /\ stalled = FALSE /\ shut = FALSE
         /\ stallAt = 0 /\ spent = {} /\ respent = FALSE /\ probeOnly = [p \in Parts |-> FALSE]
-        /\ phantomBad = FALSE /\ spurious = FALSE
+        /\ phantomBad = FALSE /\ spurious = FALSE /\ up = NoUp
 
 \* A bounded CPU wait may give up: the GPU stalled (timeout) or shutdown.
 Escape == Mut # "MutUnboundedWait" /\ (stalled \/ shut)
@@ -339,12 +354,16 @@ StallRecord ==
     /\ UNCHANGED <<bufs, gdone, grun, done, comp, table, missing, bad, owed, latest, sig,
                    tornUsed, stalled, shut, spent, respent, phantomBad>>
 
+\* A compute-lane buffer's wait at its start: the lane's join target and
+\* the newest committed upload (wait_uploads).
+TargetC == Max(TargetW("C", latest), up.b)
+
 \* A compute-lane packet: begun, encoded and committed.
 EncodeCompute ==
     /\ ~KeepC
-    /\ cpu = Idle /\ open = NoBuf /\ Front("C") \in {"P", "R", "X"}
+    /\ cpu = Idle /\ open = NoBuf /\ Front("C") \in CompOps
     /\ LET o == Front("C") IN
-       /\ bufs' = Append(bufs, [lane |-> "C", ops |-> <<o>>, w |-> TargetW("C", latest), b |-> Cnt("C") + 1])
+       /\ bufs' = Append(bufs, [lane |-> "C", ops |-> <<o>>, w |-> TargetC, b |-> Cnt("C") + 1])
        /\ enc' = enc \cup {o}
     /\ lastSer' = [lastSer EXCEPT !["C"] = Len(bufs) + 1]
     /\ latest' = [latest EXCEPT !["C"] = FALSE]
@@ -357,9 +376,9 @@ EncodeCompute ==
 \* or an owed wait closes first (CommitOpen).
 KeepCompute ==
     /\ KeepC
-    /\ cpu = Idle /\ Front("C") \in {"P", "R", "X"}
+    /\ cpu = Idle /\ Front("C") \in CompOps
     /\ LET o == Front("C")
-           tgt == TargetW("C", latest)
+           tgt == TargetC
        IN /\ open = NoBuf \/ (open.lane = "C" /\ tgt <= open.w)
           /\ open' = IF open = NoBuf THEN [lane |-> "C", ops |-> <<o>>, w |-> tgt]
                      ELSE [open EXCEPT !.ops = Append(@, o)]
@@ -374,12 +393,13 @@ RtFront(q) == Front(q) \in {"B", "T"}
 DirectFront == RtFront("D") \/ RtFront("C") \/ Front("D") = "P"
 
 \* KeepC: why an open compute buffer may be committed. A lane switch
-\* (must_close), an owed wait at the next compute packet (Joins::owes), a
+\* (must_close), an owed wait or an upload behind it at the next compute
+\* packet (Joins::owes, uploads_behind), a
 \* waiter on a signal parked on it (CB_COALESCE_V2), a direct queue's signal
 \* of work in it (a forced commit), the end (a present).
 KeepCloses ==
     \/ DirectFront /\ Mut # "MutKeepNoLaneClose"
-    \/ Front("C") \in {"P", "R", "X"} /\ TargetW("C", latest) > open.w
+    \/ Front("C") \in CompOps /\ TargetC > open.w
     \/ \E q \in Lanes : Front(q) \in {"WaitF", "WaitG"} /\ sig[SigOf(Front(q))] = -1
                        /\ Mut # "MutKeepNoWaiterCommit"
     \/ Front("D") \in {"SigF", "SigG"} /\ lastSer["D"] = -1
@@ -392,6 +412,10 @@ KeepCloses ==
 CommitOpen ==
     /\ cpu = Idle /\ open # NoBuf
     /\ KeepC /\ open.lane = "C" /\ Mut # "KeepFree" => KeepCloses
+    \* order_commit: an upload committed after the buffer began completes
+    \* first, a CPU wait (given up at a shutdown).
+    /\ open.lane = "C" /\ up.after => (gdone["D"] >= up.b \/ shut)
+    /\ up' = IF open.lane = "C" /\ up.after THEN [up EXCEPT !.after = FALSE, !.cw = TRUE] ELSE up
     /\ LET s == Len(bufs) + 1
            b == Cnt(open.lane) + 1
        IN /\ bufs' = Append(bufs, [lane |-> open.lane, ops |-> open.ops, w |-> open.w, b |-> b])
@@ -430,6 +454,29 @@ Wait(q) ==
     /\ UNCHANGED <<bufs, open, gdone, grun, done, enc, comp, table, reg, missing, dropped, bad,
                    reuseBad, latest, sig, lastSer, cpu, cur, used, last>> /\ UNCHANGED rd
 
+\* E2 (KeepUpload, once): the boundary's slot writes commit a texture
+\* upload, a primary-queue side buffer that waits for the compute lane's
+\* committed boundary (wait_async_lane). With KeepC the open compute buffer
+\* commits first (close_lent_for_upload, before side_buffer_order).
+\* `MutKeepUploadNoClose`: it stays open and closes at the lane check, behind
+\* the upload (the old path). `MutKeepUploadCloseAfter`: it commits only
+\* after the upload read the compute boundary.
+Upload ==
+    /\ Scn = "KeepUpload" /\ cpu = Idle /\ up.st = "none"
+    /\ LET close == KeepC /\ open.lane = "C" /\ Mut # "MutKeepUploadNoClose"
+           s == Len(bufs) + 1
+           cb == [lane |-> "C", ops |-> open.ops, w |-> open.w, b |-> Cnt("C") + 1]
+           wU == IF close /\ Mut # "MutKeepUploadCloseAfter" THEN cb.b ELSE Cnt("C")
+           ub == Cnt("D") + 1
+       IN /\ bufs' = Append(IF close THEN Append(bufs, cb) ELSE bufs, [lane |-> "D", ops |-> <<"U">>, w |-> wU, b |-> ub])
+          /\ open' = IF close THEN NoBuf ELSE open
+          /\ last' = IF close THEN [p \in Parts |-> IF last[p] = -1 THEN s ELSE last[p]] ELSE last
+          /\ lastSer' = IF close THEN [q \in Lanes |-> IF lastSer[q] = -1 THEN s ELSE lastSer[q]] ELSE lastSer
+          /\ sig' = IF close THEN [x \in {"F", "G"} |-> IF sig[x] = -1 THEN s ELSE sig[x]] ELSE sig
+          /\ up' = [up EXCEPT !.st = "done", !.b = ub, !.pre = enc \cap CompOps, !.after = (open.lane = "C" /\ ~close)]
+    /\ UNCHANGED <<gdone, grun, done, enc, comp, table, reg, missing, dropped, bad, reuseBad,
+                   owed, latest, pc, cpu, cur, used>> /\ UNCHANGED rd
+
 \* ---- The GPU and the completion worker ----
 
 Next(l) == {i \in 1..Len(bufs) : bufs[i].lane = l /\ bufs[i].b = gdone[l] + 1}
@@ -441,6 +488,12 @@ OrderOK(ops) ==
         /\ ops[k] = "T" => (("B" \in enc => Before(ops, k, "B")) /\ Before(ops, k, "P"))
         /\ ops[k] = "R" => ("T" \in enc => Before(ops, k, "T"))
 
+\* The upload runs after the compute ops encoded before it, and compute
+\* ops encoded after it run after it.
+UpOrderOK(l, ops) ==
+    /\ "U" \in Range(ops) => up.pre \subseteq done
+    /\ l = "C" /\ up.st = "done" /\ Range(ops) \cap (CompOps \ up.pre) # {} => "U" \in done
+
 Start(l) ==
     /\ ~stalled /\ ~grun[l]
     /\ \E i \in Next(l), tear \in Tears :
@@ -448,6 +501,7 @@ Start(l) ==
         /\ grun' = [grun EXCEPT ![l] = TRUE]
         /\ table' = IF Writes(bufs[i].ops) THEN tear ELSE table
         /\ bad' = (bad \/ ~OrderOK(bufs[i].ops))
+        /\ up' = [up EXCEPT !.bad = @ \/ ~UpOrderOK(l, bufs[i].ops)]
     /\ UNCHANGED <<bufs, open, gdone, done, enc, comp, reg, missing, dropped, reuseBad, owed,
                    latest, sig, pc, lastSer, cpu, cur, used, last>> /\ UNCHANGED rd
 
@@ -495,11 +549,14 @@ Finished ==
     /\ UNCHANGED vars
 
 Step ==
-    \/ \E q \in Lanes : BeginRt(q) \/ Signal(q) \/ Wait(q)
-    \/ EncodeDirectP \/ SettleLanes \/ Resolve \/ Probe \/ Alloc \/ RingWait \/ StallRecord \/ EncodeCompute \/ KeepCompute
-    \/ CommitOpen
-    \/ \E l \in Lanes : Start(l) \/ Finish(l)
-    \/ Complete \/ Stall \/ Unstall \/ Shutdown \/ Finished
+    \/ /\ \/ \E q \in Lanes : BeginRt(q) \/ Signal(q) \/ Wait(q)
+          \/ EncodeDirectP \/ SettleLanes \/ Resolve \/ Probe \/ Alloc \/ RingWait \/ StallRecord \/ EncodeCompute \/ KeepCompute
+          \/ \E l \in Lanes : Finish(l)
+          \/ Complete \/ Stall \/ Unstall \/ Shutdown
+       /\ UNCHANGED up
+    \/ CommitOpen \/ Upload
+    \/ \E l \in Lanes : Start(l)
+    \/ Finished
 
 Spec == Init /\ [][Step]_vars
 
@@ -511,12 +568,15 @@ NoScratchReuseInFlight == ~reuseBad
 StallCostBounded == ~respent
 NoSpuriousFastFail == ~spurious
 NoPhantomDeferral == ~phantomBad
+UploadOrder == ~up.bad
+NoUploadCommitWait == ~up.cw
 ====
 """
 
 INVARIANTS = ["ZeroMissingBottom", "NoTornInstanceRead", "NoDeferredBuild", "BlasBeforeTlasBeforeTrace",
-              "NoScratchReuseInFlight", "StallCostBounded", "NoSpuriousFastFail", "NoPhantomDeferral"]
-SCENARIOS = ["Split", "BlasAsync", "BlasMain", "DirectP", "Burst", "KeepMix"]
+              "NoScratchReuseInFlight", "StallCostBounded", "NoSpuriousFastFail", "NoPhantomDeferral",
+              "UploadOrder", "NoUploadCommitWait"]
+SCENARIOS = ["Split", "BlasAsync", "BlasMain", "DirectP", "Burst", "KeepMix", "KeepUpload"]
 
 ORDER = ["BlasBeforeTlasBeforeTrace"]
 # (name, what it breaks[, the invariants checked: all if absent[, GpuOnly[, KeepC]]]).
@@ -558,6 +618,10 @@ MUTATIONS = [
      INVARIANTS, False, True),
     ("MutKeepStaleAlias", "W12-229: a direct wait on a parked compute signal passes on its alias, uncommitted",
      ORDER, True, True),
+    ("MutKeepUploadNoClose", "E2: a boundary upload leaves the open compute buffer open; its commit waits "
+     "for the upload on the CPU and runs earlier compute work after it", INVARIANTS, False, True),
+    ("MutKeepUploadCloseAfter", "E2: the open compute buffer commits after the upload read the compute "
+     "boundary: the upload overtakes compute work encoded before it", INVARIANTS, False, True),
 ]
 
 

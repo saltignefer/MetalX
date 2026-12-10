@@ -16,7 +16,8 @@
 //! A kernel whose structured form nests past [`MAX_PRINT_DEPTH`] prints as a state machine
 //! instead ([`P::machine`]): `while (true) { switch (vm_bb) { ... } }`, one `case` per block.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use std::fmt::Write;
 
 use super::cfg::{self, Shape};
@@ -94,7 +95,7 @@ struct P<'a> {
     /// The entry's `const` declarations of [`P::hoist`], one line each.
     hoisted: String,
     /// Each hoisted expression and the name it is read through.
-    hoist_names: HashMap<String, String>,
+    hoist_names: FxHashMap<String, String>,
     /// Printing the entry block's body before anything that may skip the rest of it (its
     /// terminator, a discard): a read here runs on every invocation.
     at_entry: bool,
@@ -110,7 +111,7 @@ struct P<'a> {
     cache_on: bool,
     /// Per heap read (its expression), the blocks that read it into a variable and the
     /// variable ([`P::cached`]).
-    caches: HashMap<String, Vec<(usize, String)>>,
+    caches: FxHashMap<String, Vec<(usize, String)>>,
     /// Those variables' declarations at the top of the function, one line each.
     cache_decls: String,
     /// How many of those variables there are.
@@ -130,7 +131,7 @@ struct P<'a> {
     /// [`Options::narrow64`] (kernels only): ballots as one 32-lane word.
     narrow64: bool,
     /// Per `trunc` to `i32`, the low half it prints as ([`narrow`]).
-    trunc_lo: HashMap<u32, String>,
+    trunc_lo: FxHashMap<u32, String>,
     /// Per instruction, an `i64` nothing printed reads: not printed nor declared ([`narrow`]).
     unprinted: Vec<bool>,
     /// [`Options::lean`]: declarations in scope ([`P::lean_layout`]).
@@ -147,7 +148,7 @@ struct P<'a> {
     /// Precomputed bounds-v3 analysis (`Some` iff `bounds_v3`).
     bv3: Option<super::bounds_v3::AnalysisV3>,
     /// Member instructions of the currently active coalesced fast arm (printed unchecked).
-    bv2_unchecked_run: Option<HashSet<u32>>,
+    bv2_unchecked_run: Option<FxHashSet<u32>>,
     /// Run-local `VBuf` alias (`vm_rb`) for an uncached heap descriptor inside a coalesced run.
     bv2_run_buf: Option<(super::bounds_v2::HeapKey, String)>,
     /// Dominating coalesced bounds guards: `(dom_bb, handle, base, max_end, guard_var)`.
@@ -157,24 +158,24 @@ struct P<'a> {
     /// [`Options::tex_read`]: lossless SRV `texture.read` optimization ([`super::tex_read`]).
     tex_read: super::TexReadOpt,
     /// Cached `lod == 0` texture dimensions / `vm_tex_meta` values (`vm_td<n>`), keyed by expression.
-    tex_dim_caches: HashMap<String, Vec<(usize, String)>>,
+    tex_dim_caches: FxHashMap<String, Vec<(usize, String)>>,
     /// Count of allocated `vm_td<n>` variables (capped at `MAX_TEX_DIM_CACHE_VARS`).
     tex_dim_vars: usize,
     /// Per folded/inlined instruction, its direct MSL substitution ([`bool_fold`]).
-    bool_subst: HashMap<u32, bool_fold::BoolSubst>,
+    bool_subst: FxHashMap<u32, bool_fold::BoolSubst>,
     /// [`Options::typed_buf_cse`]: block-local `(vm_t, vm_s, vm_w)` CSE and anticipatable
     /// diamond-head `vm_skip` caching for typed buffers (W12-266).
     typed_buf_cse: bool,
     /// Block-local typed-buffer `(tex, at) -> (t_var, s_var, w_var)` cache for `self.cur`.
-    local_tbuf: HashMap<(String, String), (String, String, String)>,
+    local_tbuf: FxHashMap<(String, String), (String, String, String)>,
     /// Typed-buffer access counts in `self.cur`, keyed by `(heap_slot, uav, component_type)`.
-    local_tbuf_counts: HashMap<(V, bool, u32), usize>,
+    local_tbuf_counts: FxHashMap<(V, bool, u32), usize>,
     /// Counter for block-local typed-buffer CSE variable names.
     local_tbuf_vars: usize,
     /// Anticipatable `vm_skip(res, slot)` variables hoisted at 3-way typed-buffer diamond heads.
-    tbuf_skips: HashMap<V, Vec<(usize, String)>>,
+    tbuf_skips: FxHashMap<V, Vec<(usize, String)>>,
     /// Single variable name per `slot` reused across sibling diamond heads.
-    tbuf_skip_var_for_slot: HashMap<V, String>,
+    tbuf_skip_var_for_slot: FxHashMap<V, String>,
     /// Number of distinct hoisted `vm_skip` variables (capped at `MAX_TBUF_SKIP_VARS`).
     tbuf_skip_vars: usize,
     /// [`Options::agx_uniform`]: uniform-base `UReg64` bounds & descriptor caching (W12-284).
@@ -426,14 +427,14 @@ impl<'a> P<'a> {
             io,
             local,
             hoisted: String::new(),
-            hoist_names: HashMap::new(),
+            hoist_names: FxHashMap::default(),
             at_entry: true,
             addr: options.addr,
             limit: options.source_limit,
             cur: 0,
             def_block,
             cache_on: io.is_none() || options.bounds_v2 || options.bounds_v3,
-            caches: HashMap::new(),
+            caches: FxHashMap::default(),
             cache_decls: String::new(),
             cache_vars: 0,
             demote: io.is_some() && discard_falls_through(m),
@@ -441,7 +442,7 @@ impl<'a> P<'a> {
             rays: options.rays,
             rq_decls: String::new(),
             narrow64,
-            trunc_lo: HashMap::new(),
+            trunc_lo: FxHashMap::default(),
             unprinted: Vec::new(),
             lean: options.lean,
             fast_bounds: options.fast_bounds,
@@ -454,15 +455,15 @@ impl<'a> P<'a> {
             bv2_dom_guards: Vec::new(),
             bv2_guard_vars: 0,
             tex_read: options.tex_read,
-            tex_dim_caches: HashMap::new(),
+            tex_dim_caches: FxHashMap::default(),
             tex_dim_vars: 0,
-            bool_subst: HashMap::new(),
+            bool_subst: FxHashMap::default(),
             typed_buf_cse: options.typed_buf_cse,
-            local_tbuf: HashMap::new(),
-            local_tbuf_counts: HashMap::new(),
+            local_tbuf: FxHashMap::default(),
+            local_tbuf_counts: FxHashMap::default(),
             local_tbuf_vars: 0,
-            tbuf_skips: HashMap::new(),
-            tbuf_skip_var_for_slot: HashMap::new(),
+            tbuf_skips: FxHashMap::default(),
+            tbuf_skip_var_for_slot: FxHashMap::default(),
             tbuf_skip_vars: 0,
             agx_uniform: options.agx_uniform,
             agx_fp16_sat: options.agx_fp16_sat,
@@ -4539,7 +4540,7 @@ impl<'a> P<'a> {
 /// sampling and level queries (derivatives of the lane's quad) and helper-lane tests read the
 /// quad alone, which is the same four lanes in a wave of 32 or 64. The instructions in `exempt`
 /// (first-lane reads proven alike in both widths, [`super::fragment::wave_first`]) are passed over.
-pub(super) fn wave_size_dependent(m: &Module, exempt: &std::collections::HashSet<u32>) -> Option<String> {
+pub(super) fn wave_size_dependent(m: &Module, exempt: &crate::fxhash::FxHashSet<u32>) -> Option<String> {
     let reached = m.view_reached();
     for b in (0..m.view_block_count()).filter(|&b| reached[b]) {
         for &i in m.view_body(b) {

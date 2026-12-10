@@ -10,7 +10,7 @@ pub(crate) static THREE_D_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// the `Metal native present` marks the run tools read go on.
 pub(crate) fn null_present(frame: u64) -> bool {
     let frames_3d = THREE_D_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::ab::presented_3d(frames_3d);
+    crate::ab::presented_3d(frames_3d, crate::ab::FrameWork::default());
     #[cfg(windows)]
     if super::metal_submit_trace::active() {
         super::metal_submit_trace::on_present_end(frame, Some(frames_3d));

@@ -31,11 +31,11 @@
 //! Strictly OFF by default: when unset or `0`/`off`, nothing changes in DXIL, Direct MSL,
 //! cache keys, or AIR shard tags.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::wave::{Op as WaveOp, Section, Shape};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Exit, Inst, Program, Reg, Users, Value};
 use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
 
 /// Maximum uniform atoms enumerated in `deviates_only_idle` (`2^n` assignments).
@@ -129,23 +129,23 @@ pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DietPlan {
     /// Part A: wave-wide branches admitted to per-half (`Structured::host_wide`).
-    pub host_wide: HashSet<usize>,
+    pub host_wide: FxHashSet<usize>,
     /// Part A: `(branch_block, join_block)` for forward `host_wide` branches (DXIL verified).
     pub forward_joins: Vec<(usize, usize)>,
     /// Part A: `(header_block, latch_block, exit_block)` for local-loop `host_wide` latches (DXIL verified).
     pub loop_exits: Vec<(usize, usize, usize)>,
     /// Part A: IR blocks inside any `host_wide` region or local loop; any loop header in this
     /// set uses a dedicated per-half back-edge budget alloca instead of the shared outer budget.
-    pub local_loop_headers: HashSet<usize>,
+    pub local_loop_headers: FxHashSet<usize>,
     /// Part A: VGPR SSA values whose raw pre-select value is wave-uniform and needed by a
     /// `uniform_first_lanes` read.
-    pub uniform_vgprs: HashSet<Value>,
+    pub uniform_vgprs: FxHashSet<Value>,
     /// Part A: `v_readfirstlane_b32` destination SSA values whose source is in `uniform_vgprs`.
-    pub uniform_first_lanes: HashSet<Value>,
+    pub uniform_first_lanes: FxHashSet<Value>,
     /// Part B: `Shape::Active` reduction output SSA values lowered per-half (no exchange).
-    pub local_reductions: HashSet<Value>,
+    pub local_reductions: FxHashSet<Value>,
     /// Part B: `s_ff1_i32_b64` output SSA values lowered per-half (no exchange).
-    pub local_firsts: HashSet<Value>,
+    pub local_firsts: FxHashSet<Value>,
 }
 
 impl DietPlan {
@@ -312,7 +312,7 @@ fn forward_region(p: &Program, b: usize, join: usize) -> Result<Vec<usize>, Why>
 
 /// Natural loop of back-edge `latch -> header` (where `header` dominates `latch`).
 fn natural_loop(p: &Program, header: usize, latch: usize) -> Vec<usize> {
-    let mut in_loop = HashSet::new();
+    let mut in_loop = FxHashSet::default();
     in_loop.insert(header);
     let mut stack = Vec::new();
     if in_loop.insert(latch) {
@@ -334,7 +334,7 @@ fn natural_loop(p: &Program, header: usize, latch: usize) -> Vec<usize> {
 // Boolean SAT & Idle-Half Deviation Proof
 // ---------------------------------------------------------------------------
 
-fn sat(bools: &Bools, lits: &[(Bool, bool)], fixed: &mut HashMap<Atom, bool>, budget: &mut u32) -> bool {
+fn sat(bools: &Bools, lits: &[(Bool, bool)], fixed: &mut FxHashMap<Atom, bool>, budget: &mut u32) -> bool {
     if *budget == 0 {
         return true;
     }
@@ -387,7 +387,7 @@ pub(crate) fn deviates_only_idle(bools: &Bools, when: Bool, any: bool, exec: Boo
         return false;
     }
     for bits in 0u32..(1u32 << uniform.len()) {
-        let mut fixed: HashMap<Atom, bool> = uniform
+        let mut fixed: FxHashMap<Atom, bool> = uniform
             .iter()
             .enumerate()
             .map(|(i, &a)| (a, (bits >> i) & 1 == 1))
@@ -445,8 +445,8 @@ fn prove_exec_subset(
     bound_bool: Bool,
     loop_header: Option<usize>,
 ) -> Result<(), Why> {
-    let region_set: HashSet<usize> = region.iter().copied().collect();
-    let mut candidates: HashSet<Value> = HashSet::new();
+    let region_set: FxHashSet<usize> = region.iter().copied().collect();
+    let mut candidates: FxHashSet<Value> = FxHashSet::default();
     let mut exec_values: Vec<Value> = Vec::new();
 
     // Collect all scalar mask values defined inside `region` (candidate phis + insts).
@@ -479,7 +479,7 @@ fn prove_exec_subset(
     }
 
     // Helper: known subset of `bound` via BDD `st.masks` or identity.
-    let mut bdd_subset: HashMap<Value, bool> = HashMap::new();
+    let mut bdd_subset: FxHashMap<Value, bool> = FxHashMap::default();
     let mut is_bdd_sub = |v: Value| -> bool {
         if v == bound {
             return true;
@@ -491,17 +491,17 @@ fn prove_exec_subset(
             if m == Bool::FALSE || m == bound_bool {
                 return true;
             }
-            let mut fixed = HashMap::new();
+            let mut fixed = FxHashMap::default();
             let mut budget = SAT_BUDGET;
             !sat(&st.bools, &[(m, true), (bound_bool, false)], &mut fixed, &mut budget)
         })
     };
 
     // Greatest fixed point: start with all in-region candidates assumed subset, then shrink.
-    let mut subset: HashSet<Value> = candidates.clone();
+    let mut subset: FxHashSet<Value> = candidates.clone();
     subset.insert(bound);
 
-    let check_op_sub = |inst: &Inst, dst: Value, subset: &HashSet<Value>, is_bdd_sub: &mut dyn FnMut(Value) -> bool| -> bool {
+    let check_op_sub = |inst: &Inst, dst: Value, subset: &FxHashSet<Value>, is_bdd_sub: &mut dyn FnMut(Value) -> bool| -> bool {
         if is_bdd_sub(dst) {
             return true;
         }
@@ -645,9 +645,9 @@ fn scalar_effect(name: &str) -> bool {
 fn crosses_lanes(
     st: &Structured,
     inst: &Inst,
-    uniform_first_lanes: &HashSet<Value>,
-    local_firsts: &HashSet<Value>,
-    local_reduction_insts: &HashSet<(usize, usize)>,
+    uniform_first_lanes: &FxHashSet<Value>,
+    local_firsts: &FxHashSet<Value>,
+    local_reduction_insts: &FxHashSet<(usize, usize)>,
     site: (usize, usize),
 ) -> bool {
     if local_reduction_insts.contains(&site) {
@@ -695,14 +695,14 @@ fn find_uniform_first_lanes(
     p: &Program,
     st: &Structured,
     dom: &[Vec<u64>],
-    per_half_blocks: &HashSet<usize>,
-    per_half_joins: &HashSet<usize>,
-) -> (HashSet<Value>, HashSet<Value>) {
+    per_half_blocks: &FxHashSet<usize>,
+    per_half_joins: &FxHashSet<usize>,
+) -> (FxHashSet<Value>, FxHashSet<Value>) {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
 
     // Track blocks dominated by a non-taken `s_cbranch_execz` on a specific EXEC value, so we
     // know `EXEC != 0` at those blocks.
-    let mut nonzero_exec_blocks: HashMap<usize, HashSet<Value>> = HashMap::new();
+    let mut nonzero_exec_blocks: FxHashMap<usize, FxHashSet<Value>> = FxHashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         let Some(last) = block.insts.last() else { continue };
         if last.name() != "s_cbranch_execz" {
@@ -733,9 +733,9 @@ fn find_uniform_first_lanes(
 
     // Collect pure-uniform VALU candidates (outside `per_half_blocks`) and VGPR phis
     // (outside `per_half_blocks` and `per_half_joins`).
-    let mut is_pure_valu_candidate: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut phi_map: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut everywhere: HashSet<Value> = HashSet::new();
+    let mut is_pure_valu_candidate: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
+    let mut phi_map: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
+    let mut everywhere: FxHashSet<Value> = FxHashSet::default();
 
     for (b, block) in p.blocks.iter().enumerate() {
         if per_half_blocks.contains(&b) {
@@ -785,7 +785,7 @@ fn find_uniform_first_lanes(
         }
     }
 
-    let valu_operands_everywhere = |b: usize, i: usize, everywhere: &HashSet<Value>| -> bool {
+    let valu_operands_everywhere = |b: usize, i: usize, everywhere: &FxHashSet<Value>| -> bool {
         let inst = &p.blocks[b].insts[i];
         let Fields::Valu(vu) = &inst.fields else { unreachable!() };
         vu.src.iter().all(|op| match *op {
@@ -835,7 +835,7 @@ fn find_uniform_first_lanes(
     // - any VALU candidate (guarded or unguarded) whose VGPR inputs are ALL in `everywhere`
     //   (NEVER reading a lane-guarded VGPR operand!) and scalar inputs are non-mask wave-uniform;
     // - any non-per-half VGPR phi whose incoming args are all in `same`.
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: FxHashSet<Value> = FxHashSet::default();
     for (&v, &(b, i)) in &is_pure_valu_candidate {
         if valu_operands_everywhere(b, i, &everywhere) {
             same.insert(v);
@@ -869,7 +869,7 @@ fn find_uniform_first_lanes(
     // - A guarded def covers `inst_exec[b][i]`.
     // - A phi at `b` covers `exec_in(p, b)` if on every incoming edge `pred -> b`,
     //   `exec_out(pred)` is covered by `def_exec[arg]` (same SSA value or unguarded).
-    let mut def_covers: HashMap<Value, Option<Value>> = HashMap::new(); // None = all lanes, Some(e) = lanes in e
+    let mut def_covers: FxHashMap<Value, Option<Value>> = FxHashMap::default(); // None = all lanes, Some(e) = lanes in e
     for &v in &same {
         if let Some(&(b, i)) = is_pure_valu_candidate.get(&v) {
             if st.guards[b][i].is_none() {
@@ -922,7 +922,7 @@ fn find_uniform_first_lanes(
         let (Some(&um), Some(&dm)) = (st.masks.get(&use_e), st.masks.get(&def_e)) else {
             return false;
         };
-        let mut fixed = HashMap::new();
+        let mut fixed = FxHashMap::default();
         let mut budget = SAT_BUDGET;
         !sat(&st.bools, &[(um, true), (dm, false)], &mut fixed, &mut budget)
     };
@@ -937,7 +937,7 @@ fn find_uniform_first_lanes(
     };
 
     // Collect `v_readfirstlane_b32` sites that pass all checks.
-    let mut uniform_first_lanes: HashSet<Value> = HashSet::new();
+    let mut uniform_first_lanes: FxHashSet<Value> = FxHashSet::default();
     let mut root_vgprs: Vec<Value> = Vec::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -964,7 +964,7 @@ fn find_uniform_first_lanes(
 
     // Collect only the transitive closure of `uniform_vgprs` actually needed by `uniform_first_lanes`
     // (roots and recursive phi incoming values; VALU operands are read from `self.vals`).
-    let mut needed: HashSet<Value> = HashSet::new();
+    let mut needed: FxHashSet<Value> = FxHashSet::default();
     let mut stack = root_vgprs;
     while let Some(v) = stack.pop() {
         if !needed.insert(v) {
@@ -1019,31 +1019,31 @@ fn is_side_effect_free_in_atomic_region(inst: &Inst) -> bool {
 
 /// Result of Part B analysis.
 struct CommutingAtomics {
-    local_reductions: HashSet<Value>,
-    local_firsts: HashSet<Value>,
+    local_reductions: FxHashSet<Value>,
+    local_firsts: FxHashSet<Value>,
     /// `(block, inst)` inside matched whole-wave sections (so `crosses_lanes` ignores them).
-    local_reduction_insts: HashSet<(usize, usize)>,
+    local_reduction_insts: FxHashSet<(usize, usize)>,
     /// `s_cbranch_execz` blocks after matched `v_cmpx_eq_i32` (may be made `host_wide`).
-    local_atomic_branches: HashSet<usize>,
+    local_atomic_branches: FxHashSet<usize>,
 }
 
 fn find_commuting_atomics(
     p: &Program,
     st: &Structured,
-    sections: &[HashMap<usize, Section>],
+    sections: &[FxHashMap<usize, Section>],
     pdom: &[Option<usize>],
 ) -> CommutingAtomics {
     let mut out = CommutingAtomics {
-        local_reductions: HashSet::new(),
-        local_firsts: HashSet::new(),
-        local_reduction_insts: HashSet::new(),
-        local_atomic_branches: HashSet::new(),
+        local_reductions: FxHashSet::default(),
+        local_firsts: FxHashSet::default(),
+        local_reduction_insts: FxHashSet::default(),
+        local_atomic_branches: FxHashSet::default(),
     };
 
     // Map every SSA Value to its defining (block, inst_idx), and count total uses.
-    let mut def_site: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut use_sites: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-    let mut phi_uses: HashSet<Value> = HashSet::new();
+    let mut def_site: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
+    let mut use_sites: FxHashMap<Value, Vec<(usize, usize)>> = FxHashMap::default();
+    let mut phi_uses: FxHashSet<Value> = FxHashSet::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             for &a in &phi.args {
@@ -1061,7 +1061,7 @@ fn find_commuting_atomics(
     }
 
     // Index all `Shape::Active` reduction outputs: `val -> (op, mask_bool, block, start, end)`.
-    let mut reductions: HashMap<Value, (WaveOp, Bool, usize, usize, usize)> = HashMap::new();
+    let mut reductions: FxHashMap<Value, (WaveOp, Bool, usize, usize, usize)> = FxHashMap::default();
     for (b, secs) in sections.iter().enumerate() {
         for (&start, sec) in secs {
             for (&w, &sh) in &sec.shapes {
@@ -1122,7 +1122,7 @@ fn find_commuting_atomics(
                 if dm == target_mask {
                     return true;
                 }
-                let mut fixed = HashMap::new();
+                let mut fixed = FxHashMap::default();
                 let mut budget = SAT_BUDGET;
                 !sat(&st.bools, &[(target_mask, true), (dm, false)], &mut fixed, &mut budget)
             };
@@ -1180,7 +1180,7 @@ fn find_commuting_atomics(
             if region.is_empty() {
                 continue;
             }
-            let region_set: HashSet<usize> = region.iter().copied().collect();
+            let region_set: FxHashSet<usize> = region.iter().copied().collect();
             // Require acyclic region and no live-out scalars.
             if region.iter().any(|&r| p.blocks[r].exit.successors().contains(&b)) {
                 continue;
@@ -1188,12 +1188,12 @@ fn find_commuting_atomics(
 
             // Inspect every instruction in `region`: must be either side-effect-free or a
             // return-value-unused commuting `buffer_atomic_*` fed by a matching reduction.
-            let mut matched_reds: HashSet<Value> = HashSet::new();
-            let mut chain_vals: HashSet<Value> = HashSet::new();
+            let mut matched_reds: FxHashSet<Value> = FxHashSet::default();
+            let mut chain_vals: FxHashSet<Value> = FxHashSet::default();
             let mut atomic_count = 0usize;
             let mut region_ok = true;
-            let mut region_scalars: HashSet<Value> = HashSet::new();
-            let mut region_vgprs: HashSet<Value> = HashSet::new();
+            let mut region_scalars: FxHashSet<Value> = FxHashSet::default();
+            let mut region_vgprs: FxHashSet<Value> = FxHashSet::default();
 
             for &r in &region {
                 for phi in &p.blocks[r].phis {
@@ -1362,9 +1362,9 @@ fn find_commuting_atomics(
 /// exact integer `Shape::Active` reduction with `mask_bool`.
 fn trace_commuting_data(
     p: &Program,
-    def_site: &HashMap<Value, (usize, usize)>,
-    reductions: &HashMap<Value, (WaveOp, Bool, usize, usize, usize)>,
-    region_set: &HashSet<usize>,
+    def_site: &FxHashMap<Value, (usize, usize)>,
+    reductions: &FxHashMap<Value, (WaveOp, Bool, usize, usize, usize)>,
+    region_set: &FxHashSet<usize>,
     start_val: Value,
     atomic_name: &str,
     mask_bool: Bool,
@@ -1409,61 +1409,56 @@ fn trace_commuting_data(
 // Part A-2: Minimal-Sync Scheduled Local Branches & Local Loops
 // ---------------------------------------------------------------------------
 
-fn no_live_out_scalars(p: &Program, region: &[usize]) -> Result<(), Why> {
-    let inside: HashSet<usize> = region.iter().copied().collect();
-    let is_exec = |r: Reg| matches!(r, Reg::S(n) if n == EXEC || n == EXEC + 1);
-    let mut defined: HashSet<Value> = HashSet::new();
+/// Whether no scalar the region defines (SGPR or SCC, not EXEC), directly or
+/// through phis outside it, is read past the region or joined into EXEC there.
+/// `users`: the users of `p`'s values.
+fn no_live_out_scalars(p: &Program, users: &Users, region: &[usize]) -> Result<(), Why> {
+    let inside: FxHashSet<usize> = region.iter().copied().collect();
+    let scalar = |r: Reg| !matches!(r, Reg::V(_)) && !is_exec(r);
+    let mut tainted: FxHashSet<Value> = FxHashSet::default();
+    let mut todo = Vec::new();
     for &r in region {
         let block = &p.blocks[r];
-        for phi in &block.phis {
-            if !matches!(phi.reg, Reg::V(_)) && !is_exec(phi.reg) {
-                defined.insert(phi.value);
-            }
-        }
-        for i in &block.insts {
-            for &(reg, v) in &i.writes {
-                if !matches!(reg, Reg::V(_)) && !is_exec(reg) {
-                    defined.insert(v);
-                }
+        let phis = block.phis.iter().map(|phi| (phi.reg, phi.value));
+        let writes = block.insts.iter().flat_map(|i| i.writes.iter().copied());
+        for (_, v) in phis.chain(writes).filter(|&(reg, _)| scalar(reg)) {
+            if tainted.insert(v) {
+                todo.push(v);
             }
         }
     }
-    let mut tainted = defined;
-    loop {
-        crate::budget::check();
-        let mut grew = false;
-        for (r, block) in p.blocks.iter().enumerate() {
-            crate::budget::tick();
-            if inside.contains(&r) {
-                continue;
-            }
-            for phi in &block.phis {
-                if !matches!(phi.reg, Reg::V(_))
-                    && !is_exec(phi.reg)
-                    && !tainted.contains(&phi.value)
-                    && phi.args.iter().any(|a| tainted.contains(a))
-                {
-                    tainted.insert(phi.value);
-                    grew = true;
-                }
+    while let Some(v) = todo.pop() {
+        crate::budget::tick();
+        for &(b, k) in users.phis_of(v) {
+            let phi = &p.blocks[b].phis[k];
+            if !inside.contains(&b) && scalar(phi.reg) && tainted.insert(phi.value) {
+                todo.push(phi.value);
             }
         }
-        if !grew {
-            break;
+    }
+    // The first block past the region with such a use, and there a read
+    // before a join into EXEC.
+    let mut first: Option<(usize, bool)> = None;
+    for &v in &tainted {
+        let reads = users.insts_of(v).iter().map(|&(b, _)| (b, false));
+        let joins = users
+            .phis_of(v)
+            .iter()
+            .filter(|&&(b, k)| is_exec(p.blocks[b].phis[k].reg))
+            .map(|&(b, _)| (b, true));
+        for at in reads.chain(joins).filter(|(b, _)| !inside.contains(b)) {
+            first = Some(first.map_or(at, |f| f.min(at)));
         }
     }
-    for (r, block) in p.blocks.iter().enumerate() {
-        if inside.contains(&r) {
-            continue;
-        }
-        if block.insts.iter().any(|i| i.reads.iter().any(|(_, v)| tainted.contains(v))) {
-            return Err("a scalar of the region read past it");
-        }
-        if block.phis.iter().any(|phi| is_exec(phi.reg) && phi.args.iter().any(|a| tainted.contains(a))) {
-            return Err("a scalar of the region joined into EXEC");
-        }
+    match first {
+        None => Ok(()),
+        Some((_, false)) => Err("a scalar of the region read past it"),
+        Some((_, true)) => Err("a scalar of the region joined into EXEC"),
     }
-    Ok(())
+}
+
+fn is_exec(r: Reg) -> bool {
+    matches!(r, Reg::S(n) if n == EXEC || n == EXEC + 1)
 }
 
 /// Admitted local branch shape.
@@ -1490,9 +1485,10 @@ fn check_local_branch(
     b: usize,
     dom: &[Vec<u64>],
     pdom: &[Option<usize>],
-    uniform_first_lanes: &HashSet<Value>,
-    local_firsts: &HashSet<Value>,
-    local_reduction_insts: &HashSet<(usize, usize)>,
+    uniform_first_lanes: &FxHashSet<Value>,
+    local_firsts: &FxHashSet<Value>,
+    local_reduction_insts: &FxHashSet<(usize, usize)>,
+    users: &Users,
 ) -> Result<LocalShape, Why> {
     let LaneExit::Branch { when, .. } = st.exits[b] else {
         return Err("not a branch");
@@ -1527,7 +1523,7 @@ fn check_local_branch(
                 body.push(cont);
                 body.sort_unstable();
             }
-            let body_set: HashSet<usize> = body.iter().copied().collect();
+            let body_set: FxHashSet<usize> = body.iter().copied().collect();
             if body_set.contains(&exit) {
                 return Err("loop exit inside loop body");
             }
@@ -1584,7 +1580,7 @@ fn check_local_branch(
             let Some(&be_bool) = st.masks.get(&back_exec) else {
                 return Err("loop back-edge EXEC is no known mask");
             };
-            let mut fixed = HashMap::new();
+            let mut fixed = FxHashMap::default();
             let mut budget = SAT_BUDGET;
             let bounded_by_when = !sat(
                 &st.bools,
@@ -1593,7 +1589,7 @@ fn check_local_branch(
                 &mut budget,
             );
             let bounded_by_scc = scc_mask.is_some_and(|sm| {
-                let mut f = HashMap::new();
+                let mut f = FxHashMap::default();
                 let mut bg = SAT_BUDGET;
                 !sat(&st.bools, &[(be_bool, true), (sm, false)], &mut f, &mut bg)
             });
@@ -1624,7 +1620,7 @@ fn check_local_branch(
                 let Some(&le_bool) = st.masks.get(&latch_exec) else {
                     return Err("loop exit EXEC escapes and is no known mask");
                 };
-                let mut f = HashMap::new();
+                let mut f = FxHashMap::default();
                 let mut bg = SAT_BUDGET;
                 let exit_by_when = !sat(
                     &st.bools,
@@ -1633,7 +1629,7 @@ fn check_local_branch(
                     &mut bg,
                 );
                 let exit_by_scc = scc_mask.is_some_and(|sm| {
-                    let mut f2 = HashMap::new();
+                    let mut f2 = FxHashMap::default();
                     let mut bg2 = SAT_BUDGET;
                     !sat(&st.bools, &[(le_bool, true), (sm, false)], &mut f2, &mut bg2)
                 });
@@ -1641,7 +1637,7 @@ fn check_local_branch(
                     return Err("loop exit EXEC escapes without being bounded by latch condition");
                 }
             }
-            no_live_out_scalars(p, &body)?;
+            no_live_out_scalars(p, users, &body)?;
             return Ok(LocalShape::Loop { header, exit, body });
         }
     }
@@ -1665,7 +1661,7 @@ fn check_local_branch(
         }
     }
     prove_exec_subset(p, st, &region, exec, e, None)?;
-    no_live_out_scalars(p, &region)?;
+    no_live_out_scalars(p, users, &region)?;
     Ok(LocalShape::Forward { join, region })
 }
 
@@ -1680,7 +1676,7 @@ fn check_local_branch(
 pub(crate) fn plan(
     p: &Program,
     st: &Structured,
-    wide: &HashSet<usize>,
+    wide: &FxHashSet<usize>,
     group: u32,
     scheduled: bool,
 ) -> DietPlan {
@@ -1694,11 +1690,11 @@ pub(crate) fn plan(
 
     // Part A-1: Guarded uniform `v_readfirstlane` (scheduled form only; split-form `v_readfirstlane`
     // without an exchange saves 0 barriers and would cause no-op DXIL churn).
-    let empty_blocks = HashSet::new();
+    let empty_blocks = FxHashSet::default();
     let (mut uniform_vgprs, mut uniform_first_lanes) = if scheduled && m.sync {
         find_uniform_first_lanes(p, st, &dom, &empty_blocks, &empty_blocks)
     } else {
-        (HashSet::new(), HashSet::new())
+        (FxHashSet::default(), FxHashSet::default())
     };
 
     // Part B: Per-half commuting atomics without return
@@ -1709,26 +1705,27 @@ pub(crate) fn plan(
         find_commuting_atomics(p, st, &sections, &pdom)
     } else {
         CommutingAtomics {
-            local_reductions: HashSet::new(),
-            local_firsts: HashSet::new(),
-            local_reduction_insts: HashSet::new(),
-            local_atomic_branches: HashSet::new(),
+            local_reductions: FxHashSet::default(),
+            local_firsts: FxHashSet::default(),
+            local_reduction_insts: FxHashSet::default(),
+            local_atomic_branches: FxHashSet::default(),
         }
     };
 
     // Part A-2: Minimal-sync local branches & local loops (scheduled form, 64-thread group)
-    let mut host_wide = HashSet::new();
+    let mut host_wide = FxHashSet::default();
     let mut forward_joins = Vec::new();
     let mut loop_exits = Vec::new();
-    let mut local_loop_headers = HashSet::new();
+    let mut local_loop_headers = FxHashSet::default();
 
     if scheduled && m.sync && group == 64 && !wide.is_empty() {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let mut sorted: Vec<usize> = wide.iter().copied().collect();
         sorted.sort_unstable();
+        let users = Users::new(p);
         let shapes = loop {
             crate::budget::check();
-            let mut shapes: HashMap<usize, LocalShape> = HashMap::new();
+            let mut shapes: FxHashMap<usize, LocalShape> = FxHashMap::default();
             for &b in &sorted {
                 crate::budget::check();
                 match check_local_branch(
@@ -1740,6 +1737,7 @@ pub(crate) fn plan(
                     &uniform_first_lanes,
                     &atomics.local_firsts,
                     &atomics.local_reduction_insts,
+                    &users,
                 ) {
                     Ok(shape) => {
                         shapes.insert(b, shape);
@@ -1773,8 +1771,8 @@ pub(crate) fn plan(
             // Mutual consistency between Part A-1 and Part A-2: no `uniform_vgprs` value may be
             // defined inside a per-half region or joined at a per-half join/exit (since halves can
             // take different paths through a per-half region and produce different VGPR values).
-            let mut per_half_blocks = HashSet::new();
-            let mut per_half_joins = HashSet::new();
+            let mut per_half_blocks = FxHashSet::default();
+            let mut per_half_joins = FxHashSet::default();
             for shape in shapes.values() {
                 per_half_blocks.extend(shape.blocks().iter().copied());
                 match *shape {

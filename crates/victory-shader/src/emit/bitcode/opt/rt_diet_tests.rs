@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::super::super::{Attr, Bin, Cast, Module, Op, Term, TypeDef, V};
 use super::super::RT_DIET;
@@ -32,7 +32,7 @@ fn kit(rays: bool) -> Kit {
 }
 
 /// The integer value of `v` with input `n` (the `n`th read) given by `inputs[n]`.
-fn eval(m: &Module, v: V, inputs: &[u32], memo: &mut HashMap<u32, u64>) -> u64 {
+fn eval(m: &Module, v: V, inputs: &[u32], memo: &mut FxHashMap<u32, u64>) -> u64 {
     let bits_of = |m: &Module, v: V| match m.types[m.type_of(v).0 as usize] {
         TypeDef::Int(b) => b,
         ref t => panic!("{t:?}"),
@@ -82,7 +82,7 @@ fn eval(m: &Module, v: V, inputs: &[u32], memo: &mut HashMap<u32, u64>) -> u64 {
 
 /// The values the module's stores keep, for `inputs`.
 fn stored(m: &Module, b: usize, inputs: &[u32]) -> Vec<u64> {
-    let mut memo = HashMap::new();
+    let mut memo = FxHashMap::default();
     m.blocks[b]
         .body
         .iter()

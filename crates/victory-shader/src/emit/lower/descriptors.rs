@@ -93,21 +93,7 @@ impl<'a> Lower<'a> {
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
         let blocks = &self.x.p.blocks;
-        let readers = self.readers.get_or_init(|| {
-            let mut m: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-            for (b, block) in blocks.iter().enumerate() {
-                for (k, i) in block.insts.iter().enumerate() {
-                    for r in &i.reads {
-                        let at = m.entry(r.1).or_default();
-                        if at.last() != Some(&(b, k)) {
-                            at.push((b, k));
-                        }
-                    }
-                }
-            }
-            m
-        });
-        readers.get(&v).into_iter().flatten().any(|&(b, k)| {
+        self.users().insts_of(v).iter().any(|&(b, k)| {
             let i = &blocks[b].insts[k];
             let name = i.name();
             let moves = matches!(
@@ -334,18 +320,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let descriptor_uses = self.descriptor_uses();
+        let uses = |of: Site| descriptor_uses.get(&of).into_iter().flatten().copied();
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };
@@ -374,7 +350,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
             let source = lane_source(i.read(Reg::S(*code))?)?;
-            Some((source, self.konst_operand(&HashMap::new(), i, shift, &mut 0)? & 31))
+            Some((source, self.konst_operand(&FxHashMap::default(), i, shift, &mut 0)? & 31))
         };
         let address = self.scalar.get(&site).copied();
         let twin = || {
@@ -547,13 +523,29 @@ impl<'a> Lower<'a> {
         self.descriptor_words(inst, site, code..code + count as u8, first, props, image)
     }
 
+    /// For each load: the resource descriptors whose source has a leaf it
+    /// loads, in descriptor order, with the first dword of that descriptor's
+    /// first such leaf. Made on first use.
+    fn descriptor_uses(&self) -> &FxHashMap<Site, Vec<(Site, u8)>> {
+        self.descriptor_uses.get_or_init(|| {
+            let mut uses: FxHashMap<Site, Vec<(Site, u8)>> = FxHashMap::default();
+            for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                let mut seen = FxHashSet::default();
+                for l in d.source.leaves() {
+                    if let Source::Loaded { load, first } = *l
+                        && seen.insert(load)
+                    {
+                        uses.entry(load).or_default().push((d.site, first));
+                    }
+                }
+            }
+            uses
+        })
+    }
+
     fn load_reads_only_word(&self, load: &Inst, code: u8, word: u8) -> bool {
-        let read = |v| {
-            self.x.p.blocks.iter().any(|b| {
-                b.phis.iter().any(|p| p.args.contains(&v))
-                    || b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
-            })
-        };
+        let users = self.users();
+        let read = |v| !users.phis_of(v).is_empty() || !users.insts_of(v).is_empty();
         let reg = Reg::S(code + word);
         load.write(reg).is_some_and(read)
             && load.writes.iter().all(|&(r, v)| r == reg || !read(v))
@@ -563,30 +555,30 @@ impl<'a> Lower<'a> {
     /// distinguishes it from a null view when the code only reads the width
     /// bits, tests the whole word against zero, or uses it as a descriptor.
     fn width_bits_or_null_test(&self, v: Value) -> bool {
+        let users = self.users();
+        if !users.phis_of(v).is_empty() {
+            return false;
+        }
         let mut compared = false;
-        for block in &self.x.p.blocks {
-            if block.phis.iter().any(|phi| phi.args.contains(&v)) {
-                return false;
+        for &(b, k) in users.insts_of(v) {
+            let i = &self.x.p.blocks[b].insts[k];
+            if matches!(i.fields, Fields::Image { .. }) {
+                continue;
             }
-            for i in block.insts.iter().filter(|i| i.reads.iter().any(|read| read.1 == v)) {
-                if matches!(i.fields, Fields::Image { .. }) {
-                    continue;
-                }
-                let Fields::Sop { src, .. } = &i.fields else { return false };
-                let [a, b] = src.as_slice() else { return false };
-                let is_word = |op: &Operand| match op {
-                    Operand::Scalar { code, .. } => i.read(Reg::S(*code)) == Some(v),
-                    _ => false,
-                };
-                let constant = |op| self.konst_operand(&HashMap::new(), i, op, &mut 0);
-                match i.name() {
-                    "s_bfe_u32" | "s_lshr_b32"
-                        if is_word(a) && constant(b).is_some_and(|shift| shift & 31 >= 30) => {}
-                    "s_cmp_eq_i32" | "s_cmp_lg_i32" | "s_cmp_eq_u32" | "s_cmp_lg_u32"
-                        if is_word(a) && constant(b) == Some(0)
-                            || is_word(b) && constant(a) == Some(0) => compared = true,
-                    _ => return false,
-                }
+            let Fields::Sop { src, .. } = &i.fields else { return false };
+            let [a, b] = src.as_slice() else { return false };
+            let is_word = |op: &Operand| match op {
+                Operand::Scalar { code, .. } => i.read(Reg::S(*code)) == Some(v),
+                _ => false,
+            };
+            let constant = |op| self.konst_operand(&FxHashMap::default(), i, op, &mut 0);
+            match i.name() {
+                "s_bfe_u32" | "s_lshr_b32"
+                    if is_word(a) && constant(b).is_some_and(|shift| shift & 31 >= 30) => {}
+                "s_cmp_eq_i32" | "s_cmp_lg_i32" | "s_cmp_eq_u32" | "s_cmp_lg_u32"
+                    if is_word(a) && constant(b) == Some(0)
+                        || is_word(b) && constant(a) == Some(0) => compared = true,
+                _ => return false,
             }
         }
         compared

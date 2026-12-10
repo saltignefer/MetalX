@@ -707,6 +707,11 @@ gp_call(struct sb_msg *m) {
       gp_consume(p->object, p->pass, p->base, out + 2, span, written);
     return st;
   }
+  case VM_GPU_PROFILE_ENCODE_ACCEL:
+    /* pass is a PE-side pointer the proxy never marshals (it answers the op
+     * itself, unrun): never one to follow here. */
+    p->ret = 0;
+    return ST_SUCCESS;
   default: /* CAPS, CALIBRATE: as in process */
     return unix_gp(p);
   }

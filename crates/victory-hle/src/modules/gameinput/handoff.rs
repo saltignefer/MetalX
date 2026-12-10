@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use super::{A, PadState};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) enum Signal {
     #[default]
@@ -39,7 +39,7 @@ impl Files {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
     #[default]
     Startup,

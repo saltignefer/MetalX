@@ -28,6 +28,7 @@ use std::sync::{Mutex, PoisonError};
 use super::metal_rt_exec::{Codes, RtState, RunReport, UNSEALED};
 use super::metal_rt_heap::{GrowPlan, HeapPool};
 use crate::rt::{self, ObjectHandle};
+use crate::rt_gpu_sanitize as sanitize;
 
 /// C4: slot 0 (the empty top level) and the top-level slots 1..=8.
 pub(crate) const SLOTS: usize = rt::TLAS_SLOTS + 1;
@@ -317,6 +318,8 @@ fn add_run(total: &mut RunReport, r: &RunReport) {
     total.failed_ops = total.failed_ops.saturating_add(r.failed_ops);
     total.stub_copies = total.stub_copies.saturating_add(r.stub_copies);
     total.truncated_copies = total.truncated_copies.saturating_add(r.truncated_copies);
+    total.past_window = total.past_window.saturating_add(r.past_window);
+    total.refit_rebuilds = total.refit_rebuilds.saturating_add(r.refit_rebuilds);
 }
 
 fn tally_codes(total: &mut BTreeMap<u32, u64>, run: &Codes) {
@@ -551,6 +554,14 @@ impl<B> Windows<B> {
         self.index.get(&va).map(|&i| self.windows[i].len)
     }
 
+    /// The bytes a read from `va` finds in the window there: its length,
+    /// and no more than `linear` says its buffer holds of the title's bytes
+    /// from there now (a refresh may have given it another buffer).
+    pub(crate) fn room(&self, va: u64, linear: impl FnOnce(&B, u64, u64) -> u64) -> Option<u64> {
+        let w = &self.windows[*self.index.get(&va)?];
+        Some(w.len.min(linear(&w.buffer, w.va, w.offset)))
+    }
+
     /// The window starting at `va` holding at least `len` bytes.
     pub(crate) fn find(&self, va: u64, len: u64) -> Option<(&B, u64)> {
         let w = &self.windows[*self.index.get(&va)?];
@@ -642,10 +653,25 @@ pub(crate) enum Unwindowed {
 /// transform windows are used directly and must satisfy Metal alignment.
 /// What `VICTORY_RT_XBOX_DECODE` decodes (format 16 vertices, format 53
 /// indices) Metal reads from staging, not the title: no window for it.
+#[cfg(test)]
 pub(crate) fn geometry_windows<B>(
     desc: &rt::GeometryDesc,
     align: u64,
+    window: impl FnMut(u64, u64) -> Option<(B, u64)>,
+) -> Result<Vec<Window<B>>, Unwindowed> {
+    geometry_windows_used(desc, None, align, window, |_, _, _| 0)
+}
+
+/// [`geometry_windows`] with the vertices the indices name now (`used`,
+/// [`crate::rt_xbox_decode::window_vertices`]): the vertex window holds
+/// that many when it is past `VertexCount`, and is missing when the title
+/// does not map that much.
+pub(crate) fn geometry_windows_used<B>(
+    desc: &rt::GeometryDesc,
+    used: Option<u32>,
+    align: u64,
     mut window: impl FnMut(u64, u64) -> Option<(B, u64)>,
+    room: impl Fn(&B, u64, u64) -> u64,
 ) -> Result<Vec<Window<B>>, Unwindowed> {
     if desc.triangle_count == 0 {
         return Ok(Vec::new());
@@ -653,8 +679,18 @@ pub(crate) fn geometry_windows<B>(
     let index = if desc.xbox.meshlet() { 0 } else { index_bytes(desc.index_type) };
     let mut windows = Vec::with_capacity(3);
     if !desc.xbox.q16 {
-        let len = desc.vertex_bytes().ok_or(Unwindowed::Missing)?;
+        let plain = desc.vertex_bytes().ok_or(Unwindowed::Missing)?;
+        // Past `VertexCount` the plan needs every vertex the indices name:
+        // `VertexCount`'s window would only fail the run at its resolve.
+        let len = match used.filter(|&u| u > desc.vertex_count) {
+            Some(u) => desc.vertex_bytes_for(u).ok_or(Unwindowed::Missing)?,
+            None => plain,
+        };
         let (buffer, offset) = window(desc.vertex_va, len).ok_or(Unwindowed::Missing)?;
+        // Decoded (`VICTORY_RT_XBOX_DECODE`): as far as the buffer holds
+        // the title's bytes from `vertex_va` on (`room`), so indices that
+        // name more by the plan still find their vertices in it.
+        let len = if desc.xbox.on { len.max(room(&buffer, desc.vertex_va, offset)) } else { len };
         // This is a source window, even when the stride or platform alignment
         // requires rebasing. Only the resolved descriptor is handed to Metal.
         windows.push(Window { va: desc.vertex_va, len, buffer, offset });
@@ -718,6 +754,48 @@ fn vertex_window<'run, B>(
     Some(VertexBuffer::Staging(copy.destination))
 }
 
+/// Sanitized packed-vertex staging offsets within one resolve pass, keyed by
+/// `(vertex_va, vertex_count, vertex_stride)` for indexed geometries.
+#[cfg_attr(not(windows), allow(dead_code))]
+type SanitizeVertexCache = HashMap<(u64, u32, u32), u64>;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedSanitize {
+    vertex_offset: u64,
+    index_offset: u64,
+    reused_vertices: bool,
+}
+
+/// Allocate staging copies for one sanitized geometry under `1`.
+/// Indexed geometries sharing `(vertex_va, vertex_count, vertex_stride)` reuse
+/// one packed-vertex staging buffer per resolve pass; unindexed geometries
+/// allocate their own.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stage_sanitize_copies(
+    cache: &mut SanitizeVertexCache,
+    vertex_va: u64,
+    source: &sanitize::Source,
+    align: u64,
+    stage: &mut dyn FnMut(u64, u64) -> Option<u64>,
+) -> Option<StagedSanitize> {
+    let v_align = vertex_alignment(12, align)?;
+    if source.index == sanitize::IndexKind::None {
+        let vertex_offset = stage(source.out_vertex_bytes(), v_align)?;
+        return Some(StagedSanitize { vertex_offset, index_offset: 0, reused_vertices: false });
+    }
+    let key = (vertex_va, source.vertex_count, u32::try_from(source.vertex_stride).ok()?);
+    let (vertex_offset, reused_vertices) = match cache.get(&key).copied() {
+        Some(at) => (at, true),
+        None => (stage(source.out_vertex_bytes(), v_align)?, false),
+    };
+    let index_offset = stage(source.out_index_bytes(), align.max(source.index.bytes()))?;
+    if !reused_vertices {
+        cache.insert(key, vertex_offset);
+    }
+    Some(StagedSanitize { vertex_offset, index_offset, reused_vertices })
+}
+
 fn slim_needs_downgrade(request: Option<&std::ffi::OsStr>, native: impl FnOnce() -> bool) -> bool {
     request.is_some_and(|v| v == "slim") && !native()
 }
@@ -755,7 +833,9 @@ pub(crate) mod native {
     use std::time::Duration;
 
     use victory_metal::accel::{self, AccelerationStructure, Fence, Geometry, PrepareItem, RtCaps, RtOp};
-    use victory_metal::{Buffer, CommandBuffer, Device, Heap, Queue, ResidencySet};
+    use victory_metal::{Buffer, CommandBuffer, Compute, ComputePipeline, Device, Heap, Queue, ResidencySet};
+
+    use crate::rt_gpu_sanitize::{self as sanitize, IndexKind, Mode as SanitizeMode};
 
     use super::super::metal_as_async;
     use super::super::metal_rt_exec::{FastAs, FastTrace, GuestMemory, MAX_SCRATCH_SLOTS, RtState, parse_scratch_slots};
@@ -814,6 +894,9 @@ pub(crate) mod native {
     static RECORD_UNWINDOWED: AtomicU64 = AtomicU64::new(0);
     static RECORD_MISALIGNED: AtomicU64 = AtomicU64::new(0);
     static RECORD_DEST_MISSES: AtomicU64 = AtomicU64::new(0);
+    /// Decoded geometries whose plan named more vertices than the record's
+    /// window holds: built empty, the rest of the run goes on.
+    static RESOLVE_PAST_WINDOW: AtomicU64 = AtomicU64::new(0);
     /// Of those, resolved again at submission ([`super::rebind_missed`]).
     static SUBMIT_DEST_REBINDS: AtomicU64 = AtomicU64::new(0);
 
@@ -889,6 +972,105 @@ pub(crate) mod native {
         /// `VICTORY_RT_USE_HEAPS`: the last [`use_set`] and the
         /// `generation` it was made at.
         use_set: Option<(u64, Arc<crate::rt_use_heaps::UseSet>)>,
+        /// `VICTORY_RT_GPU_SANITIZE_VF6` (`None`: off, or its kernels or
+        /// record buffer could not be made).
+        sanitize: Option<SanitizePass>,
+    }
+
+    /// Record slots of `VICTORY_RT_GPU_SANITIZE_VF6`: one per geometry in
+    /// flight (32 bytes each).
+    const SANITIZE_RECORDS: u32 = 4096;
+
+    /// `VICTORY_RT_GPU_SANITIZE_VF6`: its kernels, the buffer of its records
+    /// and which of them wait for their command buffer.
+    struct SanitizePass {
+        mode: SanitizeMode,
+        scan: ComputePipeline,
+        write: ComputePipeline,
+        records: Staged,
+        slots: sanitize::Records<SanitizeMeta>,
+        repeats: sanitize::RepeatTracker,
+    }
+
+    /// What a record slot was taken for (its log line).
+    #[derive(Clone, Copy)]
+    struct SanitizeMeta {
+        plan_frame: u64,
+        object: ObjectHandle,
+        tris: u32,
+        fixed: bool,
+    }
+
+    impl SanitizePass {
+        /// Off, or on with its kernels and records; a failure warns and
+        /// leaves it off.
+        fn make(device: &Device, residency: &Arc<ResidencySet>) -> Option<Self> {
+            let mode = sanitize::mode();
+            if mode == SanitizeMode::Off {
+                return None;
+            }
+            let pipeline = |name| device.compute_pipeline_msl(sanitize::MSL, name)
+                .inspect_err(|error| tracing::warn!(target: "rt", %error, "[vm-rt-gpu-sanitize] kernel unavailable: VICTORY_RT_GPU_SANITIZE_VF6 stays off"))
+                .ok();
+            let scan = pipeline(sanitize::SCAN_FUNCTION)?;
+            let write = pipeline(sanitize::WRITE_FUNCTION)?;
+            let records = Staged::new(device, residency, u64::from(SANITIZE_RECORDS) * sanitize::RECORD_BYTES, "rt sanitize records")
+                .or_else(|| {
+                    tracing::warn!(target: "rt", "[vm-rt-gpu-sanitize] no record buffer: VICTORY_RT_GPU_SANITIZE_VF6 stays off");
+                    None
+                })?;
+            tracing::info!(target: "rt", ?mode, limit = sanitize::LIMIT, records = SANITIZE_RECORDS, "[vm-rt-gpu-sanitize] on");
+            Some(Self {
+                mode,
+                scan,
+                write,
+                records,
+                slots: sanitize::Records::new(SANITIZE_RECORDS),
+                repeats: sanitize::RepeatTracker::new(sanitize::REPEAT_TRACKER_CAP),
+            })
+        }
+
+        /// Records of command buffers up to `completed`, read and freed:
+        /// the frame profile's `rt_gpu_bad_tris` and `rt_gpu_bad_geoms`.
+        fn completed(&mut self, completed: u64) {
+            let Self { records, slots, .. } = self;
+            let mut tally = sanitize::Tally::default();
+            slots.completed(UNSEALED, completed, |slot, meta| {
+                let Some(record) = records.read(sanitize::record_offset(slot), sanitize::RECORD_BYTES).as_deref().and_then(sanitize::Record::from_bytes) else { return };
+                sanitize::note_record(&record, meta.plan_frame, meta.object, meta.tris, meta.fixed);
+                tally.add(&record);
+            });
+            use crate::backend::metal_frame_profile::{Counter, count};
+            count(Counter::RtGpuBadTris, tally.bad_tris);
+            count(Counter::RtGpuBadGeoms, tally.bad_geoms);
+        }
+    }
+
+    /// One geometry's pass of a run, before its record slot is taken.
+    struct SanitizeJob<'run> {
+        vertices: &'run Buffer,
+        /// Title indices (`None`: staging's, or none).
+        indices: Option<&'run Buffer>,
+        job: sanitize::Job,
+        meta: SanitizeMeta,
+        copy_bytes: u64,
+        is_build: bool,
+        geom_key: sanitize::GeomKey,
+        write_gen: u64,
+    }
+
+    /// What [`resolve`] needs for `VICTORY_RT_GPU_SANITIZE_VF6`: the mode,
+    /// record slots still free for this run, the jobs so far, and what the
+    /// next ones are for.
+    struct Sanitizing<'run> {
+        mode: SanitizeMode,
+        room: u32,
+        jobs: Vec<SanitizeJob<'run>>,
+        vertices: SanitizeVertexCache,
+        plan_frame: u64,
+        object: ObjectHandle,
+        refittable: bool,
+        is_build: bool,
     }
 
     struct Owned {
@@ -955,6 +1137,17 @@ pub(crate) mod native {
             // this command buffer's alone (the rings' partitions).
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.mapping.0.cast::<u8>().add(at as usize), bytes.len()) };
             true
+        }
+
+        /// `len` bytes at `at`, as the GPU left them (its command buffer completed).
+        fn read(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+            if !upload_fits(at, len, self.len) {
+                return None;
+            }
+            let mut out = vec![0u8; usize::try_from(len).ok()?];
+            // SAFETY: inside the allocation (checked above); the GPU is done with the range.
+            unsafe { std::ptr::copy_nonoverlapping(self.mapping.0.cast::<u8>().add(at as usize), out.as_mut_ptr(), out.len()) };
+            Some(out)
         }
     }
 
@@ -1170,6 +1363,7 @@ pub(crate) mod native {
         let staging = Staged::new(device, &residency, staging_bytes, "rt staging")
             .ok_or(Some("no staging buffer"))?;
         let slots = SlotTable(Staged::new(device, &residency, SLOT_TABLE_BYTES, "rt slots").ok_or(Some("no slot table"))?);
+        let sanitize = SanitizePass::make(device, &residency);
         // Committed here, before any GPU work: never on the submit path.
         residency.flush();
         let fence = Fence::new(device).ok_or(Some("no MTLFence"))?;
@@ -1211,6 +1405,7 @@ pub(crate) mod native {
             _empty: empty,
             generation: 0,
             use_set: None,
+            sanitize,
         };
         Ok(RtNative {
             device: device.clone(),
@@ -1354,6 +1549,20 @@ pub(crate) mod native {
         }
     }
 
+    /// The bytes from title address `va` on that `buffer` (holding `va` at
+    /// `offset`) names as the title maps them: to its end for a wrapper of
+    /// those pages in place; for a section's buffer (an alias wrapper, a
+    /// pool heap) only while the title's views map that section linearly
+    /// (`title_memory::linear_alias_extent`, as `fast_check_range`).
+    fn linear_room(buffer: &Buffer, va: u64, offset: u64) -> u64 {
+        let to_end = buffer.len.saturating_sub(offset);
+        if buffer.cpu_address.and_then(|at| at.checked_add(offset)) == Some(va) {
+            return to_end;
+        }
+        crate::backend::title_memory::linear_alias_extent(va, va, va.saturating_add(to_end))
+            .map_or(0, |(_, last)| last.saturating_sub(va).min(to_end))
+    }
+
     /// `rt::Recorder`: takes one builder call for title list `list`; false
     /// leaves it to the DLL.
     fn record(list: usize, mut commands: Vec<Command>) -> bool {
@@ -1379,13 +1588,17 @@ pub(crate) mod native {
             match command {
                 Command::Build(build) => {
                     run.builds += 1;
+                    let update = build.is_update();
                     if let rt::Inputs::Geometry(geometry) = &mut build.inputs {
                         for g in geometry.iter_mut() {
                             let (desc, supported) = GeometryDesc::from_geometry(g);
+                            let desc = crate::rt_xbox_decode::for_build(desc, g, update);
                             if !supported {
                                 continue;
                             }
-                            match geometry_windows(&desc, align, |va, len| crate::backend::metal_dual_name::at(crate::backend::metal_dual_name::Site::Rt, false, || backend.title_window(va, len))) {
+                            // Formula A: the vertices the indices name now (`VICTORY_RT_XBOX_DECODE`).
+                            let used = crate::rt_xbox_decode::window_vertices(&desc, &|va, len| TITLE.read(va, len));
+                            match geometry_windows_used(&desc, used, align, |va, len| crate::backend::metal_dual_name::at(crate::backend::metal_dual_name::Site::Rt, false, || backend.title_window(va, len)), linear_room) {
                                 Ok(windows) => windows.into_iter().for_each(|w| run.windows.add(w)),
                                 Err(miss) => {
                                     let counter = match miss {
@@ -1435,10 +1648,17 @@ pub(crate) mod native {
     // Submission
     // -----------------------------------------------------------------------
 
-    /// Title memory, for instance descriptors and canaries.
-    struct Title;
+    /// Title memory, for instance descriptors and canaries; with a run's
+    /// windows, what each recorded window holds ([`GuestMemory::window_room`]).
+    struct Title<'w>(Option<&'w Windows<Buffer>>);
 
-    impl GuestMemory for Title {
+    const TITLE: Title<'static> = Title(None);
+
+    impl GuestMemory for Title<'_> {
+        fn window_room(&self, va: u64) -> Option<u64> {
+            self.0?.room(va, linear_room)
+        }
+
         fn read(&self, va: u64, len: usize) -> Option<Vec<u8>> {
             let at = usize::try_from(va).ok().filter(|&a| a != 0 && len != 0)? as *const u8;
             if !crate::texture::committed(at, len) {
@@ -1537,11 +1757,15 @@ pub(crate) mod native {
     }
 
     /// The geometries of a build over the run's windows (`None`: one has
-    /// none, or its offset moved out of alignment since recording).
+    /// none, or its offset moved out of alignment since recording). A
+    /// `build`'s decoded geometry whose vertices outgrew its window is built
+    /// empty instead.
+    #[allow(clippy::too_many_arguments)]
     fn resolve<'run>(
         run: &'run RtRun, geometries: &[GeometryDesc], staging: u64, align: u64,
         uses: &mut Vec<u64>, copies: &mut VertexCopies<'run, Buffer>,
-        stage: &mut dyn FnMut(u64, u64) -> Option<u64>,
+        stage: &mut dyn FnMut(u64, u64) -> Option<u64>, build: bool,
+        sanitizing: &mut Sanitizing<'run>,
     ) -> Option<Vec<Geometry>> {
         let mut out = Vec::with_capacity(geometries.len());
         for g in geometries {
@@ -1554,14 +1778,25 @@ pub(crate) mod native {
             if (g.xbox.q16 && g.xbox.staged_vertex.is_none()) || (g.xbox.meshlet() && g.xbox.staged_index.is_none()) {
                 return None;
             }
+            if let Some(fixed) = sanitize_geometry(run, g, staging, align, uses, stage, sanitizing) {
+                out.push(fixed);
+                continue;
+            }
             let vertex = match g.xbox.staged_vertex {
                 Some(at) => (staging, at),
-                None => match vertex_window(&run.windows, g, align, |buffer| buffer.len, copies, stage)? {
-                    VertexBuffer::Title(buffer, offset) => {
+                None => match vertex_window(&run.windows, g, align, |buffer| buffer.len, copies, stage) {
+                    // A refit keeps its build's triangles: never emptied here.
+                    None if build && g.xbox.on => {
+                        RESOLVE_PAST_WINDOW.fetch_add(1, Ordering::Relaxed);
+                        out.push(metal_geometry(&g.emptied(), None, staging));
+                        continue;
+                    }
+                    None => return None,
+                    Some(VertexBuffer::Title(buffer, offset)) => {
                         uses.push(buffer.handle());
                         (buffer.handle(), offset)
                     }
-                    VertexBuffer::Staging(offset) => (staging, offset),
+                    Some(VertexBuffer::Staging(offset)) => (staging, offset),
                 },
             };
             let mut at = |va: u64, bytes: u64, size: u64| {
@@ -1583,6 +1818,128 @@ pub(crate) mod native {
         Some(out)
     }
 
+    /// `VICTORY_RT_GPU_SANITIZE_VF6` for one geometry Metal would read from
+    /// the title as Float3: a pass of the run ([`SanitizeJob`]). Under `1`
+    /// the geometry over its sanitized copy in staging (packed at 12 bytes,
+    /// indices copied); `None` under `count`, or when the pass cannot take
+    /// it (the geometry then resolves as without the lever, counted).
+    fn sanitize_geometry<'run>(
+        run: &'run RtRun, g: &GeometryDesc, staging: u64, align: u64, uses: &mut Vec<u64>,
+        stage: &mut dyn FnMut(u64, u64) -> Option<u64>, sanitizing: &mut Sanitizing<'run>,
+    ) -> Option<Geometry> {
+        if sanitizing.mode == SanitizeMode::Off || g.vertex_format != rt::mtl_format::FLOAT3 || g.xbox.staged_vertex.is_some() {
+            return None;
+        }
+        if sanitizing.room == 0 {
+            sanitize::note_skip(sanitize::Skip::NoRecord);
+            return None;
+        }
+        let index = IndexKind::from_metal(g.index_type)?;
+        let bytes = g.vertex_bytes()?;
+        let (vertices, vertex_offset) = run.windows.find(g.vertex_va, bytes).filter(|(b, at)| upload_fits(*at, bytes, b.len))?;
+        let index_len = u64::from(g.triangle_count) * 3 * index.bytes();
+        let (indices, index_offset) = match (index, g.xbox.staged_index) {
+            (IndexKind::None, _) => (None, 0),
+            (_, Some(at)) => (None, at),
+            _ => {
+                let (b, at) = run.windows.find(g.index_va, index_len).filter(|(b, at)| upload_fits(*at, index_len, b.len))?;
+                (Some(b), at)
+            }
+        };
+        let source = sanitize::Source {
+            vertex_offset,
+            vertex_stride: u64::from(g.vertex_stride),
+            vertex_count: g.vertex_count,
+            triangle_count: g.triangle_count,
+            index,
+            index_offset,
+        };
+        let mut at = |va: u64, bytes: u64, size: u64| {
+            let (buffer, offset) = run.windows.find(va, bytes)?;
+            (aligned(offset, &[align, size]) && upload_fits(offset, bytes, buffer.len)).then(|| {
+                uses.push(buffer.handle());
+                (buffer.handle(), offset)
+            })
+        };
+        let transform = if g.transform_va == 0 { (0, 0) } else { at(g.transform_va, 48, 4)? };
+        let stable_flag = if sanitizing.refittable && index != IndexKind::None {
+            sanitize::FLAG_STABLE_INDICES
+        } else {
+            0
+        };
+        // Refused before any staging is taken: a refused geometry must not
+        // spend ring bytes the title's own vertex copies may need.
+        if source.job(0, None, sanitize::LIMIT, stable_flag).is_err() {
+            sanitize::note_skip(sanitize::Skip::Refused);
+            return None;
+        }
+        // `1`: room for the copies in staging, else this geometry is only
+        // counted and built from the title (a full ring counts
+        // `staging_overflows`).
+        let staged = match sanitizing.mode {
+            SanitizeMode::Fix => stage_sanitize_copies(&mut sanitizing.vertices, g.vertex_va, &source, align, stage).or_else(|| {
+                sanitize::note_skip(sanitize::Skip::NoStaging);
+                None
+            }),
+            _ => None,
+        };
+        let (out, flags) = match staged {
+            Some(s) => (
+                Some((s.vertex_offset, s.index_offset)),
+                stable_flag | if s.reused_vertices { sanitize::FLAG_SKIP_VERTICES } else { 0 },
+            ),
+            None => (None, stable_flag),
+        };
+        let job = match source.job(0, out, sanitize::LIMIT, flags) {
+            Ok(job) => job,
+            Err(_) => {
+                if staged.is_some_and(|s| !s.reused_vertices) && index != IndexKind::None {
+                    sanitizing.vertices.remove(&(g.vertex_va, g.vertex_count, g.vertex_stride));
+                }
+                sanitize::note_skip(sanitize::Skip::Refused);
+                return None;
+            }
+        };
+        sanitizing.room -= 1;
+        let fixed = out.is_some();
+        let copy_bytes = sanitize::copy_bytes_for(&source, job.params.flags, fixed);
+        let (index_va, index_bytes) = if index == IndexKind::None { (0, 0) } else { (g.index_va, index_len) };
+        let geom_key = sanitize::GeomKey {
+            vertex_va: g.vertex_va,
+            vertex_bytes: bytes,
+            index_va,
+            index_bytes,
+        };
+        let v_mem = crate::descriptor::SlotMemory::for_pool_range_lean(g.vertex_va, bytes);
+        let i_epochs = if indices.is_some() && index_len != 0 {
+            let i_mem = crate::descriptor::SlotMemory::for_pool_range_lean(g.index_va, index_len);
+            (i_mem.title, i_mem.wrappers)
+        } else {
+            (0, 0)
+        };
+        let write_gen = sanitize::mix_write_gen(
+            (v_mem.title, v_mem.wrappers),
+            i_epochs,
+            vertices.handle(),
+            indices.map_or(0, Buffer::handle),
+        );
+        sanitizing.jobs.push(SanitizeJob {
+            vertices,
+            indices,
+            job,
+            meta: SanitizeMeta { plan_frame: sanitizing.plan_frame, object: sanitizing.object, tris: g.triangle_count, fixed },
+            copy_bytes,
+            is_build: sanitizing.is_build,
+            geom_key,
+            write_gen,
+        });
+        let (at_vertices, at_indices) = out?;
+        sanitize::note_fixed();
+        let index = if index == IndexKind::None { (0, 0) } else { (staging, at_indices) };
+        let packed = GeometryDesc { vertex_stride: 12, ..*g };
+        Some(metal_geometry(&packed, Some(Resolved { vertex: (staging, at_vertices), index, transform }), staging))
+    }
+
     /// Track 2's bridge for one run: lives one [`RtNative::execute`], under
     /// the RT lock.
     struct Session<'a> {
@@ -1601,6 +1958,8 @@ pub(crate) mod native {
         report: BridgeReport,
         /// #5981: the last encode's `pad` (a ticket, or 0).
         pad: u32,
+        /// The frame that planned the run (`VICTORY_RT_GPU_SANITIZE_VF6` records).
+        frame: u64,
     }
 
     /// #5981 `VICTORY_METAL_ASYNC_AS_ENCODE`: reads the answer of the pass
@@ -1665,6 +2024,16 @@ pub(crate) mod native {
             &mut self, ops: &[Op], uploads: &[(u64, Vec<u8>)], label: &str,
             stage: &mut dyn FnMut(u64, u64) -> Option<u64>,
         ) -> u32 {
+            let mut sanitizing = Sanitizing {
+                mode: self.tables.sanitize.as_ref().map_or(SanitizeMode::Off, |s| s.mode),
+                room: self.tables.sanitize.as_ref().map_or(0, |s| s.slots.free()),
+                jobs: Vec::new(),
+                vertices: SanitizeVertexCache::new(),
+                plan_frame: self.frame,
+                object: 0,
+                refittable: false,
+                is_build: true,
+            };
             let tables = &*self.tables;
             let room = tables.staging.len - STAGING_TAIL;
             if uploads.iter().any(|(at, bytes)| !upload_fits(*at, bytes.len() as u64, room)) {
@@ -1697,7 +2066,10 @@ pub(crate) mod native {
                             self.report.usage_refusals += 1;
                             break;
                         }
-                        let Some(g) = resolve(self.run, geometries, staging, align, &mut uses, &mut copies, stage) else {
+                        sanitizing.object = *dst;
+                        sanitizing.refittable = *usage & rt::usage::REFIT != 0;
+                        sanitizing.is_build = true;
+                        let Some(g) = resolve(self.run, geometries, staging, align, &mut uses, &mut copies, stage, true, &mut sanitizing) else {
                             self.report.unwindowed_geometries += 1;
                             break;
                         };
@@ -1712,7 +2084,10 @@ pub(crate) mod native {
                             self.report.usage_refusals += 1;
                             break;
                         };
-                        let Some(g) = resolve(self.run, geometries, staging, align, &mut uses, &mut copies, stage) else {
+                        sanitizing.object = *dst;
+                        sanitizing.refittable = true;
+                        sanitizing.is_build = false;
+                        let Some(g) = resolve(self.run, geometries, staging, align, &mut uses, &mut copies, stage, false, &mut sanitizing) else {
                             self.report.unwindowed_geometries += 1;
                             break;
                         };
@@ -1766,6 +2141,12 @@ pub(crate) mod native {
                     return 0;
                 }
             }
+            // Only builds over a sanitized copy depend on the pass: under
+            // `count`, a compute encoder failure must not abort AS work.
+            if !sanitizing.jobs.is_empty() && !self.sanitize(&mut sanitizing.jobs) && sanitizing.jobs.iter().any(|j| j.meta.fixed) {
+                return 0;
+            }
+            let tables = &*self.tables;
             uses.sort_unstable();
             uses.dedup();
             // AS encoders are outside the buffer's intra fence chain: event
@@ -1806,17 +2187,108 @@ pub(crate) mod native {
         }
     }
 
+    /// One geometry's dispatch of the bound sanitize kernel: unused bindings
+    /// name staging (the scan writes no copy, an unindexed geometry reads no
+    /// indices).
+    fn sanitize_dispatch<'s>(
+        steps: &mut Vec<Compute<'s>>, job: &'s SanitizeJob<'_>, params: &'s [u8; sanitize::PARAMS_BYTES],
+        staging: &'s Buffer, records: &'s Buffer,
+    ) {
+        let j = &job.job;
+        steps.extend([
+            Compute::Buffer { buffer: job.vertices, offset: j.vertex_bind, index: sanitize::VERTICES_INDEX },
+            Compute::Buffer { buffer: job.indices.unwrap_or(staging), offset: j.index_bind, index: sanitize::INDICES_INDEX },
+            Compute::Buffer { buffer: staging, offset: j.out_vertex_bind, index: sanitize::OUT_VERTICES_INDEX },
+            Compute::Buffer { buffer: staging, offset: j.out_index_bind, index: sanitize::OUT_INDICES_INDEX },
+            Compute::Buffer { buffer: records, offset: j.record_bind, index: sanitize::RECORDS_INDEX },
+            Compute::Bytes { bytes: params, index: sanitize::PARAMS_INDEX },
+            Compute::Dispatch { groups: j.groups },
+        ]);
+    }
+
+    impl<'run> Session<'run> {
+        /// `VICTORY_RT_GPU_SANITIZE_VF6`: the run's passes, right before its
+        /// structure encoder (after the title's work in this command buffer):
+        /// every scan, a barrier, then the copies of those under `1`. Each
+        /// takes a record slot (the resolve kept room for it), read back once
+        /// the command buffer completed. False: the encoder was refused, and
+        /// no build may read copies that were never written.
+        fn sanitize(&mut self, jobs: &mut [SanitizeJob<'run>]) -> bool {
+            let Some(pass) = self.tables.sanitize.as_mut() else { return false };
+            // The resolve kept room for every job; never panic under the RT lock.
+            if (pass.slots.free() as usize) < jobs.len() {
+                return false;
+            }
+            for job in jobs.iter_mut() {
+                let Some(slot) = pass.slots.take(UNSEALED, job.meta) else { return false };
+                let at = sanitize::record_offset(slot);
+                pass.records.write(at, &sanitize::record_init());
+                job.job.record_bind = at;
+            }
+            let tables = &*self.tables;
+            let pass = tables.sanitize.as_ref().expect("taken above");
+            let staging = &tables.staging.buffer;
+            let params: Vec<[u8; sanitize::PARAMS_BYTES]> = jobs.iter().map(|j| j.job.params.bytes()).collect();
+            let mut steps: Vec<Compute<'_>> = Vec::with_capacity(8 * jobs.len() + 3);
+            let threads = [sanitize::THREADS, 1, 1];
+            steps.push(Compute::Pipeline { pipeline: &pass.scan, threads_per_group: threads });
+            for (job, p) in jobs.iter().zip(&params) {
+                sanitize_dispatch(&mut steps, job, p, staging, &pass.records.buffer);
+            }
+            let scan_dispatches = jobs.len() as u64;
+            let mut write_dispatches = 0u64;
+            if jobs.iter().any(|j| j.meta.fixed) {
+                steps.push(Compute::BufferBarrier);
+                steps.push(Compute::Pipeline { pipeline: &pass.write, threads_per_group: threads });
+                for (job, p) in jobs.iter().zip(&params).filter(|(j, _)| j.meta.fixed) {
+                    sanitize_dispatch(&mut steps, job, p, staging, &pass.records.buffer);
+                    write_dispatches += 1;
+                }
+            }
+            let dispatches = scan_dispatches + write_dispatches;
+            (self.barrier)(self.cb, false);
+            let mark = super::super::metal_gpu_profile::mark(self.cb);
+            if self.cb.compute_labeled(&steps, Some("victory rt: vf6 sanitize")).is_err() {
+                self.report.lost_copies += jobs.len() as u32;
+                return false;
+            }
+            super::super::metal_gpu_profile::note_sanitize(self.cb, mark, dispatches);
+            drop(steps);
+            let mut copy_bytes = 0u64;
+            let mut static_geoms = 0u64;
+            let mut dynamic_geoms = 0u64;
+            let mut repeat_geoms = 0u64;
+            let mut repeat_dynamic_geoms = 0u64;
+            if let Some(pass) = self.tables.sanitize.as_mut() {
+                for job in jobs.iter() {
+                    copy_bytes += job.copy_bytes;
+                    if job.is_build {
+                        static_geoms += 1;
+                    } else {
+                        dynamic_geoms += 1;
+                    }
+                    if pass.repeats.observe(job.geom_key, job.write_gen) {
+                        repeat_geoms += 1;
+                        repeat_dynamic_geoms += u64::from(!job.is_build);
+                    }
+                }
+            }
+            sanitize::note_pass(copy_bytes, dispatches, static_geoms, dynamic_geoms, repeat_geoms, repeat_dynamic_geoms);
+            true
+        }
+    }
+
     impl Session<'_> {
         /// After the run: one blit in command order for the title writes and
         /// the slots (from this frame's staging), then orphans and pins.
         fn finish(self, state: &mut RtState) -> BridgeReport {
-            let Session { native, tables, cb, run, barrier, writes, slots, made, tops, mut report, pad: _ } = self;
+            let Session { native, tables, cb, run, barrier, writes, slots, made, tops, mut report, pad: _, frame: _ } = self;
             let slot_table = &native.slots.0.buffer;
             let mut copies: Vec<(&Buffer, u64, &Buffer, u64, u64)> = Vec::new();
             let mut noted = Vec::new();
             let mut stage = |bytes: &[u8], report: &mut BridgeReport| {
                 // A full partition is rescued as for the run's own staging.
-                let src = crate::backend::metal_rt_exec::take(&mut state.staging, bytes.len() as u64, 16, UNSEALED, &Title)
+                let src = crate::backend::metal_rt_exec::take(&mut state.staging, bytes.len() as u64, 16, UNSEALED, &TITLE)
                     .filter(|&at| tables.staging.write(at, bytes));
                 if src.is_none() {
                     report.staging_overflows += 1;
@@ -1904,6 +2376,9 @@ pub(crate) mod native {
         /// Command buffers up to `completed` are done: release what they
         /// retired, unless a live top level still holds it.
         fn reclaim(&mut self, state: &mut RtState, completed: u64) {
+            if let Some(pass) = self.sanitize.as_mut() {
+                pass.completed(completed);
+            }
             for r in state.completed(completed) {
                 if self.pins.retired(r.object) {
                     self.free(state, r.object);
@@ -1921,7 +2396,8 @@ pub(crate) mod native {
                     i += 1;
                 }
             }
-            RETIRING.store(!self.orphans.is_empty() || state.retiring() || self.pins.waiting(), Ordering::Release);
+            let records = self.sanitize.as_ref().is_some_and(|s| s.slots.waiting());
+            RETIRING.store(!self.orphans.is_empty() || state.retiring() || self.pins.waiting() || records, Ordering::Release);
         }
     }
 
@@ -1937,6 +2413,8 @@ pub(crate) mod native {
         index_codes: BTreeMap<u32, u64>,
         /// When the last peaks line was given ([`super::super::metal_rt_exec::peaks_due`]).
         peaks_at: Option<u64>,
+        /// Previous `[vm-rt-gpu-sanitize]` cost snapshot for per-window deltas.
+        last_sanitize_cost: sanitize::CostSnapshot,
     }
 
     impl Stats {
@@ -1993,6 +2471,7 @@ pub(crate) mod native {
                 record_unwindowed = RECORD_UNWINDOWED.load(Ordering::Relaxed),
                 record_misaligned = RECORD_MISALIGNED.load(Ordering::Relaxed),
                 record_dest_misses = RECORD_DEST_MISSES.load(Ordering::Relaxed),
+                resolve_past_window = RESOLVE_PAST_WINDOW.load(Ordering::Relaxed),
                 submit_dest_rebinds = SUBMIT_DEST_REBINDS.load(Ordering::Relaxed),
                 pool = ?state.pool.stats,
                 heap_used_mib = state.pool.used() >> 20,
@@ -2022,8 +2501,12 @@ pub(crate) mod native {
                 rt_instance_huge = rt::instance_huge(),
                 "Metal: native ray tracing"
             );
-            if crate::rt_xbox_decode::enabled() {
-                let [q16, meshlet, flip, rejected, decode_us, decode_tris, nonfinite, huge] = crate::rt_xbox_decode::counters();
+            if crate::rt_xbox_decode::enabled()
+                || crate::rt_xbox_decode::guard_enabled()
+                || crate::rt_gpu_probe::on()
+                || crate::rt_xbox_decode::refit_as_rebuild() != crate::rt_xbox_decode::RefitAsRebuild::Off
+            {
+                let [q16, meshlet, flip, rejected, decode_us, decode_tris, nonfinite, huge, past, guarded, bad_refs] = crate::rt_xbox_decode::counters();
                 tracing::info!(
                     target: "rt",
                     runs = self.runs,
@@ -2035,10 +2518,93 @@ pub(crate) mod native {
                     rt_decode_tris = decode_tris,
                     rt_decode_nonfinite = nonfinite,
                     rt_decode_huge = huge,
+                    rt_decode_past_count = past,
+                    rt_guard_bad_vf6 = guarded,
+                    rt_blas_bad_refs = bad_refs,
+                    rt_refit_rebuilds = crate::rt_xbox_decode::refit_counters()[0],
+                    rt_refit_blowup = crate::rt_xbox_decode::refit_counters()[1],
                     staging_overflows = state.staging.overflows,
                     "Metal: native ray tracing xbox decode"
                 );
             }
+            if let Some(pass) = tables.sanitize.as_ref() {
+                let [geoms, bad_geoms, bad_tris, bad_verts, nonfinite, oob_tris, fixed, refused, no_staging, no_record] = sanitize::counters();
+                let cost = sanitize::cost_snapshot();
+                let win = cost.delta(&self.last_sanitize_cost);
+                self.last_sanitize_cost = cost;
+                tracing::info!(
+                    target: "rt",
+                    runs = self.runs,
+                    mode = ?pass.mode,
+                    in_flight = SANITIZE_RECORDS - pass.slots.free(),
+                    rt_gpu_geoms = geoms,
+                    rt_gpu_bad_geoms = bad_geoms,
+                    rt_gpu_bad_tris = bad_tris,
+                    rt_gpu_bad_verts = bad_verts,
+                    rt_gpu_nonfinite_verts = nonfinite,
+                    rt_gpu_oob_tris = oob_tris,
+                    rt_gpu_fixed = fixed,
+                    rt_gpu_refused = refused,
+                    rt_gpu_no_staging = no_staging,
+                    rt_gpu_no_record = no_record,
+                    passes = cost.passes,
+                    copy_bytes = cost.copy_bytes,
+                    dispatches = cost.dispatches,
+                    static_geoms = cost.static_geoms,
+                    dynamic_geoms = cost.dynamic_geoms,
+                    repeat_geoms = cost.repeat_geoms,
+                    repeat_dynamic_geoms = cost.repeat_dynamic_geoms,
+                    gpu_us = cost.gpu_us(),
+                    gpu_samples = cost.gpu_samples,
+                    win_passes = win.passes,
+                    win_copy_bytes = win.copy_bytes,
+                    win_dispatches = win.dispatches,
+                    win_static_geoms = win.static_geoms,
+                    win_dynamic_geoms = win.dynamic_geoms,
+                    win_repeat_geoms = win.repeat_geoms,
+                    win_repeat_dynamic_geoms = win.repeat_dynamic_geoms,
+                    win_gpu_us = win.gpu_us(),
+                    pass_copy_bytes = win.pass_copy_bytes(),
+                    pass_dispatches = win.pass_dispatches(),
+                    pass_gpu_us = win.pass_gpu_us(),
+                    max_abs_decades = %sanitize::histogram_line(),
+                    staging_overflows = state.staging.overflows,
+                    scratch_overflows = scratch_counts.0,
+                    "[vm-rt-gpu-sanitize] Metal: native ray tracing vf6 sanitize"
+                );
+            }
+        }
+    }
+
+    /// A run's [`AsOps`] into the frame profile. The run executes on the
+    /// submit thread before that frame's present closes the profile's
+    /// window (`queue.rs`, `SubmitItem::Present`), so they count in the
+    /// frame that planned them.
+    fn count_as_ops(ops: &super::super::metal_rt_exec::AsOps) {
+        use crate::backend::metal_frame_profile::{Counter, count};
+        for (counter, n) in [
+            (Counter::RtBlasBuilds, ops.blas_builds),
+            (Counter::RtBlasBuildTris, ops.blas_build_tris),
+            (Counter::RtBlasStaticBuilds, ops.blas_static_builds),
+            (Counter::RtBlasStaticBuildTris, ops.blas_static_build_tris),
+            (Counter::RtBlasRefits, ops.blas_refits),
+            (Counter::RtBlasRefitTris, ops.blas_refit_tris),
+            (Counter::RtTlasBuilds, ops.tlas_builds),
+            (Counter::RtTlasRefits, ops.tlas_refits),
+            (Counter::RtTlasRefitInst, ops.tlas_refit_inst),
+            (Counter::RtUpdBuiltNosrc, ops.upd_built_nosrc),
+            (Counter::RtUpdBuiltNorefit, ops.upd_built_norefit),
+            (Counter::RtUpdBuiltShape, ops.upd_built_shape),
+            (Counter::RtUpdBuiltPolicy, ops.upd_built_policy),
+            (Counter::RtRefitSrcFlat, ops.refit_src_flat),
+            (Counter::RtRefitSrcPoison, ops.refit_src_poison),
+            (Counter::RtRefitSrcPre3d, ops.refit_src_pre3d),
+            (Counter::RtRefitBlown, ops.refit_blown),
+            (Counter::RtRefitRatioMax, ops.refit_ratio_max),
+            (Counter::RtRefitChainMax, ops.refit_chain_max),
+            (Counter::RtRefitChainGe64, ops.refit_chain_ge64),
+        ] {
+            count(counter, n);
         }
     }
 
@@ -2063,7 +2629,7 @@ pub(crate) mod native {
             if *frames_since_sweep > 0
                 && should_sweep_for_run(rt_submit_fast_enabled(), *frames_since_sweep, state, &run.commands)
             {
-                stats.canary_drops += state.sweep(UNSEALED, &Title) as u64;
+                stats.canary_drops += state.sweep(UNSEALED, &TITLE) as u64;
                 *frames_since_sweep = 0;
             }
             let mut session = Session {
@@ -2078,9 +2644,18 @@ pub(crate) mod native {
                 tops: Vec::new(),
                 report: BridgeReport::default(),
                 pad: 0,
+                frame,
             };
             settle_pending(state, metal_as_async::Wait::Run);
-            let report = state.run(UNSEALED, &run.commands, &mut session, &Title);
+            crate::rt_xbox_decode::set_plan_frame(frame);
+            state.set_plan(frame, crate::backend::metal_render::three_d_frame_count() > 0);
+            let report = state.run(UNSEALED, &run.commands, &mut session, &Title(Some(&run.windows)));
+            // Per frame: the bottom levels built with poisoned used vertices.
+            crate::backend::metal_frame_profile::count(
+                crate::backend::metal_frame_profile::Counter::RtBlasBadRefs,
+                crate::rt_xbox_decode::take_bad_refs(),
+            );
+            count_as_ops(&report.as_ops);
             let bridge = session.finish(state);
             UNSEALED_WORK.store(true, Ordering::Release);
             RETIRING.store(true, Ordering::Release);
@@ -2108,7 +2683,7 @@ pub(crate) mod native {
             // SAFETY: the slot table's mapping holds every header; the GPU's
             // blits may be writing it (read as it is).
             let header_rid = unsafe { n.slots.0.mapping.0.cast::<u8>().add(at).cast::<u64>().read_unaligned() };
-            let image = Title.read(dest, rt::INSTANCE_BASE);
+            let image = TITLE.read(dest, rt::INSTANCE_BASE);
             let root = image
                 .as_deref()
                 .and_then(|b| b.get(rt::HEADER_ROOT..rt::HEADER_ROOT + 4))
@@ -2124,7 +2699,7 @@ pub(crate) mod native {
             rows.push(crate::rt_as_view_addr::TlasRow {
                 slot,
                 dest,
-                magic: Title.read_u32(dest + rt::STUB as u64),
+                magic: TITLE.read_u32(dest + rt::STUB as u64),
                 stub: image.as_deref().and_then(rt::read_stub),
                 root,
                 state,
@@ -2156,6 +2731,13 @@ pub(crate) mod native {
                 |va| registry.bottom(va).is_some(),
                 |va| registry.bottom(va).and_then(|b| crate::rt_ray_flags::geometry_of(&b.geometry_flags)),
                 crate::rt_gpu_probe::suspect,
+                |va| {
+                    registry.bottom(va).map(|b| crate::rt_gpu_probe::History {
+                        chain: b.note.refits,
+                        ratio: b.note.ratio,
+                        build_frame: b.note.frame,
+                    })
+                },
             ));
         }
         slots
@@ -2190,6 +2772,9 @@ pub(crate) mod native {
             settle_pending(&mut e.state, metal_as_async::Wait::Seal);
             e.state.seal(serial);
             e.tables.pins.seal(serial);
+            if let Some(pass) = e.tables.sanitize.as_mut() {
+                pass.slots.seal(UNSEALED, serial);
+            }
             for o in &mut e.tables.orphans {
                 if o.0 == UNSEALED {
                     o.0 = serial;
@@ -2615,6 +3200,104 @@ mod tests {
         assert!(geometry_windows(&triangle_desc(empty), 4, none).unwrap().is_empty(), "no triangle, no window");
     }
 
+    /// Formula A: past `VertexCount` the vertex window holds what the
+    /// indices name, and is missing (not `VertexCount`'s) when the title
+    /// maps less: the plan would need the wide one.
+    #[test]
+    fn geometry_windows_used_never_falls_back_to_vertex_count() {
+        let t = rt::Triangles {
+            index_format: rt::dxgi::R16_UINT,
+            vertex_format: rt::dxgi::R32G32B32_FLOAT,
+            index_count: 6,
+            vertex_count: 4,
+            index_va: 0x2_0000,
+            vertex_va: 0x1_0000,
+            vertex_stride: 12,
+            transform_va: 0,
+        };
+        let desc = triangle_desc(t);
+        let narrow = |va: u64, len: u64| (len <= 48 || va != 0x1_0000).then_some((va, 0u64));
+        assert_eq!(geometry_windows_used(&desc, Some(10), 4, narrow, |_, _, _| 0).unwrap_err(), Unwindowed::Missing);
+        assert_eq!(geometry_windows_used(&desc, Some(4), 4, narrow, |_, _, _| 0).unwrap()[0].len, 48, "within VertexCount");
+        let wide = |va: u64, _len: u64| Some((va, 0u64));
+        assert_eq!(geometry_windows_used(&desc, Some(10), 4, wide, |_, _, _| 0).unwrap()[0].len, 120, "ten vertices");
+    }
+
+    // ---- v3.1: decoded windows past VertexCount, past_window updates, REFIT_AS_REBUILD ----
+
+    fn v31_decoded(vertex_count: u32) -> (rt::GeometryDesc, rt::GeometryDesc) {
+        let t = rt::Triangles {
+            index_format: rt::dxgi::R16_UINT,
+            vertex_format: rt::dxgi::R32G32B32_FLOAT,
+            index_count: 6,
+            vertex_count,
+            index_va: 0x2_0000,
+            vertex_va: 0x1_0000,
+            vertex_stride: 12,
+            transform_va: 0x3_0000,
+        };
+        let g = rt::Geometry { flags: 3, shape: rt::Shape::Triangles(t) };
+        let (on, skip) = rt::GeometryDesc::classify_xbox(&g, false, rt::TypelessIndex(false), true);
+        assert!(skip.is_none() && on.xbox.on, "an indexed geometry is the decoder's");
+        let (off, skip) = rt::GeometryDesc::classify_xbox(&g, false, rt::TypelessIndex(false), false);
+        assert!(skip.is_none() && !off.xbox.on);
+        (on, off)
+    }
+
+    /// (b): only a decoded geometry's vertex window runs to the end of its
+    /// buffer; its index and transform windows, and an undecoded geometry's
+    /// vertex window, stay as asked.
+    #[test]
+    fn decoded_vertex_window_runs_to_the_buffer_end() {
+        let (on, off) = v31_decoded(4);
+        // Each range 0x40 into a buffer of its own; the buffer is its length.
+        let at = |_va: u64, _len: u64| Some((0x1000u64, 0x40u64));
+        let room = |b: &u64, va: u64, offset: u64| {
+            assert_eq!((va, offset), (0x1_0000, 0x40), "asked of the vertex window only");
+            *b - offset
+        };
+        let got = geometry_windows_used(&on, Some(4), 4, at, room).unwrap();
+        assert_eq!(got.iter().map(|w| (w.va, w.len)).collect::<Vec<_>>(), [(0x1_0000, 0x1000 - 0x40), (0x2_0000, 12), (0x3_0000, 48)]);
+        // A section's buffer that is not linear past the request: as asked.
+        assert_eq!(geometry_windows_used(&on, Some(4), 4, at, |_, _, _| 0).unwrap()[0].len, 48);
+        let got = geometry_windows_used(&off, None, 4, at, room).unwrap();
+        assert_eq!(got.iter().map(|w| (w.va, w.len)).collect::<Vec<_>>(), [(0x1_0000, 48), (0x2_0000, 12), (0x3_0000, 48)]);
+        // Longer wins: a decoded window and an undecoded one of the same stream.
+        let mut windows = Windows::default();
+        for w in geometry_windows_used(&on, Some(4), 4, at, room).unwrap() {
+            windows.add(w);
+        }
+        assert_eq!(windows.room(0x1_0000, |b, _, offset| b.saturating_sub(offset)), Some(0x1000 - 0x40));
+        assert_eq!(windows.len_at(0x1_0000), Some(0x1000 - 0x40), "what rebind_missed and the write taint read too");
+    }
+
+    /// After a refresh gave the window a shorter buffer
+    /// (`metal_guest::refresh_guest_buffer` resolves the buffer's own
+    /// request, not the window's length) the plan's room is what the buffer
+    /// holds now, as resolve's `upload_fits` asks: the two agree.
+    #[test]
+    fn room_follows_a_shorter_refreshed_buffer_as_resolve_does() {
+        let (on, _) = v31_decoded(4);
+        let mut windows = Windows::default();
+        for w in geometry_windows_used(&on, Some(4), 4, |_va: u64, _len: u64| Some((0x1000u64, 0x40u64)), |b, _, offset| *b - offset).unwrap() {
+            windows.add(w);
+        }
+        for w in windows.iter_mut() {
+            w.buffer = 0x100;
+        }
+        // 30 vertices by the plan: 29 * 12 + 12 = 360 bytes, past the new buffer's 0xc0.
+        let grown = rt::GeometryDesc { vertex_count: 30, ..on };
+        let bytes = grown.vertex_bytes().unwrap();
+        assert_eq!(windows.room(0x1_0000, |b, _, offset| b.saturating_sub(offset)), Some(0x100 - 0x40), "no more than the buffer holds now");
+        assert!(windows.room(0x1_0000, |b, _, offset| b.saturating_sub(offset)).is_some_and(|room| bytes > room), "the plan empties the geometry");
+        let mut copies = VertexCopies::new();
+        let found = vertex_window(&windows, &grown, 4, |b| *b, &mut copies, &mut |_, _| None);
+        assert!(found.is_none(), "as resolve would refuse it");
+        let fits = rt::GeometryDesc { vertex_count: 16, ..on };
+        assert!(windows.room(0x1_0000, |b, _, offset| b.saturating_sub(offset)).is_some_and(|room| fits.vertex_bytes().unwrap() <= room));
+        assert!(vertex_window(&windows, &fits, 4, |b| *b, &mut copies, &mut |_, _| Some(0)).is_some(), "kept by both");
+    }
+
     /// With `VICTORY_RT_TYPELESS_INDEX=1`, typeless indices get the windows
     /// of their typed forms: the exact extent, the index-size and platform
     /// offset alignment, and nothing past the window's end.
@@ -2843,5 +3526,77 @@ mod tests {
         assert_eq!(freed_dedup, freed_raw);
         assert_eq!(pins_raw.pinned(), pins_dedup.pinned());
         assert_eq!(pins_raw.zombies(), pins_dedup.zombies());
+    }
+
+    /// P2-2: N indexed geometries sharing `(vertex_va, vertex_count, stride)`
+    /// allocate the packed vertex staging buffer once instead of N times;
+    /// unindexed geometries stay per-geometry, and a failed index allocation
+    /// never caches an unwritten vertex staging buffer.
+    #[test]
+    fn sanitize_vertex_staging_deduplicates_shared_indexed_streams() {
+        let mut cache = SanitizeVertexCache::new();
+        let mut next = 0u64;
+        let mut allocs: Vec<u64> = Vec::new();
+        let make = |index: sanitize::IndexKind, vcount: u32, stride: u64, tris: u32| sanitize::Source {
+            vertex_offset: 0,
+            vertex_stride: stride,
+            vertex_count: vcount,
+            triangle_count: tris,
+            index,
+            index_offset: 0,
+        };
+        // 4 indexed geometries sharing (va = 0x1000, vcount = 100, stride = 24):
+        // vertex buffer (1200 B) is allocated ONCE, index buffers 4 times.
+        let mut results = Vec::new();
+        {
+            let mut stage = |bytes: u64, align: u64| -> Option<u64> {
+                let at = next.next_multiple_of(align);
+                next = at + bytes;
+                allocs.push(bytes);
+                Some(at)
+            };
+            for t in [10u32, 20, 30, 40] {
+                let src = make(sanitize::IndexKind::U16, 100, 24, t);
+                results.push(stage_sanitize_copies(&mut cache, 0x1000, &src, 16, &mut stage).expect("staged"));
+            }
+        }
+        assert!(!results[0].reused_vertices);
+        for r in &results[1..] {
+            assert!(r.reused_vertices);
+            assert_eq!(r.vertex_offset, results[0].vertex_offset);
+        }
+        assert_eq!(allocs.iter().filter(|&&b| b == 1200).count(), 1);
+        assert_eq!(allocs.len(), 1 + 4);
+
+        let mut stage = |bytes: u64, align: u64| -> Option<u64> {
+            let at = next.next_multiple_of(align);
+            next = at + bytes;
+            allocs.push(bytes);
+            Some(at)
+        };
+        // Different stride allocates a fresh vertex buffer.
+        let diff_stride = make(sanitize::IndexKind::U32, 100, 32, 5);
+        let r_stride = stage_sanitize_copies(&mut cache, 0x1000, &diff_stride, 16, &mut stage).expect("staged");
+        assert!(!r_stride.reused_vertices);
+        assert_ne!(r_stride.vertex_offset, results[0].vertex_offset);
+
+        // Unindexed geometries stay per-geometry even at the same (va, vcount, stride).
+        let unindexed = make(sanitize::IndexKind::None, 100, 24, 10);
+        let r_u1 = stage_sanitize_copies(&mut cache, 0x1000, &unindexed, 16, &mut stage).expect("staged");
+        let r_u2 = stage_sanitize_copies(&mut cache, 0x1000, &unindexed, 16, &mut stage).expect("staged");
+        assert!(!r_u1.reused_vertices);
+        assert!(!r_u2.reused_vertices);
+        assert_ne!(r_u1.vertex_offset, results[0].vertex_offset);
+        assert_ne!(r_u1.vertex_offset, r_u2.vertex_offset);
+
+        // If index allocation fails on a cache miss, the key is not cached.
+        let mut fail_idx_calls = 0usize;
+        let mut fail_stage = |_bytes: u64, _align: u64| -> Option<u64> {
+            fail_idx_calls += 1;
+            (fail_idx_calls == 1).then_some(0x8000)
+        };
+        let fresh = make(sanitize::IndexKind::U16, 50, 16, 8);
+        assert!(stage_sanitize_copies(&mut cache, 0x9000, &fresh, 16, &mut fail_stage).is_none());
+        assert!(!cache.contains_key(&(0x9000, 50, 16)));
     }
 }

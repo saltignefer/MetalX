@@ -629,7 +629,7 @@ fn facts_v3(p: &ir::Program) -> Facts {
     Facts::of_v3(p, &st)
 }
 
-fn ranges_of(p: &ir::Program) -> HashMap<Value, Range> {
+fn ranges_of(p: &ir::Program) -> FxHashMap<Value, Range> {
     let st = crate::structure::structure(p).expect("structure");
     range::ranges(p, &st)
 }

@@ -16,7 +16,7 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::ShaderError;
@@ -188,7 +188,7 @@ struct MeetCache {
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type Map<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
@@ -295,6 +295,13 @@ impl Bools {
     /// decides which nodes are made and their ids).
     fn vars(&self, b: Bool) -> Vec<u32> {
         lock(&self.caches.walk).vars(&self.nodes, self.atoms.len(), b)
+    }
+
+    /// The node of `atom` alone (false: [`Bool::FALSE`], true: [`Bool::TRUE`]),
+    /// where it is a variable already: one in some [`Self::support`] is.
+    pub(crate) fn atom_node(&self, atom: Atom) -> Option<Bool> {
+        let v = *self.ids.get(&atom)?;
+        self.unique.get(&(v, Bool::FALSE, Bool::TRUE)).copied()
     }
 
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
@@ -595,33 +602,33 @@ pub struct Structured {
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
-    pub masks: HashMap<Value, Bool>,
+    pub masks: FxHashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
-    pub highs: HashMap<Value, Value>,
+    pub highs: FxHashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data. No split low dword, as in
     /// `masks`.
-    pub active: HashSet<Value>,
+    pub active: FxHashSet<Value>,
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
-    pub phi_masks: HashMap<Value, Vec<Bool>>,
+    pub phi_masks: FxHashMap<Value, Vec<Bool>>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
-    pub wide: HashSet<usize>,
+    pub wide: FxHashSet<usize>,
     /// Branches in `wide` each host wave decides independently.
-    pub host_wide: HashSet<usize>,
+    pub host_wide: FxHashSet<usize>,
     /// Non-EXEC SCC branches that test the whole Wave64 mask. Neither edge
     /// implies a lane's mask bit. Kept apart from `wide` for group convergence checks.
-    pub(crate) wave_scc: HashSet<usize>,
+    pub(crate) wave_scc: FxHashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
-    pub scc_some: HashMap<Value, Bool>,
+    pub scc_some: FxHashMap<Value, Bool>,
     /// Masks that hold all lanes or none, set from a scalar condition
     /// (`s_cselect_b64 vcc, -1, 0`), by their dwords. They derive from
     /// no EXEC or VALU result, so `masks` leaves them out.
@@ -686,12 +693,12 @@ pub(crate) fn with_split_mask_scc<T>(f: impl FnOnce() -> T) -> T {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    structure_wide(program, &FxHashSet::default())
 }
 
 /// Builds the per-lane form with EXEC on entry set to the dispatched lanes.
 pub fn structure_limited(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide_with_limit(program, &HashSet::new(), true)
+    structure_wide_with_limit(program, &FxHashSet::default(), true)
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -702,23 +709,23 @@ pub fn structure_limited(program: &Program) -> Result<Structured, ShaderError> {
 /// stays a guard on every vector instruction, as it is on the console. For a console wave
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
-pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+pub fn structure_wide(program: &Program, wide: &FxHashSet<usize>) -> Result<Structured, ShaderError> {
     structure_wide_with_limit(program, wide, false)
 }
 
 pub(crate) fn structure_wide_with_limit(
     program: &Program,
-    wide: &HashSet<usize>,
+    wide: &FxHashSet<usize>,
     limited: bool,
 ) -> Result<Structured, ShaderError> {
-    structure_wide_host(program, wide, &HashSet::new(), limited)
+    structure_wide_host(program, wide, &FxHashSet::default(), limited)
 }
 
 /// Keep the masks on `host` branches, whose decisions are local to each host wave.
 pub(crate) fn structure_wide_host(
     program: &Program,
-    wide: &HashSet<usize>,
-    host: &HashSet<usize>,
+    wide: &FxHashSet<usize>,
+    host: &FxHashSet<usize>,
     limited: bool,
 ) -> Result<Structured, ShaderError> {
     let _time = crate::phases::Timer::start(crate::phases::Phase::Structure);
@@ -767,10 +774,10 @@ struct Lanes<'a> {
     /// Block and index of each phi value.
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: FxHashSet<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: FxHashSet<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -787,20 +794,20 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: FxHashSet<Value>,
     /// Per block: what a lane knows on entry, over forward edges only.
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
     /// See [`Structured::active`].
-    active: HashSet<Value>,
+    active: FxHashSet<Value>,
     /// See [`Structured::wide`].
-    wide: HashSet<usize>,
-    host_wide: HashSet<usize>,
-    wave_scc: HashSet<usize>,
+    wide: FxHashSet<usize>,
+    host_wide: FxHashSet<usize>,
+    wave_scc: FxHashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: FxHashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -920,8 +927,8 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            unresolved: FxHashSet::default(),
+            derived_phis: FxHashSet::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -929,14 +936,14 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: FxHashSet::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
-            wide: HashSet::new(),
-            host_wide: HashSet::new(),
-            wave_scc: HashSet::new(),
-            scc_every: HashSet::new(),
+            active: FxHashSet::default(),
+            wide: FxHashSet::default(),
+            host_wide: FxHashSet::default(),
+            wave_scc: FxHashSet::default(),
+            scc_every: FxHashSet::default(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -1051,7 +1058,7 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = FxHashSet::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -1109,7 +1116,7 @@ impl<'a> Lanes<'a> {
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks = FxHashMap::with_capacity_and_hasher(phi_joins.len(), Default::default());
         for pj in phi_joins {
             let incoming: Vec<Bool> = pj
                 .args
@@ -1168,7 +1175,7 @@ impl<'a> Lanes<'a> {
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63. Not where the low dword holds a number: see
         // the shortcut in `mask`.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (Map::default(), FxHashSet::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {

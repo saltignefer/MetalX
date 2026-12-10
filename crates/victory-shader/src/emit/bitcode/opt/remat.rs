@@ -31,7 +31,7 @@
 //! rematerialize across blocks, preserving wave uniformity across reconvergence. Off, the
 //! pass is as before.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::census::{LiveRef, Pressure};
 use super::super::wave_schedule::unchanging_read;
@@ -139,6 +139,7 @@ pub fn v3() -> V3 {
     if let Some(mode) = TEST_V3.get() {
         return mode;
     }
+    if let Some(value) = crate::emit::overrides::get(crate::emit::overrides::Switch::RematV3) { return parse_v3(value.as_deref()); }
     static MODE: std::sync::OnceLock<V3> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| parse_v3(std::env::var("VICTORY_SHADER_REMAT_V3").ok().as_deref()))
 }
@@ -217,13 +218,13 @@ fn max_copies() -> usize {
     if let Some(cap) = TEST_CAP.get() {
         return cap;
     }
+    let cap = || cap_for(std::env::var("VICTORY_SHADER_REMAT_CAP").ok().as_deref(), effective_v2(v2(), v3()));
+    // (the budget follows REMAT_V3, which a thread may override)
+    if crate::emit::overrides::get(crate::emit::overrides::Switch::RematV3).is_some() {
+        return cap();
+    }
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        cap_for(
-            std::env::var("VICTORY_SHADER_REMAT_CAP").ok().as_deref(),
-            effective_v2(v2(), v3()),
-        )
-    })
+    *CAP.get_or_init(cap)
 }
 
 /// The budget [`max_copies`] reads: [`parse_cap`]'s, except that with `mode` on an unset or
@@ -258,14 +259,14 @@ thread_local! {
 fn intermediate_has_fence(
     preds: &[Vec<usize>],
     first_fence: &[Option<usize>],
-    cache: &mut HashMap<(usize, usize), bool>,
+    cache: &mut FxHashMap<(usize, usize), bool>,
     def_b: usize,
     target_b: usize,
 ) -> bool {
     if let Some(&res) = cache.get(&(def_b, target_b)) {
         return res;
     }
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut work = Vec::new();
     for &p in &preds[target_b] {
         if p != def_b && seen.insert(p) {
@@ -293,7 +294,7 @@ struct Plan<'a> {
     /// The values live where it is made: used as they are.
     avail: LiveRef<'a>,
     /// Values already moved: made again rather than kept live.
-    moved: &'a HashSet<u32>,
+    moved: &'a FxHashSet<u32>,
     effects: &'a [Effect],
     writes: bool,
     /// Whether the module contains any memory write, atomic, barrier or side-effecting call.
@@ -304,7 +305,7 @@ struct Plan<'a> {
     /// Per block: CFG predecessors (reachable blocks).
     preds: &'a [Vec<usize>],
     /// Cached intermediate-block fence reachability for `(def_b, target_b)`.
-    fence_cache: &'a mut HashMap<(usize, usize), bool>,
+    fence_cache: &'a mut FxHashMap<(usize, usize), bool>,
     /// Per instruction: the block that holds it.
     def_block: &'a [usize],
     /// Per instruction: original-body index threshold for fences strictly after it.
@@ -523,9 +524,9 @@ impl Module {
         // Per value: each other block that reads it, with the first of its instructions
         // that does (none: only its branch or a successor's phi does). Also record the exact
         // reading instructions and successor phis per `(block, value)` so replacement is O(uses).
-        let mut uses: HashMap<u32, Vec<(usize, Option<u32>)>> = HashMap::new();
-        let mut block_uses: HashMap<(usize, u32), Vec<u32>> = HashMap::new();
-        let mut phi_uses: HashMap<(usize, u32), Vec<u32>> = HashMap::new();
+        let mut uses: FxHashMap<u32, Vec<(usize, Option<u32>)>> = FxHashMap::default();
+        let mut block_uses: FxHashMap<(usize, u32), Vec<u32>> = FxHashMap::default();
+        let mut phi_uses: FxHashMap<(usize, u32), Vec<u32>> = FxHashMap::default();
         let mut note = |v: V, b: usize, at: Option<u32>| {
             let V::Inst(i) = v else { return };
             if def_block.get(i as usize).is_none_or(|&d| d == b || d == usize::MAX) {
@@ -620,12 +621,12 @@ impl Module {
         let saved = (self.insts.clone(), self.blocks.clone());
         // Values copies read as they are: never moved after (a copy made before a
         // value's first reader would read the moved value before it is made).
-        let mut pinned = HashSet::new();
-        let mut moved = HashSet::new();
+        let mut pinned = FxHashSet::default();
+        let mut moved = FxHashSet::default();
         // Copies made so far: (block, original) -> (copy, original-body insertion slot).
-        let mut made: HashMap<(usize, u32), (u32, usize)> = HashMap::new();
+        let mut made: FxHashMap<(usize, u32), (u32, usize)> = FxHashMap::default();
         let mut inserts: Vec<Vec<(usize, u32)>> = vec![Vec::new(); self.blocks.len()];
-        let mut fence_cache: HashMap<(usize, usize), bool> = HashMap::new();
+        let mut fence_cache: FxHashMap<(usize, usize), bool> = FxHashMap::default();
         let mut copied = 0;
         for (_, v) in candidates {
             let list = &uses[&v];
@@ -937,7 +938,7 @@ impl Module {
     }
 
     /// A copy `made` earlier in `b` at or before `slot` of `id`.
-    fn made_before(b: usize, slot: usize, id: u32, made: &HashMap<(usize, u32), (u32, usize)>) -> Option<u32> {
+    fn made_before(b: usize, slot: usize, id: u32, made: &FxHashMap<(usize, u32), (u32, usize)>) -> Option<u32> {
         let &(c, at) = made.get(&(b, id))?;
         (at <= slot).then_some(c)
     }
@@ -947,7 +948,7 @@ impl Module {
         b: usize,
         slot: usize,
         nodes: &[u32],
-        made: &HashMap<(usize, u32), (u32, usize)>,
+        made: &FxHashMap<(usize, u32), (u32, usize)>,
     ) -> usize {
         nodes.iter().filter(|&&id| Self::made_before(b, slot, id, made).is_none()).count()
     }
@@ -960,10 +961,10 @@ impl Module {
         b: usize,
         slot: usize,
         nodes: &[u32],
-        made: &mut HashMap<(usize, u32), (u32, usize)>,
+        made: &mut FxHashMap<(usize, u32), (u32, usize)>,
         inserts: &mut Vec<(usize, u32)>,
     ) -> (V, usize) {
-        let mut copies = HashMap::new();
+        let mut copies = FxHashMap::default();
         let mut added = 0;
         for &id in nodes {
             // (the copies this call adds are of other instructions: `made` before them stays)
@@ -993,8 +994,8 @@ impl Module {
         b: usize,
         v: u32,
         copy: V,
-        block_uses: &HashMap<(usize, u32), Vec<u32>>,
-        phi_uses: &HashMap<(usize, u32), Vec<u32>>,
+        block_uses: &FxHashMap<(usize, u32), Vec<u32>>,
+        phi_uses: &FxHashMap<(usize, u32), Vec<u32>>,
     ) {
         let target = V::Inst(v);
         let swap = |x: V| if x == target { copy } else { x };
@@ -1022,7 +1023,7 @@ impl Module {
     /// Per block: how many natural loops hold it.
     pub(super) fn loop_depths(&self, tree: &Tree) -> Vec<u32> {
         let n = self.blocks.len();
-        let mut latches: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
                 if dominates(&tree.idom, s, b) {
@@ -1057,7 +1058,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::fxhash::FxHashMap;
 
     use super::super::super::{Attr, Bin, Module, Op, Term, Ty, V, for_each_operand};
     use super::super::{DEAD, REMAT, dominates};
@@ -1199,7 +1200,7 @@ mod tests {
     /// Every value read is defined where every path to the read has run its definition.
     fn assert_dominance(m: &Module) {
         let tree = m.dominator_tree();
-        let mut at = HashMap::new();
+        let mut at = FxHashMap::default();
         for &b in &tree.order {
             for &i in &m.blocks[b].phis {
                 at.insert(i, (b, 0));

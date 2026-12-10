@@ -147,6 +147,11 @@ impl Observation {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn wants_identity(evict_observe: bool, state_contract: bool) -> bool {
+    evict_observe || state_contract
+}
+
 #[cfg(windows)]
 mod runtime {
     use super::*;
@@ -183,7 +188,14 @@ mod runtime {
 
     pub(crate) fn next_identity() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if config().is_some() { NEXT.fetch_add(1, Relaxed) } else { 0 }
+        if super::wants_identity(
+            config().is_some(),
+            crate::backend::metal_state_contract::enabled() || crate::backend::metal_deps_census::enabled(),
+        ) {
+            NEXT.fetch_add(1, Relaxed)
+        } else {
+            0
+        }
     }
 
     static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -356,5 +368,13 @@ mod tests {
         let json = o.json(false);
         assert!(json.contains("\"horizon_complete\":false,\"candidates_complete\":false"));
         assert!(json.contains("\"id\":\"1.1\",\"bytes\":1024,\"evicted\":false,\"reused\":null,\"eligible\":null"));
+    }
+
+    #[test]
+    fn state_contract_arms_texture_identities_without_evict_observation() {
+        assert!(!wants_identity(false, false));
+        assert!(wants_identity(true, false));
+        assert!(wants_identity(false, true));
+        assert!(wants_identity(true, true));
     }
 }

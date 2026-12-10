@@ -11,7 +11,7 @@
 //! sequence is matched; any step the simulation does not model leaves the
 //! values it writes unknown.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -142,14 +142,14 @@ pub(crate) enum Shape {
 /// index and the shapes of the values it writes.
 pub(crate) struct Section {
     pub end: usize,
-    pub shapes: HashMap<Value, Shape>,
+    pub shapes: FxHashMap<Value, Shape>,
 }
 
 /// Every whole-wave section of `block`, by start index.
-pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
+pub(crate) fn sections(p: &Program, block: usize) -> FxHashMap<usize, Section> {
     let insts = &p.blocks[block].insts;
     let wave: u32 = if p.wave64 { 64 } else { 32 };
-    let mut out = HashMap::new();
+    let mut out = FxHashMap::default();
     let mut i = 0;
     while i < insts.len() {
         let inst = &insts[i];
@@ -271,15 +271,15 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+fn simulate(insts: &[Inst], wave: u32, saved: Value) -> FxHashMap<Value, Shape> {
     let all = if wave == 64 {
         u64::MAX
     } else {
         u64::from(u32::MAX)
     };
     let mut exec = all;
-    let mut vec: HashMap<Value, Vec<Sym>> = HashMap::new();
-    let mut uni: HashMap<Value, Sym> = HashMap::new();
+    let mut vec: FxHashMap<Value, Vec<Sym>> = FxHashMap::default();
+    let mut uni: FxHashMap<Value, Sym> = FxHashMap::default();
     // Masks the section derives from the saved EXEC (`s_and` with it).
     let mut masked = vec![saved];
     for inst in insts {
@@ -339,8 +339,8 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
         };
         let f16_inline = name == "v_add_f16";
         let lanes = |op: &Operand,
-                     vec: &HashMap<Value, Vec<Sym>>,
-                     uni: &HashMap<Value, Sym>|
+                     vec: &FxHashMap<Value, Vec<Sym>>,
+                     uni: &FxHashMap<Value, Sym>|
          -> Vec<Sym> {
             let one = |s: Sym| vec![s; wave as usize];
             match *op {
@@ -718,16 +718,16 @@ fn constant(inst: &Inst) -> Option<u64> {
 
 /// The shape of each value, where every lane agrees on one.
 fn shapes(
-    vec: HashMap<Value, Vec<Sym>>,
-    uni: HashMap<Value, Sym>,
+    vec: FxHashMap<Value, Vec<Sym>>,
+    uni: FxHashMap<Value, Sym>,
     wave: u32,
-) -> HashMap<Value, Shape> {
+) -> FxHashMap<Value, Shape> {
     let all = if wave == 64 {
         u64::MAX
     } else {
         u64::from(u32::MAX)
     };
-    let mut out = HashMap::new();
+    let mut out = FxHashMap::default();
     let single = |s: Sym| match s {
         Sym::K(k) => Some(Shape::K(k)),
         Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),

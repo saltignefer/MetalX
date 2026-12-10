@@ -176,6 +176,39 @@ pub(crate) fn set_metal_shader_target() {
     victory_shader::emit::set_host_const_window(true);
     // Metal Shader Converter takes one size query serving another (D3D12 on RDNA4 does not).
     victory_shader::emit::set_host_shared_size_queries(true);
+    // The six-instruction `v_cvt_u32_f32` (off by default), read here through the registry (the
+    // translator does not depend on it); `shader_cache::build` hashes it when on.
+    victory_shader::emit::set_cvt_lean(victory_shader::emit::cvt_lean_for(
+        victory_flags::flag_var!("VICTORY_SHADER_CVT_LEAN").as_deref(),
+    ));
+    // Lane bounds for EXEC-SSA's poison analysis (off by default), read here through the registry
+    // (the translator does not depend on it); `shader_opt()` carries its pass bit when on.
+    victory_shader::emit::set_poison_bounds(victory_shader::emit::poison_bounds_for(
+        victory_flags::flag_var!("VICTORY_SHADER_POISON_BOUNDS").as_deref(),
+    ));
+    // Proven float minimum and maximum zero fixups left out (off by default), read here through
+    // the registry (the translator does not depend on it); `shader_opt()` carries its pass bit
+    // when on.
+    victory_shader::emit::set_zero_sign(victory_shader::emit::zero_sign_for(
+        victory_flags::flag_var!("VICTORY_SHADER_ZERO_SIGN").as_deref(),
+    ));
+    // Register-index waterfalls as each lane's own index (off by default), read here through the
+    // registry (the translator does not depend on it); `shader_cache::build` and the Metal PSO
+    // identity hash `own_index_waterfall::key()` when on.
+    victory_shader::emit::own_index_waterfall::set_on(victory_shader::emit::own_index_waterfall::on_for(
+        victory_flags::flag_var!("VICTORY_SHADER_OWN_INDEX_WATERFALL").as_deref(),
+    ));
+    // The RT M2 levers, read here through the registry (the translator does not depend on it)
+    // as the shader cache hashes them (`shader_cache::effective_value`).
+    let force = victory_flags::flag_var!("VICTORY_SHADER_RT_M2_FORCE");
+    if force.as_deref() == Some("opaque") {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("VICTORY_SHADER_RT_M2_FORCE=opaque: every ray query takes the opaque path (diagnostic, not a correct build)");
+        });
+    }
+    victory_shader::emit::set_rt_m2(victory_flags::flag_var!("VICTORY_SHADER_RT_M2_PROVE_V2").as_deref(), force.as_deref());
+    victory_shader::emit::set_rt_first_hit(victory_flags::flag_var!("VICTORY_SHADER_RT_FIRST_HIT").as_deref());
 }
 
 /// Proof that the native Metal target's translation settings are in place
@@ -221,12 +254,40 @@ fn warm_shader(container: &[u8], variant: PixelVariant) -> Result<Warmed, String
     let path = shader_cache::entry_path(container, variant).ok_or("the shader cache is not open")?;
     let cached = shader_cache::has_valid_disk_entry(container, variant);
     // (a translation the cache could not write is still handed back: only the disk tells)
-    super::in_container_context(container, || shader_cache::host_shader_container(container, variant))?;
+    let host = super::in_container_context(container, || shader_cache::host_shader_container(container, variant))?;
+    // (a run pairs compute programs only, `backend::metal::ab_shader`: no side of another stage
+    // is ever read)
+    if host.stage == HwStage::Cs && variant == PixelVariant::default() {
+        warm_ab_sides(container);
+    }
     Ok(match (cached, shader_cache::has_valid_disk_entry(container, variant)) {
         (_, false) => Warmed::NotWritten(path),
         (true, true) => Warmed::Hit,
         (false, true) => Warmed::Translated,
     })
+}
+
+/// `VICTORY_AB` with a translator lever: the seed holds each side's translation too, under
+/// its own keys (`shader_cache` keys a translation by its overrides). `top:N` names
+/// programs by the run's dispatch order, which a corpus does not have: it warms none.
+fn warm_ab_sides(container: &[u8]) {
+    use crate::ab::{Hashes, ShaderLever};
+    let (Some(config), Some(values)) = (crate::ab::shader_config(), crate::ab::values()) else { return };
+    if !matches!(config.lever, ShaderLever::Translator(_)) || matches!(config.hashes, Hashes::Top(_)) {
+        return;
+    }
+    let hash = blake3::hash(container).to_hex();
+    if !config.hashes.admits(&hash[..16], &std::sync::atomic::AtomicU64::new(0)) {
+        return;
+    }
+    for side in 0..2u8 {
+        victory_shader::emit::overrides::with_overrides(&config.overrides(values, side), || {
+            // (a side that does not translate is a miss at run time too: excluded there)
+            let _ = super::in_container_context(container, || {
+                shader_cache::host_shader_container(container, PixelVariant::default())
+            });
+        });
+    }
 }
 
 type WarmFn = fn(&[u8], PixelVariant) -> Result<Warmed, String>;

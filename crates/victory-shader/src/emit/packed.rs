@@ -4,7 +4,7 @@
 //! vector values and EXEC bits. Scalar instructions and branches run
 //! once for both halves, which exchange values through SIMD32 operations.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::super::bitcode::{Attr, Bin, Rmw, V, pred};
 use super::super::shader::flags;
@@ -22,18 +22,18 @@ use crate::structure::{Atom, Bool};
 /// What each half has of its own. The fields are the emitter's of the same names.
 #[derive(Default)]
 struct Half {
-    vals: HashMap<Value, Val>,
-    partial_halves: HashMap<Value, (V, bool)>,
-    lane_fail: HashMap<Value, Why>,
-    floats: HashMap<Value, V>,
-    bools: HashMap<(usize, Bool), V>,
-    lane_bits: HashMap<Value, V>,
+    vals: FxHashMap<Value, Val>,
+    partial_halves: FxHashMap<Value, (V, bool)>,
+    lane_fail: FxHashMap<Value, Why>,
+    floats: FxHashMap<Value, V>,
+    bools: FxHashMap<(usize, Bool), V>,
+    lane_bits: FxHashMap<Value, V>,
     dispatched: Option<V>,
-    mask_phis: HashMap<Value, V>,
+    mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
-    strides: HashMap<(usize, Site, u8), V>,
+    handles: FxHashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    strides: FxHashMap<(usize, Site, u8), V>,
     src0: Option<V>,
     page_there: Option<V>,
 }
@@ -171,7 +171,7 @@ impl<'a> Lower<'a> {
         if self.packed.is_none() {
             return;
         }
-        let io: HashMap<Value, crate::io::Input> = self.x.io.inputs.iter().copied().collect();
+        let io: FxHashMap<Value, crate::io::Input> = self.x.io.inputs.iter().copied().collect();
         for &(reg, v) in &self.x.p.inputs {
             if !matches!(reg, Reg::V(_))
                 && let Some(&val) = self.vals.get(&v)

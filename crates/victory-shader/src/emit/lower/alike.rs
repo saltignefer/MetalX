@@ -9,7 +9,7 @@
 //! - Loads from alike addresses ([`More::load`]).
 //! - Joins of uniform branches ([`More::uniform_join`]).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -68,7 +68,7 @@ impl Choice {
 pub(super) struct More {
     /// Masks set by `s_cselect_b64 m, exec, 0` (or `0, exec`) in a block the wave runs at
     /// most once, by the mask's low dword: the lane's EXEC bit at the select.
-    selects: HashMap<Value, Bool>,
+    selects: FxHashMap<Value, Bool>,
     /// The program stores to memory or does an atomic on it (buffer, flat or image).
     writes: bool,
     /// Each block's immediate dominator ([`crate::ir::idoms`]).
@@ -87,7 +87,7 @@ impl More {
             index[b] = n;
         }
         let idom = crate::ir::idoms(&p.blocks, &order, &index);
-        let mut selects = HashMap::new();
+        let mut selects = FxHashMap::default();
         let mut writes = false;
         for (b, block) in p.blocks.iter().enumerate() {
             for inst in &block.insts {
@@ -137,7 +137,7 @@ impl More {
     ///
     /// Loads that keep part of their destination (`d16`, `tfe`, `lwe`) or write LDS do not
     /// count. The old destination a load also reads is only kept in lanes that do not run it.
-    pub(super) fn load(&self, inst: &Inst, same: &HashSet<Value>) -> bool {
+    pub(super) fn load(&self, inst: &Inst, same: &FxHashSet<Value>) -> bool {
         let name = inst.name();
         let addr = match &inst.fields {
             Fields::Image {
@@ -182,7 +182,7 @@ impl More {
         &self,
         p: &Program,
         st: &Structured,
-        same: &HashSet<Value>,
+        same: &FxHashSet<Value>,
         j: usize,
     ) -> bool {
         let dom = self.idom[j];
@@ -245,7 +245,7 @@ fn on_cycle(p: &Program, b: usize) -> bool {
     false
 }
 
-fn uniform_exit(st: &Structured, same: &HashSet<Value>, b: usize) -> bool {
+fn uniform_exit(st: &Structured, same: &FxHashSet<Value>, b: usize) -> bool {
     match st.exits[b] {
         LaneExit::Jump(_) => true,
         LaneExit::Branch { when, .. } => st.bools.support(when).iter().all(|a| match a {

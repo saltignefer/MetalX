@@ -1,6 +1,6 @@
 //! Signature layouts for linked Metal mesh and pixel shaders.
 
-use super::{HashMap, HashSet, SigElement};
+use super::{FxHashMap, FxHashSet, SigElement};
 use crate::emit::mesh_size;
 
 /// A semantic: `(UPPERCASE_NAME, index)`.
@@ -12,9 +12,9 @@ pub(crate) type Semantic = (String, u32);
 pub(crate) struct KeptOutputs {
     /// Semantic -> 4-bit absolute channel mask of the arbitrary (`kind ==
     /// 0`) inputs the pixel shader reads.
-    reads: HashMap<Semantic, u8>,
+    reads: FxHashMap<Semantic, u8>,
     layout: Layout,
-    vertex_semantics: HashSet<Semantic>,
+    vertex_semantics: FxHashSet<Semantic>,
 }
 
 impl KeptOutputs {
@@ -26,8 +26,8 @@ impl KeptOutputs {
         program: &crate::ir::Program,
         io: &crate::io::Io,
     ) -> Option<Self> {
-        let mut vertex_semantics = HashSet::new();
-        let mut reads = HashMap::new();
+        let mut vertex_semantics = FxHashSet::default();
+        let mut reads = FxHashMap::default();
         for output in outputs.iter().filter(|e| e.kind == 0) {
             let key = semantic(output);
             if !vertex_semantics.insert(key.clone())
@@ -186,12 +186,12 @@ fn movable(e: &SigElement) -> bool {
 }
 
 /// Drops vertex varyings unreferenced by the pixel shader.
-fn prune_unread(elements: &mut Vec<SigElement>, reads: &HashMap<Semantic, u8>) {
+fn prune_unread(elements: &mut Vec<SigElement>, reads: &FxHashMap<Semantic, u8>) {
     elements.retain(|e| e.kind != 0 || reads.contains_key(&semantic(e)));
     trim_read_span(elements, reads);
 }
 
-fn trim_read_span(elements: &mut [SigElement], reads: &HashMap<Semantic, u8>) {
+fn trim_read_span(elements: &mut [SigElement], reads: &FxHashMap<Semantic, u8>) {
     for e in elements.iter_mut().filter(|e| e.kind == 0) {
         let rel = (reads.get(&semantic(e)).copied().unwrap_or(0) & span(e)) >> e.col;
         if rel == 0 {
@@ -319,7 +319,7 @@ const PART_NAME: &str = "VPART";
 /// the pixel shader reads a clip distance). Each step is taken only where
 /// both stages declare the elements alike, so they declare the same thing.
 pub(crate) fn plan_layout(
-    reads: &HashMap<Semantic, u8>,
+    reads: &FxHashMap<Semantic, u8>,
     outputs: &[SigElement],
     inputs: &[SigElement],
     live_clip: &[(Semantic, u8)],
@@ -430,7 +430,7 @@ pub(crate) fn plan_layout(
     fit_layout(layout, outputs, reads)
 }
 
-fn fit_layout(mut layout: Layout, outputs: &[SigElement], reads: &HashMap<Semantic, u8>) -> Layout {
+fn fit_layout(mut layout: Layout, outputs: &[SigElement], reads: &FxHashMap<Semantic, u8>) -> Layout {
     let mut mesh = outputs.to_vec();
     prune_unread(&mut mesh, reads);
     layout.order.clear();
@@ -458,7 +458,7 @@ fn fit_layout(mut layout: Layout, outputs: &[SigElement], reads: &HashMap<Semant
 /// alignments are 4, 8, 12 and 16 bytes, so the offset modulo 48; among
 /// equal orders the one that keeps the given order longest is taken.
 pub(crate) fn fitted_order(start: u32, widths: &[u8]) -> Vec<usize> {
-    fn least(at: u32, left: &mut [usize; 5], memo: &mut HashMap<(u32, [usize; 5]), u32>) -> u32 {
+    fn least(at: u32, left: &mut [usize; 5], memo: &mut FxHashMap<(u32, [usize; 5]), u32>) -> u32 {
         if left.iter().all(|&n| n == 0) {
             return 0;
         }
@@ -483,7 +483,7 @@ pub(crate) fn fitted_order(start: u32, widths: &[u8]) -> Vec<usize> {
     for &w in widths {
         left[usize::from(w.clamp(1, 4))] += 1;
     }
-    let mut memo = HashMap::new();
+    let mut memo = FxHashMap::default();
     let mut taken = vec![false; widths.len()];
     let mut order = Vec::with_capacity(widths.len());
     let mut at = start;
@@ -667,7 +667,7 @@ mod tests {
     /// rows of arbitrary elements (three elements in row 5, two in row 7).
     /// The pixel shader reads all but the third component of row 15 and,
     /// with `seven` false, the fourth of row 7.
-    fn ground_shape(seven: bool) -> (Vec<SigElement>, HashMap<Semantic, u8>) {
+    fn ground_shape(seven: bool) -> (Vec<SigElement>, FxHashMap<Semantic, u8>) {
         let mut outputs = vec![
             element("SV_Position", 0, 3, 0, 0, 4),
             element("SV_ClipDistance", 0, 6, 1, 0, 4),
@@ -685,7 +685,7 @@ mod tests {
         ];
         shape.extend((8..14).map(|r| (r, 0, 3)));
         shape.extend([(14, 0, 2), (15, 0, 4), (16, 0, 3), (17, 0, 3)]);
-        let mut reads = HashMap::new();
+        let mut reads = FxHashMap::default();
         for (n, (row, col, cols)) in shape.into_iter().enumerate() {
             let e = element("TEXCOORD", n as u32, 0, row, col, cols);
             let read = match (row, col) {
@@ -798,7 +798,7 @@ mod tests {
         ];
         let mut outputs = outputs;
         outputs[4].comp = 5;
-        let reads: HashMap<Semantic, u8> = outputs[1..]
+        let reads: FxHashMap<Semantic, u8> = outputs[1..]
             .iter()
             .map(|e| (semantic(e), span(e)))
             .collect();

@@ -103,6 +103,7 @@ use crate::shader_cache::PixelVariant;
 mod bink_probe;
 pub(crate) use bink_probe::BinkConstants;
 mod clear_forward;
+mod deps_census;
 mod depth_index_trace;
 mod dispatch_census;
 pub(super) mod part_cache;
@@ -646,6 +647,13 @@ impl MetalGraphics {
         }
     }
 
+    /// `VICTORY_METAL_STATE_CONTRACT`: whether its draws test or write a bound
+    /// depth-stencil attachment at all, and whether they write it (the title's
+    /// own depth write counts where a switch turned it off).
+    pub(crate) fn depth_stencil_touch(&self) -> (bool, bool) {
+        (!self.depth_use().untouched(), self.depth_write || self.no_depth_write || self.stencil_write)
+    }
+
     /// Whether its draws leave a bound depth-stencil attachment untouched,
     /// and its depthless twin is not built yet.
     pub(crate) fn wants_depthless(&self) -> bool {
@@ -664,6 +672,15 @@ pub(crate) fn omit_unused_ds() -> bool {
         tracing::info!(on, "Metal render passes drop unused depth-stencil attachments (VICTORY_METAL_OMIT_UNUSED_DS)");
         on
     })
+}
+
+/// `VICTORY_METAL_MESH_ZERO_AXIS` (on only with `1`): an indirect mesh record
+/// `(x, 0, 0)` with `x > 0` runs as `(x, 1, 1)`, as a direct `DispatchMeshX`
+/// draws, instead of launching no group. Read once, with the translator.
+fn mesh_zero_axis() -> bool {
+    let on = victory_flags::flag_var!("VICTORY_METAL_MESH_ZERO_AXIS").as_deref() == Some("1");
+    tracing::info!(on, "Metal indirect mesh records with a zero axis run one-dimensional (VICTORY_METAL_MESH_ZERO_AXIS)");
+    on
 }
 
 /// `VICTORY_METAL_DEPTH_SYNC_L2` (on only with `1`): a render pass asks no
@@ -976,6 +993,10 @@ pub(crate) struct MetalIndirectArgs {
     /// The base of the title resource the arguments were taken from (0
     /// unknown): one binning round's (`metal_rt_resolve_scope::round_key`).
     pub(crate) round: u64,
+    /// Heap/backing memory kind of the arguments buffer (`metal_barrier_access`).
+    pub(crate) args_memory: crate::resource::BufferMemoryKind,
+    /// Heap/backing memory kind of the optional count buffer (`metal_barrier_access`).
+    pub(crate) count_memory: crate::resource::BufferMemoryKind,
 }
 
 impl MetalIndirectArgs {
@@ -1171,6 +1192,8 @@ pub(crate) struct MetalDrawCmd {
     pub(crate) depth_write_scope: Option<Arc<DepthWriteExclusions<MetalTexture>>>,
     pub(crate) cbv_write_queries: Option<Arc<super::metal_depth_uav_scope::DrawCbvWriteQueries>>,
     pub(crate) trace_uavs: Vec<super::metal_render_trace::WriteKey>,
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: resolved shader texture accesses and exactness (`None` when off).
+    pub(crate) census_textures: Option<Box<super::metal_deps_census::DrawCensusTextures>>,
     pub(crate) primary_guest_roots: Vec<super::metal_guest::GuestRoot>,
     pub(crate) pixel_guest_roots: Vec<super::metal_guest::GuestRoot>,
     /// Constant windows of each stage, bound at each submission (`metal_const_window`).
@@ -2110,6 +2133,7 @@ use crate::queue::{OpenDue, open_commit_reason, should_flush_open};
 use super::metal_cb_coalesce as cb_coalesce;
 use super::metal_cb_coalesce_v3 as cb_coalesce_v3;
 use super::metal_async_cb_keep as cb_keep;
+use super::metal_fgraph_probe as fgraph_probe;
 
 /// Submissions coalesce into an open command buffer whenever Metal renders.
 pub(crate) fn open_cb_enabled() -> bool {
@@ -2150,6 +2174,58 @@ fn commit_open(open: &mut Option<OpenBuffer>, backend: &MetalBackend) -> Option<
     let serial = open.take().and_then(|open| open.commit(backend));
     NATIVE.set_uncommitted(false);
     serial
+}
+
+thread_local! {
+    /// `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE=1`: the open compute-lane
+    /// buffer of the submission this thread encodes, lent while its boundary
+    /// writes slots ([`LentOpen`]).
+    static LENT_OPEN: std::cell::RefCell<Option<OpenBuffer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lends an open compute-lane buffer (`cb_keep::lends`) for the boundary's
+/// slot writes. The first upload they commit commits it first
+/// ([`close_lent_for_upload`]). If nothing commits it, the drop gives it
+/// back to `open`.
+struct LentOpen<'a> {
+    open: &'a mut Option<OpenBuffer>,
+}
+
+impl<'a> LentOpen<'a> {
+    fn lend(open: &'a mut Option<OpenBuffer>) -> Self {
+        if cb_keep::lends(open.as_ref().map(|open| open.lane)) {
+            let lent = open.take();
+            LENT_OPEN.with_borrow_mut(|slot| {
+                debug_assert!(slot.is_none(), "one lent buffer at a time");
+                *slot = lent;
+            });
+        }
+        Self { open }
+    }
+}
+
+impl Drop for LentOpen<'_> {
+    fn drop(&mut self) {
+        if let Some(open) = LENT_OPEN.with_borrow_mut(Option::take) {
+            *self.open = Some(open);
+        }
+    }
+}
+
+/// Before a primary-queue upload buffer this thread commits reads the
+/// compute lane's boundary (`TextureUploads::submit`): a lent open compute
+/// buffer commits first, unless an upload is already behind it
+/// (`cb_keep::close_for_upload`). The upload then waits for it on the GPU,
+/// and its commit never waits for the upload on the CPU (`order_commit`).
+pub(super) fn close_lent_for_upload(backend: &MetalBackend) {
+    let mut lent = LENT_OPEN.with_borrow_mut(|slot| {
+        if slot.is_some() && cb_keep::close_for_upload() { slot.take() } else { None }
+    });
+    if lent.is_some() {
+        commit_open(&mut lent, backend);
+        // A commit refused before its order (shutdown) leaves it held.
+        async_queue::release_held_order();
+    }
 }
 
 /// `VICTORY_METAL_COMPUTE_ENCODE_V2`: the most access memo entries
@@ -2479,6 +2555,14 @@ fn recover_gpu_boundary(device: &Device, event: &victory_metal::events::Event, b
     }
 }
 
+/// `VICTORY_METAL_FGRAPH_PROBE`: a side buffer that could not be committed,
+/// or failed on the GPU, never signals `value`; the direct buffer waiting
+/// for it gets it from the recovery queue.
+pub(super) fn recover_probe_signal(event: &victory_metal::events::Event, value: u64) {
+    let Some(backend) = super::metal::BACKEND.get().and_then(Option::as_ref) else { return };
+    recover_gpu_boundary(&backend.device, event, value);
+}
+
 impl MemoryOrder {
     /// The waits are queued (`VICTORY_METAL_BRIDGE_DIET`: with the first pass).
     fn begin_buffer(&self, buffer: &CommandBuffer) {
@@ -2592,6 +2676,17 @@ impl MemoryOrder {
 /// Counts a native command buffer's commit and its encoders, while the frame
 /// profile is on.
 fn note_commit(reason: CommitReason, encoders: usize) {
+    if fgraph_probe::active() {
+        // By who commits, not by the buffer's state (`open_commit_reason`
+        // names a commit a wait forces on a buffer already due `Age` or
+        // `Full`): a named site the CPU waits behind always joins.
+        fgraph_probe::note_reason(match (reason, FORCED_BY.get()) {
+            (CommitReason::Open(_), ForcedBy::Reclaim) => fgraph_probe::CommitKind::Reclaim,
+            (CommitReason::Open(OpenDue::Age), ForcedBy::Other) => fgraph_probe::CommitKind::Age,
+            (CommitReason::Open(OpenDue::Full), ForcedBy::Other) => fgraph_probe::CommitKind::Full,
+            _ => fgraph_probe::CommitKind::Visible,
+        });
+    }
     if !frame_profile::enabled() { return; }
     let split = match reason {
         CommitReason::Open(OpenDue::Age) => cb_coalesce::Split::Age,
@@ -2715,7 +2810,8 @@ impl Drop for ForcedScope {
 /// until the scope drops (an inner scope wins). Nothing without the frame
 /// profile.
 pub(crate) fn forced_by(site: ForcedBy) -> ForcedScope {
-    ForcedScope(frame_profile::enabled().then(|| FORCED_BY.replace(site)))
+    // `VICTORY_METAL_FGRAPH_PROBE` joins by it as well (`note_commit`).
+    ForcedScope((frame_profile::enabled() || fgraph_probe::active()).then(|| FORCED_BY.replace(site)))
 }
 
 /// Why a native command buffer was committed, for the frame profile.
@@ -2731,7 +2827,31 @@ static ORDERS: [OnceLock<Option<MemoryOrder>>; 2] = [OnceLock::new(), OnceLock::
 
 /// The order of the lane this thread encodes or commits for.
 fn memory_order(device: &Device) -> Option<&'static MemoryOrder> {
+    // `VICTORY_METAL_FGRAPH_PROBE`: the side buffer's barriers never use a
+    // value of the direct lane's event, which the direct buffers' boundaries
+    // count on.
+    if fgraph_probe::in_side() {
+        return PROBE_ORDER.get().and_then(Option::as_ref);
+    }
     lane_memory_order(device, async_queue::current())
+}
+
+/// `VICTORY_METAL_FGRAPH_PROBE`: the order event of the side buffers'
+/// barriers ([`init_probe_order`]).
+static PROBE_ORDER: OnceLock<Option<MemoryOrder>> = OnceLock::new();
+
+/// `VICTORY_METAL_FGRAPH_PROBE`: the direct lane's order and the side
+/// buffers' own, before the probe turns on.
+pub(super) fn init_probe_order(device: &Device) -> bool {
+    lane_memory_order(device, QueueLane::Direct).is_some() && PROBE_ORDER.get_or_init(|| {
+        let event = victory_metal::events::Event::new(device)
+            .inspect_err(|error| tracing::error!(%error, "Metal frame graph probe order event unavailable"))
+            .ok()?;
+        Some(MemoryOrder {
+            event, value: AtomicU64::new(0), boundary: AtomicU64::new(0), completed_boundary: AtomicU64::new(0),
+            probe: None, lane: QueueLane::Direct,
+        })
+    }).is_some()
 }
 
 pub(super) fn order_barrier(device: &Device, passes: &mut PassBatch<'_, '_>) -> bool {
@@ -2855,6 +2975,9 @@ struct Flight {
     lane: QueueLane,
     /// Guest-queue CPU writes and copies to run once the flight completes ([`write_after`]).
     cpu_writes: crate::queue::CpuWork,
+    /// `VICTORY_METAL_FGRAPH_PROBE`: the side buffers committed with it. The
+    /// flight completes after them ([`complete_native`]).
+    probe_side: Vec<fgraph_probe::Side>,
 }
 
 enum CaptureReadback {
@@ -2864,6 +2987,10 @@ enum CaptureReadback {
     DepthUavShadow(native_depth::ShadowReadback),
     DispatchConstants(dispatch_constants::Readback),
     ShaderCapture(Box<super::metal_shader_capture::Readback>),
+    IndirectAccessShadow {
+        frame: u64,
+        flight: super::metal_barrier_access::shadow_gpu::ShadowFlight,
+    },
 }
 
 impl CaptureReadback {
@@ -2878,6 +3005,7 @@ impl CaptureReadback {
                 Self::DepthUavShadow(readback) => readback.publish(),
                 Self::DispatchConstants(readback) => readback.publish(),
                 Self::ShaderCapture(readback) => readback.publish(),
+                Self::IndirectAccessShadow { frame, flight } => flight.publish(*frame),
             }
         }
     }
@@ -3413,8 +3541,13 @@ pub(super) fn drain_completion_worker(deadline: Instant) {
     } else {
         metal_particle_probe::flush();
     }
-    // Recorded at encode time, so flushed even when the drain timed out.
+    // Recorded at encode time / completed buffers so far, so flushed even when the drain timed out.
     metal_ccs_hazards::flush_conflict_all();
+    super::metal_barrier_access::flush();
+    super::metal_state_contract::flush();
+    super::metal_deps_census::flush();
+    gpu_profile::flush();
+    crate::ab::flush();
 }
 
 impl MetalBackend {
@@ -3524,6 +3657,24 @@ impl MetalBackend {
         Ok(cb)
     }
 
+    /// `VICTORY_METAL_FGRAPH_PROBE`: a side buffer on the second queue. It
+    /// begins after the direct lane's last committed boundary and takes its
+    /// fences from its own queue's pool, never the direct buffers'.
+    fn probe_side_buffer(&self) -> Option<CommandBuffer> {
+        let mut cb = async_queue::second_queue()?.command_buffer()
+            .inspect_err(|error| tracing::warn!(%error, "Metal frame graph probe: side buffer unavailable")).ok()?;
+        gpu_profile::enable(&mut cb, &self.device);
+        cb.enable_intra_fences(&self.device);
+        if let Some(direct) = lane_order(QueueLane::Direct) {
+            let boundary = direct.boundary.load(Ordering::Relaxed);
+            if boundary != 0 {
+                cb.encode_wait_for_event(&direct.event, boundary);
+            }
+        }
+        fgraph_probe::chain_side(&cb);
+        Some(cb)
+    }
+
     fn enable_render_order(&self, cb: &mut CommandBuffer) {
         let Some(order) = memory_order(&self.device) else { return };
         static POOL: OnceLock<victory_metal::events::FencePool> = OnceLock::new();
@@ -3549,6 +3700,8 @@ impl MetalBackend {
         let rt_writes = rt_track::take_proof(!writes.is_empty() || !targets.is_empty() || !readbacks.is_empty());
         if super::metal_shutdown::requested() {
             self.clear_persistent_windows();
+            // `VICTORY_METAL_FGRAPH_PROBE`: its parked side buffer is never committed either.
+            fgraph_probe::discard_side();
             let _flights = FLIGHTS.lock();
             cb_coalesce_v3::clear_open_writes();
             return None;
@@ -3557,6 +3710,14 @@ impl MetalBackend {
         // writes are what the title waits on.
         self.note_commit_residency();
         let _stage = frame_profile::nested(FrameStage::Commit);
+        // Before the writeback and the end signal: what the CPU reads back
+        // and the serial's completion follow the side buffers.
+        let has_readback = !targets.is_empty() || !readbacks.is_empty();
+        let probe_side = if fgraph_probe::active() {
+            fgraph_probe::join(&buffer, !writes.is_empty() || clamps.is_some() || has_readback, has_readback)
+        } else {
+            Vec::new()
+        };
         // Test switch: the buffer is dropped as one whose recording failed.
         if !buffer.recording_failed() && writes.iter().any(MemoryWrite::is_value) && super::metal_invalid_writes::force_invalid() {
             buffer.invalidate();
@@ -3641,8 +3802,10 @@ impl MetalBackend {
             }
             flights.last += 1;
             let serial = flights.last;
+            super::metal_deps_census::on_cb_committed(deps_census::cb_token(&buffer), serial);
             // A failed recording counts, as an unproven buffer does.
             rt_track::committed(lane, serial, rt_writes || buffer.recording_failed());
+            fgraph_probe::note_direct_commit(!buffer.recording_failed());
             match signaled {
                 Some((boundary, order)) => async_queue::committed(order.lane, serial, boundary),
                 // A fence the title signals after it still follows the lane's earlier work.
@@ -3652,11 +3815,13 @@ impl MetalBackend {
             flights.pending.push_back(Completion::Native(Flight {
                 serial, recording_frame: recording_frame(), buffer, signals: cb_coalesce::adopt(serial), writes, framegen, _drawable: drawable, clamps, writeback, readbacks, boundary, lane,
                 cpu_writes: Default::default(),
+                probe_side,
             }));
             LATEST.store(serial, Ordering::Release);
             serial
         }).or_else(|| {
             // Never committed: clear open-write mirror and complete parked signals.
+            fgraph_probe::note_direct_commit(false);
             {
                 let _flights = FLIGHTS.lock();
                 cb_coalesce_v3::clear_open_writes();
@@ -3675,9 +3840,11 @@ impl MetalBackend {
         clamps: &mut Option<ClampCounter>,
         sources: impl Iterator<Item = Option<IndirectSource<'a>>>,
     ) -> victory_metal::Result<(&'t IndirectTranslator, Vec<Option<IndirectBatch<'a>>>)> {
-        let translator = translator.get_or_init(|| IndirectTranslator::new(&self.device))
+        let translator = translator.get_or_init(|| IndirectTranslator::new(&self.device).map(|t| t.mesh_zero_axis(mesh_zero_axis())))
             .as_ref().map_err(Clone::clone)?;
-        let count_work = frame_profile::enabled() || metal_particle_probe::enabled();
+        let count_work = frame_profile::enabled()
+            || metal_particle_probe::enabled()
+            || super::metal_barrier_access::enabled();
         let mut batches: Vec<Option<IndirectBatch<'a>>> = Vec::with_capacity(sources.size_hint().0);
         for source in sources {
             let batch = source.and_then(|source| {
@@ -3738,6 +3905,58 @@ impl MetalBackend {
         record_root_uavs(&cmd.pso.uav_root_offsets, &cmd.top, &cmd.guest_roots, guard);
         self.record_slot_uavs(&cmd.deferred_slots, cmd.heap.as_deref(), slots, guard);
         true
+    }
+
+    /// Finds the nearest intervening compute dispatch in `cmds[start..end)` that writes
+    /// (via UAV/root/heap) to `args` or its optional count buffer.
+    fn find_nearest_writer(
+        &self,
+        cmds: &[&MetalCmd],
+        start: usize,
+        end: usize,
+        args: &MetalIndirectArgs,
+        guard: &mut IndirectOverlapGuard,
+    ) -> Option<super::metal_barrier_access::NearestWriter> {
+        use super::metal_barrier_access::{NearestWriter, parse_head_hash};
+        if start >= end {
+            return None;
+        }
+        let (args_range, count_range) = args.ranges(DISPATCH_ARGS_BYTES);
+        if args_range.is_none() || (args.count.is_some() && count_range.is_none()) {
+            return Some(NearestWriter::UnknownInInterval);
+        }
+        let mut any_unknown = false;
+        for idx in (start..end).rev() {
+            guard.clear();
+            let exact = self.collect_compute_buffer_uav_ranges(cmds[idx], guard, false);
+            if guard.overlaps_indirect(args_range, count_range) {
+                return Some(NearestWriter::Exact {
+                    kind: "compute",
+                    op_index: idx,
+                    head: parse_head_hash(&cmds[idx].shader.hash),
+                });
+            }
+            any_unknown |= !exact;
+        }
+        any_unknown.then_some(NearestWriter::UnknownInInterval)
+    }
+
+    /// Classifies whether any compute dispatch in `cmds[head..n]` writes (via UAV/root/heap)
+    /// to `args` or its optional count buffer, for E12a `[vm-barrier-access]` `no_info` census.
+    fn classify_no_info_write(
+        &self,
+        cmds: &[&MetalCmd],
+        head: usize,
+        n: usize,
+        args: &MetalIndirectArgs,
+        guard: &mut IndirectOverlapGuard,
+    ) -> super::metal_barrier_access::NoInfoWrite {
+        use super::metal_barrier_access::{NearestWriter, NoInfoWrite};
+        match self.find_nearest_writer(cmds, head, n, args, guard) {
+            Some(NearestWriter::Exact { .. }) => NoInfoWrite::Written,
+            Some(NearestWriter::UnknownInInterval) => NoInfoWrite::Unknown,
+            None => NoInfoWrite::Clean,
+        }
     }
 
     /// `VICTORY_METAL_INDIRECT_INTERVAL`: turns `Indirect` grids of one
@@ -4175,6 +4394,18 @@ impl MetalBackend {
         Ok(())
     }
 
+    /// `VICTORY_METAL_FGRAPH_PROBE_SYNC=args`: before encoding an indirect
+    /// argument/count consumer on the direct CB, flush queued passes and wait
+    /// on the specific side CB (if any) that may have written those buffers.
+    fn sync_probe_for_indirect_args(&self, passes: &mut PassBatch<'_, '_>) -> bool {
+        if !fgraph_probe::sync_args_active() || fgraph_probe::in_side() || !fgraph_probe::needs_args_sync() {
+            return true;
+        }
+        let ok = passes.flush() == 0;
+        fgraph_probe::sync_direct_for_args(passes.command_buffer());
+        ok
+    }
+
     /// Translates the arguments of a render pass's indirect draws in a
     /// compute encoder before the pass.
     fn encode_indirect<'a>(
@@ -4194,6 +4425,9 @@ impl MetalBackend {
         let mut steps = Vec::new();
         let stats = translator.append_site(&batches, &plan, counter, &mut steps);
         frame_profile::note_indirect(&stats);
+        if !self.sync_probe_for_indirect_args(passes) {
+            return Err(victory_metal::Error("indirect probe sync flush failed".into()));
+        }
         let cb = passes.command_buffer();
         self.order_indirect(passes)?;
         let mark = gpu_profile::mark(cb);
@@ -4273,18 +4507,43 @@ impl MetalBackend {
 
 fn complete_native() {
     loop {
-        let (buffer, native, writeback, readbacks, origin, boundary) = {
+        let (buffer, native, writeback, readbacks, origin, boundary, probe_side) = {
             let flights = FLIGHTS.lock();
             let mut flights = FLIGHTS.changed.wait_while(flights, |flights| flights.pending.is_empty())
                 .unwrap_or_else(|e| e.into_inner());
             match flights.pending.front_mut().expect("a pending Metal buffer") {
                 Completion::Native(flight) => (Arc::clone(&flight.buffer), true, flight.writeback.take(), std::mem::take(&mut flight.readbacks),
-                    (flight.serial, flight.recording_frame), flight.boundary.map(|boundary| (boundary, flight.lane))),
-                Completion::Upload { buffer, .. } => (Arc::clone(buffer), false, None, Vec::new(), (0, 0), None),
+                    (flight.serial, flight.recording_frame), flight.boundary.map(|boundary| (boundary, flight.lane)), std::mem::take(&mut flight.probe_side)),
+                Completion::Upload { buffer, .. } => (Arc::clone(buffer), false, None, Vec::new(), (0, 0), None, Vec::new()),
             }
         };
         let events = crate::queue::submit_events_enabled();
         let mut returned = None;
+        // `VICTORY_METAL_FGRAPH_PROBE`: the serial completes after the side
+        // buffers committed with it, so whatever is kept or freed by serial
+        // (staging, retirements, title releases) outlives its passes. The
+        // side buffers first: the direct one may wait on the GPU for a value
+        // a failed side buffer never signals.
+        for (side, value) in probe_side {
+            let result = match super::metal::backend() {
+                Some(backend) => backend.wait_for_gpu(&side, "frame graph probe side buffer"),
+                None => side.wait(),
+            };
+            if let Err(error) = result {
+                tracing::warn!(serial = origin.0, value, %error, "Metal frame graph probe: side buffer failed on GPU");
+                direct_indirect::note_drop(direct_indirect::DropSite::Gpu);
+                fgraph_probe::recover(value);
+            } else {
+                use victory_metal::sys::{MTLCommandBuffer_property, WMTCommandBufferProperty as Property};
+                // SAFETY: `side` is a retained MTLCommandBuffer this thread holds, and it
+                // completed: both properties read fixed timestamps (ns of the host clock).
+                let (start_ns, end_ns) = unsafe {
+                    (MTLCommandBuffer_property(side.handle(), Property::WMTCommandBufferPropertyGPUStartTime),
+                        MTLCommandBuffer_property(side.handle(), Property::WMTCommandBufferPropertyGPUEndTime))
+                };
+                fgraph_probe::note_side_gpu_ns(start_ns, end_ns);
+            }
+        }
         let result = if native && let Some(backend) = super::metal::backend() {
             let result = backend.wait_for_gpu(&buffer, "native submission");
             returned = frame_profile::enabled().then(Instant::now);
@@ -4301,8 +4560,14 @@ fn complete_native() {
             }
             result
         };
+        let profiled = native && buffer.has_gpu_profile();
         if native && result.is_ok() {
             gpu_profile::completed(&buffer, origin.0, origin.1);
+        }
+        if result.is_ok() && crate::ab::active() && !profiled
+            && let Some((start_ns, end_ns)) = buffer.gpu_time_ns()
+        {
+            crate::ab::note_gpu_span(start_ns, end_ns);
         }
         if result.is_ok() && let Some(writeback) = writeback {
             // SAFETY: the GPU finished the readback. Keep the flight in the FIFO
@@ -4359,9 +4624,15 @@ fn complete_native() {
                 }
                 let mut particle = (0, 0, 0);
                 if let Some(mut counter) = flight.clamps.take() {
+                    let mut empty_heads = Vec::new();
+                    // SAFETY: the GPU has finished with this command buffer.
+                    unsafe { counter.take_head_empty(&mut empty_heads) };
                     // SAFETY: the GPU has finished with this command buffer.
                     let counts = unsafe { counter.take() };
                     if result.is_ok() {
+                        if !empty_heads.is_empty() {
+                            super::metal_barrier_access::note_empty_heads(flight.recording_frame, &empty_heads);
+                        }
                         direct_indirect::note_bounded(counts.direct_bounded);
                         for (what, n) in [
                             (FrameCounter::IndirectMeshRecords, counts.mesh_records),
@@ -4375,6 +4646,11 @@ fn complete_native() {
                             (FrameCounter::RtResolveEmpty, counts.resolve_empty),
                             (FrameCounter::RtResolveGroups, counts.resolve_groups),
                             (FrameCounter::RtResolveClamped, counts.resolve_clamped),
+                            (FrameCounter::IndirectMeshZeroAxis, counts.mesh_zero_axis),
+                            (FrameCounter::IndirectMesh3d, counts.mesh_3d),
+                            (FrameCounter::IndirectInstMax, counts.draw_instances_max),
+                            (FrameCounter::IndirectVertsInstMax, counts.draw_drawn_max),
+                            (FrameCounter::IndirectInstDropped, counts.draw_dropped),
                         ] {
                             frame_profile::count(what, u64::from(n));
                         }
@@ -4503,12 +4779,17 @@ fn hazard_dispatch(
     frame_profile::count(FrameCounter::CcsHazardUnknown, u64::from(access.unknown()));
     // Why the unknown ones are: `[vm-ccs-hazards]`.
     metal_ccs_hazards::note_planned(access);
+    let census_wave = steps.as_ref().and_then(|_| deps_census::wave_textures(wave));
     let (decision, conflict) = wave.decide_record(access, shader, indirect, repeat, metal_ccs_hazards::conflicts_logged().then(|| ShaderTag::of(shader)));
     // A dry plan's left-out ray-resolve barrier is `rt_resolve_batch_shadow`
     // alone (W12-104b P2-2), never the live `rt_resolve_batch_elided`.
     if steps.is_some() { tally.note(access, decision) } else { tally.note_dry(access, decision) }
     if tally.blame_on {
         tally.blame(access, shader);
+    }
+    // Every program of the encoder by head: `[vm-ccs-members]`.
+    if metal_ccs_hazards::members::enabled() {
+        metal_ccs_hazards::members::note(shader, access.unknown(), access.why());
     }
     match decision {
         WaveDecision::First => {}
@@ -4518,6 +4799,7 @@ fn hazard_dispatch(
             if steps.is_some() { frame_profile::count(FrameCounter::ParticleBatchElided, 1); }
         }
         WaveDecision::Barrier => {
+            let is_live = steps.is_some();
             if let Some(steps) = steps {
                 // `VICTORY_METAL_NARROW_CS_BARRIER=1`: buffers alone for a buffer conflict.
                 steps.push(if wave.barrier_buffers_only() { Compute::BufferBarrier } else { Compute::Barrier });
@@ -4526,6 +4808,9 @@ fn hazard_dispatch(
             // Why: `[vm-ccs-conflicts]`.
             if let Some(conflict) = &conflict {
                 metal_ccs_hazards::note_conflict(conflict, repeat);
+                if is_live {
+                    deps_census::note_compute_hop(conflict, census_wave.as_deref(), access);
+                }
             }
             // Every pair behind it: `[vm-ccs-conflict-all]`.
             wave.note_all(repeat, recording_frame());
@@ -4704,6 +4989,13 @@ impl MetalBackend {
     /// `metal_submit_plan::dispatches_after_list_start`).
     pub(crate) fn submit_ops_listed(&self, ops: &[&MetalOp],
         prepared: Option<&super::metal_refresh_ahead::Prepared>, list_starts: &[usize]) -> Option<u64> {
+        self.submit_ops_listed_with_deps(ops, prepared, list_starts, &[])
+    }
+
+    pub(crate) fn submit_ops_listed_with_deps(&self, ops: &[&MetalOp],
+        prepared: Option<&super::metal_refresh_ahead::Prepared>, list_starts: &[usize],
+        deps_barriers: &[super::metal_deps_census::BarrierEvent]) -> Option<u64> {
+        let mut deps_barrier_cursor = 0usize;
         if ops.is_empty() || super::metal_shutdown::requested() {
             return None;
         }
@@ -4719,6 +5011,7 @@ impl MetalBackend {
             // Pipelines compiled outside the native lock are a pipeline lookup.
             let _stage = frame_profile::nested(FrameStage::PsoLookup);
             self.prepare_clear_resolve(ops);
+            super::metal_barrier_access::shadow_gpu::build_pipeline(&self.device);
         }
         let profile_start = profile_clock();
         let setup = frame_profile::nested(FrameStage::SubmitSetup);
@@ -4838,7 +5131,13 @@ impl MetalBackend {
         drop(late_census);
         {
             let _stage = frame_profile::nested(FrameStage::SubmitHeapSync);
-            self.boundary_slots(&current, ops, native.open.is_none(), &mut native.boundary_scratch, prepared);
+            let remap = native.open.is_none();
+            {
+                // `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE=1`: an upload the
+                // slot writes commit closes the open compute buffer first.
+                let _lent = LentOpen::lend(&mut native.open);
+                self.boundary_slots(&current, ops, remap, &mut native.boundary_scratch, prepared);
+            }
             if super::metal_submit_trace::active() {
                 super::metal_submit_trace::on_submit(three_d_frame_count() + 1, ops);
             }
@@ -5110,6 +5409,7 @@ impl MetalBackend {
             let cb = passes.command_buffer();
             let _stage = frame_profile::nested(FrameStage::DepthSync);
             let _class = gpu_profile::scope(cb, EncoderClass::DepthSync);
+            let _census = deps_census::unexact_blit(cb);
             let start = profile_start.map(|_| Instant::now());
             let trace = depth_trace.map(|frame| DepthCopyTrace { frame, reason, log: true })
                 .or_else(|| depth_census.then_some(DepthCopyTrace { frame: cur_frame, reason, log: false }));
@@ -5235,7 +5535,26 @@ impl MetalBackend {
         if super::metal_e5_parallel_compute::v2_enabled() {
             self.e5_preencode_submission_compute(ops, &window_entries, &mut scratch.e5_sub_compute);
         }
+        // `VICTORY_METAL_FGRAPH_PROBE`: while a compute pass encodes into the
+        // side buffer, the direct buffer, the side buffer's encoder count
+        // when it came in, and the scope that orders its barriers.
+        let mut probe_side: Option<(CommandBuffer, usize, fgraph_probe::SideScope)> = None;
         while i < ops.len() && !super::metal_shutdown::requested() {
+            if !deps_barriers.is_empty() {
+                deps_census::drain_barriers(deps_barriers, &mut deps_barrier_cursor, i);
+            }
+            // `VICTORY_METAL_FGRAPH_PROBE`: the direct buffer again.
+            if let Some((direct, at, scope)) = probe_side.take() {
+                all_ok.require(passes.flush() == 0);
+                drop(passes);
+                drop(scope);
+                // Its next pass, from a later op, follows every pass in it.
+                cb.hazard_boundary();
+                let side = std::mem::replace(&mut cb, direct);
+                fgraph_probe::add(fgraph_probe::Count::MovedEncoders, side.encoder_count().saturating_sub(at) as u64);
+                fgraph_probe::park_side(side);
+                passes = PassBatch::for_submission(&cb, coalesce);
+            }
             encode_phases::begin(EncodeLap::Loop);
             // `VICTORY_METAL_COMPUTE_WRITE_FOLD`: writes and copies right
             // before a dispatch head its encoder, unless a probe, trace or
@@ -5418,9 +5737,14 @@ impl MetalBackend {
                         && super::metal_shader_capture::wants_compute(first, three_d_frame_count());
                     // A sampled dispatch keeps no writes: never claim one
                     // whose encoder leading writes already head.
-                    let dispatch_sample = if compute_fold::may_sample(led, sky_capture.is_some()) {
+                    let may_sample = compute_fold::may_sample(led, sky_capture.is_some());
+                    let dispatch_sample = if may_sample {
                         gpu_profile::claim_dispatch(&cb, first, cur_frame)
                     } else { None };
+                    let ab_sample = if may_sample {
+                        gpu_profile::claim_ab_dispatch(&cb, first)
+                    } else { None };
+                    let isolate_sample = dispatch_sample.is_some() || ab_sample.is_some();
                     i += 1;
                     // `VICTORY_METAL_WRITE_BUFFER_IN_CS` and
                     // `VICTORY_METAL_COPY_BUFFER_IN_CS`: value writes and blit
@@ -5430,7 +5754,7 @@ impl MetalBackend {
                     // after it (a dispatch after the write would change what
                     // it reads), nor in a pass encoded again after a failed
                     // merge.
-                    let keeps_buffer_ops = dispatch_sample.is_none() && !writer_dispatch && !shader_capture && sky_capture.is_none()
+                    let keeps_buffer_ops = !isolate_sample && !writer_dispatch && !shader_capture && sky_capture.is_none()
                         && light_trace.is_none() && start >= writes_split_until;
                     let write_pipeline = write_in_cs_pipeline().filter(|_| keeps_buffer_ops);
                     let copy_pipeline = copy_in_cs_pipeline().filter(|_| keeps_buffer_ops);
@@ -5454,7 +5778,7 @@ impl MetalBackend {
                         {
                             break EncoderBreak::ComputeNext(ops.get(i).copied().map_or(OpTag::End, MetalOp::tag));
                         }
-                        if dispatch_sample.is_some() || gpu_profile::wants_dispatch(&cb, next)
+                        if isolate_sample || gpu_profile::wants_dispatch(&cb, next)
                             || writer_dispatch || scene_writers.as_deref().is_some_and(|probe| probe.split_compute(self, next))
                             || shader_capture || (super::metal_shader_capture::enabled() && super::metal_shader_capture::wants_compute(next, three_d_frame_count()))
                             || sky_capture.is_some() || sky_selection.is_some_and(|(selection, _)| {
@@ -5506,6 +5830,9 @@ impl MetalBackend {
                     let single_concurrent = cmds.len() == 1
                         && matches!(first.grid, ComputeGrid::Direct(_)) && first.ambient.is_none();
                     let pass = depth_access.view();
+                    // `VICTORY_METAL_FGRAPH_PROBE`: what the pass's depth sync encodes is its own.
+                    // (queued passes count already: no drain for it)
+                    let probe_encoders = fgraph_probe::active().then(|| cb.encoder_count());
                     if sync_depth(depth_encoding, &mut passes, &pass.pass.native, Some(&pass), &|_| "compute_read").is_err() {
                         if first_write.is_some() {
                             // The merged depth set failed: encode the run
@@ -5522,6 +5849,123 @@ impl MetalBackend {
                         all_ok.fail();
                         continue;
                     }
+                    if let Some(before) = probe_encoders && probe_side.is_none() {
+                        let facts = fgraph_probe::PassFacts {
+                            // The skin fills after the last dispatch join this encoder too.
+                            private: ops[start..i].iter().any(|op| op.private().is_some())
+                                || matches!(ops.get(i).copied(), Some(MetalOp::SkinFill(_)))
+                                // Rays against structures the direct queue builds and refits.
+                                || cmds.iter().any(|cmd| cmd.shader.is_ray_resolve()),
+                            readback: !writeback_heaps.is_empty() && cmds.iter().any(|cmd| cmd.pso.image_stores),
+                            depth: cb.encoder_count() != before || !pass.pass.writes.is_empty(),
+                            depth_copies: cb.encoder_count() != before,
+                            special: isolate_sample || writer_dispatch || shader_capture || sky_capture.is_some()
+                                || light_trace.is_some(),
+                            fence: cb.in_independent_fence_group(),
+                            indirect_args_after_direct: cb.encoder_count() != 0
+                                && cmds.iter().any(|cmd| matches!(cmd.grid, ComputeGrid::Indirect(_))),
+                            head: &first.shader.hash,
+                        };
+                        let sync_mode = fgraph_probe::sync_mode();
+                        let keep_mode = fgraph_probe::keep_mode();
+                        let mut keep = fgraph_probe::decide(fgraph_probe::probe(), sync_mode, keep_mode, &facts);
+                        if keep.is_none()
+                            && fgraph_probe::needs_direct_flush_for_indirect(sync_mode, keep_mode, &facts)
+                        {
+                            // Commit the open direct CB first so its depth copies for this
+                            // pass and indirect-arg writes advance `direct.boundary` and the
+                            // fresh side CB waits on that already-committed boundary
+                            // (strictly acyclic, zero deadlock).
+                            match async_queue::queue_for(&self.queue).command_buffer() {
+                                Ok(next) => {
+                                    all_ok.require(passes.flush() == 0);
+                                    drop(passes);
+                                    let start_commit = profile_clock();
+                                    resumed = false;
+                                    note_commit(
+                                        if coalesce && !cb.recording_failed() {
+                                            CommitReason::Open(OpenDue::Full)
+                                        } else {
+                                            CommitReason::Other
+                                        },
+                                        cb.encoder_count(),
+                                    );
+                                    rt_track::vouch(std::mem::replace(&mut rt_proof, rt_track::Proof::default().with(rt_writes)));
+                                    let Some(serial) = self.commit_native(
+                                        std::mem::replace(&mut cb, next), None, None, std::mem::take(&mut writes), clamps.take(),
+                                        std::mem::take(&mut writeback_targets), std::mem::take(&mut readbacks),
+                                    ) else {
+                                        super::metal_rt_bridge::seal(latest_submission());
+                                        all_ok.fail();
+                                        passes = PassBatch::for_submission(&cb, coalesce);
+                                        scratch.compute_cmds = recycle(cmds);
+                                        scratch.compute_op_indices = compute_op_indices;
+                                        break;
+                                    };
+                                    super::metal_rt_bridge::seal(serial);
+                                    last_serial = Some(serial);
+                                    indirect.submitted(serial);
+                                    gpu_profile::enable(&mut cb, &self.device);
+                                    if !coalesce {
+                                        wait_submission(serial);
+                                        if super::metal_shutdown::device_lost() {
+                                            scratch.e5_sub_compute.clear();
+                                            scratch.compute_cmds = recycle(cmds);
+                                            scratch.compute_op_indices = compute_op_indices;
+                                            super::metal_depth_uav_scope::note_submission_sealed(serial);
+                                            native.scratch = scratch;
+                                            NATIVE.set_uncommitted(false);
+                                            return last_serial;
+                                        }
+                                        if memory_order(&self.device).is_some() {
+                                            cb.enable_intra_fences(&self.device);
+                                        }
+                                    } else {
+                                        self.enable_render_order(&mut cb);
+                                    }
+                                    if let Some(t) = start_commit { started = t; }
+                                    fragment_depth_barriers = depth_encoding.barrier_count();
+                                    commit_wait_us += elapsed_us(start_commit);
+                                    indirect = native.indirect_arena.begin();
+                                    hoisted.reset(i);
+                                    shadow_hoist_until = i;
+                                    previous_render = None;
+                                    group_attachments.clear();
+                                    unfenced_joined = 0;
+                                    passes = PassBatch::for_submission(&cb, coalesce);
+                                    fgraph_probe::add(fgraph_probe::Count::DirectFlushes, 1);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "Metal frame graph probe: could not flush direct CB for indirect compute");
+                                    keep = Some(if facts.depth_copies { fgraph_probe::Keep::Depth } else { fgraph_probe::Keep::IndirectArgs });
+                                }
+                            }
+                        }
+                        let side = if keep.is_none() { fgraph_probe::take_side(|| self.probe_side_buffer()) } else { None };
+                        if keep.is_none() {
+                            keep = match &side {
+                                None => Some(fgraph_probe::Keep::Special),
+                                // Both buffers order their encoders by fences, or the pass stays: a
+                                // buffer without them takes the loop's event join per op, which the
+                                // side buffer does not get.
+                                Some(side) if !(side.has_intra_fences() && cb.has_intra_fences()) => Some(fgraph_probe::Keep::Fence),
+                                Some(_) => None,
+                            };
+                        }
+                        match (keep, side) {
+                            (None, Some(side)) => {
+                                all_ok.require(passes.flush() == 0);
+                                drop(passes);
+                                fgraph_probe::add(fgraph_probe::Count::MovedDispatches, cmds.len() as u64);
+                                probe_side = Some((std::mem::replace(&mut cb, side), cb.encoder_count(), fgraph_probe::enter_side()));
+                                passes = PassBatch::for_submission(&cb, coalesce);
+                            }
+                            (keep, side) => {
+                                if let Some(side) = side { fgraph_probe::park_side(side); }
+                                fgraph_probe::kept(keep.unwrap_or(fgraph_probe::Keep::Special));
+                            }
+                        }
+                    }
                     encode_phases::begin(EncodeLap::ComputeRest);
                     let mut rest_clock = encode_phases::clock();
                     // Every indirect dispatch's arguments are translated in
@@ -5530,7 +5974,11 @@ impl MetalBackend {
                         ComputeGrid::Indirect(args) => Some(args.source(IndirectKind::Dispatch)),
                         ComputeGrid::Direct(_) => None,
                     });
-                    let (translator, mut translated) = if cmds.iter().any(|cmd| matches!(cmd.grid, ComputeGrid::Indirect(_))) {
+                    let has_indirect_dispatch = cmds.iter().any(|cmd| matches!(cmd.grid, ComputeGrid::Indirect(_)));
+                    if probe_side.is_none() && has_indirect_dispatch {
+                        all_ok.require(self.sync_probe_for_indirect_args(&mut passes));
+                    }
+                    let (translator, mut translated) = if has_indirect_dispatch {
                         match self
                             .prepare_indirect(&native.indirect, &mut indirect, &mut clamps, indirect_sources)
                             .and_then(|prepared| self.order_indirect(&mut passes).map(|()| prepared))
@@ -5559,13 +6007,26 @@ impl MetalBackend {
                     if !translated.is_empty() && metal_particle_probe::probes(&first.shader.hash) {
                         translated.iter_mut().flatten().for_each(|batch| batch.tag_particle());
                     }
+                    // `[vm-barrier-access]`: per-head empty indirect dispatch counts.
+                    if !translated.is_empty()
+                        && super::metal_barrier_access::enabled()
+                        && let Some(counter) = clamps.as_mut()
+                        && let Some(slot) = counter.intern_empty_head(
+                            super::metal_barrier_access::parse_head_hash(&first.shader.hash),
+                        )
+                    {
+                        translated.iter_mut().flatten().for_each(|batch| batch.tag_empty_head(slot));
+                    }
                     // Translation follows the title dispatch in this encoder;
                     // concurrent mode also needs its trailing memory barrier.
                     // Keep intervening UAV markers so the render consumer joins
                     // this encoder.
                     encode_phases::split(&mut rest_clock, EncodeNested::Xlate);
                     let draw_start = i + ops[i..].iter().take_while(|op| matches!(op, MetalOp::UavBarrier(_))).count();
-                    let following = if dispatch_sample.is_none() && sky_capture.is_none() && !shader_capture && matches!(ops.get(draw_start).copied(), Some(MetalOp::Draw(_))) {
+                    // `VICTORY_METAL_FGRAPH_PROBE`: a pass in the side buffer translates
+                    // no draw's arguments. The draws stay in the direct buffer, which
+                    // nothing orders after this encoder: each translates its own there.
+                    let following = if probe_side.is_none() && !isolate_sample && sky_capture.is_none() && !shader_capture && matches!(ops.get(draw_start).copied(), Some(MetalOp::Draw(_))) {
                         if writer_exact.active() {
                             let raw = indirect_segment_sync(ops[draw_start..].iter().copied().map(indirect_hoist_op));
                             self.clamp_hoisted_segment(ops, draw_start, raw, draw_start + 1, cur_frame, &mut scratch.overlap_guard)
@@ -5579,6 +6040,9 @@ impl MetalBackend {
                             draw_sources.iter().copied().map(indirect_draw_source)).ok()
                             .filter(|(_, batches)| batches.iter().flatten().next().is_some())
                     } else { None };
+                    if probe_side.is_none() && next_translations.is_some() {
+                        all_ok.require(self.sync_probe_for_indirect_args(&mut passes));
+                    }
                     encode_phases::split(&mut rest_clock, EncodeNested::NextXlate);
                     let next_plan = next_translations.as_ref().map(|(translator, batches)| translator.plan_site(batches));
                     let mut grids = std::mem::take(&mut scratch.compute_grids);
@@ -5732,6 +6196,85 @@ impl MetalBackend {
                             }
                         }
                         encode_phases::split(&mut rest_clock, EncodeNested::Interval);
+                    }
+                    // `[vm-barrier-access]` / E12 Part B (`VICTORY_METAL_INDIRECT_ACCESS_HOIST`):
+                    // each dispatch's title barrier interval head, and access-protected hoisting.
+                    let access_hoist_mode = super::metal_barrier_access::hoist_mode();
+                    let ops_is_dispatch: Vec<bool> = if super::metal_barrier_access::tracking_enabled() {
+                        ops[start..i].iter().map(|op| matches!(op, MetalOp::Compute(_))).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut shadow_access_entries = Vec::new();
+                    if access_hoist_mode != super::metal_barrier_access::HoistMode::Off
+                        && xlate_interval
+                        && grids.contains(&DispatchGrid::Indirect)
+                    {
+                        let title_ranges: Vec<Option<SmallVec<[(u64, u64); 2]>>> = cmds
+                            .iter()
+                            .enumerate()
+                            .map(|(n, cmd)| {
+                                (grids[n] == DispatchGrid::Indirect)
+                                    .then(|| match &cmd.grid {
+                                        ComputeGrid::Indirect(args) => args.title_ranges(DISPATCH_ARGS_BYTES),
+                                        ComputeGrid::Direct(_) => None,
+                                    })
+                                    .flatten()
+                            })
+                            .collect();
+                        let hoist_info: Vec<super::metal_barrier_access::IndirectHoistInfo<'_>> = cmds
+                            .iter()
+                            .enumerate()
+                            .map(|(n, cmd)| {
+                                let (cpu_written, stale) = match &cmd.grid {
+                                    ComputeGrid::Indirect(args) => (
+                                        args.args_memory.is_cpu_written() || args.count_memory.is_cpu_written(),
+                                        args.stale,
+                                    ),
+                                    ComputeGrid::Direct(_) => (false, false),
+                                };
+                                super::metal_barrier_access::IndirectHoistInfo {
+                                    barrier_access: cmd.barrier_access.as_ref(),
+                                    ranges: title_ranges[n].as_deref(),
+                                    cpu_written,
+                                    stale,
+                                }
+                            })
+                            .collect();
+                        let access_plan = super::metal_barrier_access::plan_access_hoist(
+                            access_hoist_mode,
+                            &ops_is_dispatch,
+                            &mut grids,
+                            &hoist_info,
+                        );
+                        if access_hoist_mode == super::metal_barrier_access::HoistMode::On {
+                            frame_profile::count(FrameCounter::IndirectAccessHoisted, access_plan.hoisted);
+                        } else {
+                            shadow_access_entries = access_plan.shadow;
+                        }
+                    }
+                    let barrier_heads = if super::metal_barrier_access::enabled() {
+                        super::metal_barrier_access::interval_heads(ops_is_dispatch.iter().copied())
+                    } else {
+                        Vec::new()
+                    };
+                    // `[vm-barrier-access]`: classify every non-hoisted indirect translation.
+                    if super::metal_barrier_access::enabled() && grids.contains(&DispatchGrid::Indirect) {
+                        for (n, cmd) in cmds.iter().enumerate() {
+                            if grids[n] == DispatchGrid::Indirect
+                                && let ComputeGrid::Indirect(args) = &cmd.grid
+                            {
+                                let ranges = args.title_ranges(DISPATCH_ARGS_BYTES);
+                                let head = barrier_heads.get(n).copied().unwrap_or(n);
+                                super::metal_barrier_access::note_nonhoisted_indirect(
+                                    cur_frame,
+                                    cmds.get(head).and_then(|c| c.barrier_access.as_ref()),
+                                    cmd.barrier_access.as_ref(),
+                                    ranges.as_deref().unwrap_or(&[]),
+                                    || (args.args_memory, self.classify_no_info_write(&cmds, head, n, args, &mut scratch.overlap_guard)),
+                                );
+                            }
+                        }
                     }
                     for (cmd, _) in cmds.iter().zip(&grids).filter(|(_, grid)| **grid == DispatchGrid::Dropped) {
                         metal_telemetry::record(DropKind::Compute, Some(&cmd.shader.hash), "indirect translation failed", 1);
@@ -5973,6 +6516,9 @@ impl MetalBackend {
                                 }
                             }
                             metal_ccs_hazards::note_encoder(head, &tally);
+                            if metal_ccs_hazards::members::enabled() {
+                                metal_ccs_hazards::members::close(head, recording_frame());
+                            }
                             if backed {
                                 shadow_tally.hazards(&tally);
                                 metal_indirect_classes::note_plan(head, &shadow_tally);
@@ -6030,7 +6576,72 @@ impl MetalBackend {
                     let mut heap_v2 = hazards.as_ref().and_then(|_| metal_ccs_hazards::HeapResolveV2Plan::for_head(scope_head, !v2_unbacked));
                     // `VICTORY_RT_USE_HEAPS`: declared before the encoder's first lifted dispatch.
                     let mut rt_used = crate::rt_use_heaps::EncoderOnce::default();
+                    // E12 Part B (`shadow`): per-encoder GPU hash snapshot/verify slots.
+                    let mut shadow_flight = super::metal_barrier_access::shadow_gpu::ShadowFlight::default();
+                    let shadow_pso = (!shadow_access_entries.is_empty())
+                        .then(super::metal_barrier_access::shadow_gpu::pipeline)
+                        .flatten();
+                    let mut shadow_slots: Vec<(usize, [u8; 16], [u8; 16])> = Vec::new();
+                    let mut shadow_tracked_entries = Vec::new();
+                    if shadow_pso.is_some() {
+                        // Writer searches only feed the first 64 mismatch lines.
+                        let detail_open = super::metal_barrier_access::shadow_mismatch_detail_open();
+                        for entry in &shadow_access_entries {
+                            if matches!(direct_routes.get(entry.dispatch_index), Some(direct_indirect::Route::Direct { .. })) {
+                                continue;
+                            }
+                            if grids.get(entry.dispatch_index).copied() == Some(DispatchGrid::Dropped) {
+                                continue;
+                            }
+                            if let ComputeGrid::Indirect(args) = &cmds[entry.dispatch_index].grid {
+                                let meta = entry.into_slot_meta(
+                                    super::metal_barrier_access::parse_head_hash(&cmds[entry.dispatch_index].shader.hash),
+                                    detail_open
+                                        .then(|| self.find_nearest_writer(&cmds, entry.snapshot_before, entry.dispatch_index, args, &mut scratch.overlap_guard))
+                                        .flatten(),
+                                );
+                                if let Some((chunk_idx, slot)) = shadow_flight.alloc_slot(&self.device, meta) {
+                                    let has_count = args.count.is_some();
+                                    let snap_params = super::metal_barrier_access::shadow_gpu::encode_params(
+                                        slot, args.stride, args.max_count, false, has_count,
+                                    );
+                                    let verify_params = super::metal_barrier_access::shadow_gpu::encode_params(
+                                        slot, args.stride, args.max_count, true, has_count,
+                                    );
+                                    shadow_tracked_entries.push(*entry);
+                                    shadow_slots.push((chunk_idx, snap_params, verify_params));
+                                }
+                            }
+                        }
+                    }
+                    let mut shadow_tracker = super::metal_barrier_access::ShadowPlanTracker::new(shadow_tracked_entries);
                     for &step in &plan {
+                        // E12 Part B (`shadow`): snapshot GPU argument bytes at the hoisted point
+                        // right before the first step of `snapshot_before`.
+                        if let Some(shadow_pso) = shadow_pso && shadow_tracker.has_snapshots(step) {
+                            if concurrent && !steps.is_empty() && !matches!(steps.last(), Some(Compute::Barrier)) {
+                                steps.push(Compute::Barrier);
+                            }
+                            let snap_start = steps.len();
+                            shadow_tracker.take_snapshots(step, |idx, entry| {
+                                let (chunk_idx, ref snap_params, _) = shadow_slots[idx];
+                                if let ComputeGrid::Indirect(args) = &cmds[entry.dispatch_index].grid {
+                                    super::metal_barrier_access::shadow_gpu::append_dispatch(
+                                        shadow_pso,
+                                        &args.buffer,
+                                        args.offset,
+                                        args.count.as_ref().map(|(b, o)| (b, *o)),
+                                        shadow_flight.chunk(chunk_idx),
+                                        snap_params,
+                                        &mut steps,
+                                    );
+                                }
+                            });
+                            if concurrent {
+                                steps.push(Compute::Barrier);
+                            }
+                            state.compact_helper_steps(&mut steps, snap_start, concurrent);
+                        }
                         // A gate event since the plan sends a direct dispatch back to its translation.
                         if let ComputeStep::Translate(n) = step && let Some(route) = direct_routes.get_mut(n) {
                             *route = direct_indirect::confirm(*route, direct_epoch);
@@ -6063,6 +6674,31 @@ impl MetalBackend {
                                 continue;
                             }
                             ComputeStep::Translate(n) => {
+                                // E12 Part B (`shadow`): verify GPU argument bytes at the in-place point.
+                                if let Some(shadow_pso) = shadow_pso && shadow_tracker.has_verifies(step) {
+                                    if concurrent && !steps.is_empty() && !matches!(steps.last(), Some(Compute::Barrier)) {
+                                        steps.push(Compute::Barrier);
+                                    }
+                                    let verify_start = steps.len();
+                                    shadow_tracker.take_verifies(step, |idx, entry| {
+                                        let (chunk_idx, _, ref verify_params) = shadow_slots[idx];
+                                        if let ComputeGrid::Indirect(args) = &cmds[entry.dispatch_index].grid {
+                                            super::metal_barrier_access::shadow_gpu::append_dispatch(
+                                                shadow_pso,
+                                                &args.buffer,
+                                                args.offset,
+                                                args.count.as_ref().map(|(b, o)| (b, *o)),
+                                                shadow_flight.chunk(chunk_idx),
+                                                verify_params,
+                                                &mut steps,
+                                            );
+                                        }
+                                    });
+                                    if concurrent {
+                                        steps.push(Compute::Barrier);
+                                    }
+                                    state.compact_helper_steps(&mut steps, verify_start, concurrent);
+                                }
                                 let batch = translated[n].as_ref().expect("planned for a translated dispatch");
                                 let counter = clamps.as_ref().expect("prepared with the translations");
                                 let start = steps.len();
@@ -6082,6 +6718,20 @@ impl MetalBackend {
                                     stats
                                 } else {
                                     translator.append_steps(batch, counter, &mut steps);
+                                    if super::metal_barrier_access::enabled()
+                                        && let ComputeGrid::Indirect(args) = &cmds[n].grid
+                                    {
+                                        let ranges = args.title_ranges(DISPATCH_ARGS_BYTES);
+                                        let head = barrier_heads.get(n).copied().unwrap_or(n);
+                                        super::metal_barrier_access::note_break_dispatch(
+                                            cur_frame,
+                                            super::metal_barrier_access::parse_head_hash(&first.shader.hash),
+                                            cmds.get(head).and_then(|c| c.barrier_access.as_ref()),
+                                            cmds[n].barrier_access.as_ref(),
+                                            ranges.as_deref().unwrap_or(&[]),
+                                            || (args.args_memory, self.classify_no_info_write(&cmds, head, n, args, &mut scratch.overlap_guard)),
+                                        );
+                                    }
                                     batch.dispatch_stats()
                                 };
                                 xlate_passes += stats.helpers;
@@ -6144,12 +6794,40 @@ impl MetalBackend {
                             }
                             ComputeStep::Dispatch(n) => n,
                         };
+                        // E12 Part B (`shadow`): verify GPU argument bytes before `Dispatch(n)` for
+                        // any snapped record that had no standalone `ComputeStep::Translate(n)`
+                        // (e.g. `grouped_grids` batch members or `TranslateSite` / G2 members).
+                        if let Some(shadow_pso) = shadow_pso && shadow_tracker.has_verifies(step) {
+                            if concurrent && !steps.is_empty() && !matches!(steps.last(), Some(Compute::Barrier)) {
+                                steps.push(Compute::Barrier);
+                            }
+                            let verify_start = steps.len();
+                            shadow_tracker.take_verifies(step, |idx, entry| {
+                                let (chunk_idx, _, ref verify_params) = shadow_slots[idx];
+                                if let ComputeGrid::Indirect(args) = &cmds[entry.dispatch_index].grid {
+                                    super::metal_barrier_access::shadow_gpu::append_dispatch(
+                                        shadow_pso,
+                                        &args.buffer,
+                                        args.offset,
+                                        args.count.as_ref().map(|(b, o)| (b, *o)),
+                                        shadow_flight.chunk(chunk_idx),
+                                        verify_params,
+                                        &mut steps,
+                                    );
+                                }
+                            });
+                            if concurrent {
+                                steps.push(Compute::Barrier);
+                            }
+                            state.compact_helper_steps(&mut steps, verify_start, concurrent);
+                        }
                         let c = cmds[n];
                         let mut fresh = None;
                         let access = if hazards.is_some() {
                             Some(self.collect_planned(access_memo.as_mut(), &mut fresh, c, &window_entries, backed, rt_wave, sole))
                         } else { None };
                         // G2 `1`: the first record is decided before the bindings, so a translation in place goes before them.
+                        let prev_xlate_sites = xlate_sites;
                         let early = if let Some(live) = xlate_waves.as_mut().and_then(xlate_wave::Encoder::live)
                             && let Some((wave, access)) = hazards.as_mut().zip(access)
                             && (matches!(c.grid, ComputeGrid::Direct(_)) || translated[n].as_ref().is_some_and(|batch| batch.records().next().is_some()))
@@ -6160,6 +6838,22 @@ impl MetalBackend {
                                 counts: (&mut xlate_passes, &mut xlate_sites) });
                             true
                         } else { false };
+                        if early && xlate_sites > prev_xlate_sites
+                            && super::metal_barrier_access::enabled()
+                            && let ComputeGrid::Indirect(args) = &c.grid
+                        {
+                            let ranges = args.title_ranges(DISPATCH_ARGS_BYTES);
+                            let head = barrier_heads.get(n).copied().unwrap_or(n);
+                            super::metal_barrier_access::note_break_dispatch(
+                                cur_frame,
+                                super::metal_barrier_access::parse_head_hash(&first.shader.hash),
+                                cmds.get(head).and_then(|cmd| cmd.barrier_access.as_ref()),
+                                c.barrier_access.as_ref(),
+                                ranges.as_deref().unwrap_or(&[]),
+                                || (args.args_memory, self.classify_no_info_write(&cmds, head, n, args, &mut scratch.overlap_guard)),
+                            );
+                        }
+                        crate::ab::note_encoded(c.pso.ab_side);
                         if state.pipeline_changed(c.pso.pso.handle(), c.pso.threadgroup) {
                             steps.push(Compute::Pipeline { pipeline: &c.pso.pso, threads_per_group: c.pso.threadgroup });
                         }
@@ -6303,6 +6997,9 @@ impl MetalBackend {
                     }
                     if hazards.is_some() {
                         metal_ccs_hazards::note_encoder(&first.shader.hash, &hazard_tally);
+                        if metal_ccs_hazards::members::enabled() {
+                            metal_ccs_hazards::members::close(&first.shader.hash, recording_frame());
+                        }
                         plan_tally.hazards(&hazard_tally);
                         particle_batch_elided += hazard_tally.particle_batch_elided;
                     }
@@ -6316,7 +7013,7 @@ impl MetalBackend {
                     frame_profile::count(FrameCounter::RtXlateBatched, rt_xlate_batched);
                     frame_profile::count(FrameCounter::RtXlateSavedPasses, rt_xlate_saved);
                     let mut skin_end = i;
-                    if dispatch_sample.is_none() && sky_capture.is_none() && !writer_dispatch && !shader_capture {
+                    if !isolate_sample && sky_capture.is_none() && !writer_dispatch && !shader_capture {
                         while let Some(MetalOp::SkinFill(fill)) = ops.get(skin_end).copied() {
                             let Some(helper) = ambient.get_or_init(|| new_ambient(&self.device)) else { break };
                             let start = steps.len();
@@ -6418,6 +7115,7 @@ impl MetalBackend {
                             && steps.iter().filter(|step| matches!(step,
                                 Compute::Dispatch { .. } | Compute::DispatchIndirect { .. })).count() == 1
                     });
+                    let ab_sample = ab_sample.filter(|_| encoded.len() == 1);
                     if let Some(sample) = dispatch_sample && dispatch_constants::enabled() {
                         if let Some(readback) = dispatch_constants::capture(self, &mut passes, first, sample) {
                             readbacks.push(CaptureReadback::DispatchConstants(readback));
@@ -6456,7 +7154,8 @@ impl MetalBackend {
                     let eager = writer_traced || sky_capture.is_some() || shader_capture_pending.is_some() || !passes.is_batching() || sky_update.get().is_some() || next_translations.is_some()
                         || depth_access.has_shadow_reads() || !depth_access.writes().is_empty()
                         || (!writeback_heaps.is_empty() && cmds.iter().any(|cmd| cmd.pso.image_stores))
-                        || write_groups != 0;
+                        || write_groups != 0
+                        || !shadow_flight.is_empty();
                     // The memory order barriers the writes' and copies' blit
                     // had on both sides, now around the encoder that holds
                     // them.
@@ -6477,6 +7176,13 @@ impl MetalBackend {
                     // The steps borrow the sky update and the ambient helper.
                     scratch.compute_steps = recycle(steps);
                     if encoded_pass {
+                        if !shadow_flight.is_empty() {
+                            shadow_flight.unverified = shadow_tracker.unverified();
+                            readbacks.push(CaptureReadback::IndirectAccessShadow {
+                                frame: cur_frame,
+                                flight: shadow_flight,
+                            });
+                        }
                         if write_groups != 0 {
                             let (mut kept, mut kept_copies, mut copied) = (0, 0, 0);
                             for op in &ops[start..i] {
@@ -6510,7 +7216,10 @@ impl MetalBackend {
                         } else { compute_break };
                         encoder_break(why, 1);
                         frame_profile::note_pass(&cb, 'c', &first.shader.hash);
-                        gpu_profile::note_title(&cb, mark, EncoderClass::Title, (gpu_profile::head(&first.shader.hash), 0), 0, encoded.len());
+                        let compute_head = gpu_profile::head(&first.shader.hash);
+                        gpu_profile::note_title(&cb, mark, EncoderClass::Title, (compute_head, 0), 0, encoded.len());
+                        deps_census::note_compute_pass(self, &cb, mark, &cmds, compute_head, &window_entries,
+                            concurrent_cs.proves_backing(&first.shader.hash), rt_wave);
                         // Kept copies bring the copy traffic their blit carried.
                         if write_groups != 0 { gpu_profile::note_kept_copies(&cb, mark, || kept_copy_bytes(&ops[start..i])); }
                         if let Some((dispatch_steps, barriers)) = step_counts {
@@ -6538,6 +7247,9 @@ impl MetalBackend {
                         }
                         if let Some(sample) = dispatch_sample {
                             gpu_profile::note_dispatch(&cb, mark, sample);
+                        }
+                        if let Some(sample) = ab_sample {
+                            gpu_profile::note_ab_dispatch(&cb, mark, sample);
                         }
                         if let Some((probe, info)) = scene_writers.as_deref_mut().zip(writer_pass.as_ref()).filter(|_| writer_traced) {
                             probe.after(self, &mut passes, info, true);
@@ -6691,6 +7403,10 @@ impl MetalBackend {
                             gpu_profile::note(&cb, mark, EncoderClass::Clear);
                             gpu_profile::note_render(&cb, mark, &pass, &textures);
                         }
+                        if super::metal_deps_census::enabled() {
+                            let color_targets: Vec<&MetalTargetRef> = colors.iter().map(|(t, _)| *t).collect();
+                            deps_census::note_clear_pass(&cb, mark, &color_targets, depth.map(|(_, t, _, _)| t), &pass);
+                        }
                         if let Some((at, target, clear_depth, clear_stencil)) = depth {
                             if let Some(trace) = light_trace.as_deref_mut() {
                                 trace.depth_clear(target, &pass, at);
@@ -6767,6 +7483,7 @@ impl MetalBackend {
                             gpu_profile::note(&cb, mark, EncoderClass::Clear);
                             gpu_profile::note_render(&cb, mark, &pass, &textures);
                         }
+                        deps_census::note_clear_pass(&cb, mark, &[target], folded_depth.map(|(dt, _)| dt), &pass);
                         if let Some((probe, info)) = scene_writers.as_deref_mut().zip(writer_pass.as_ref()) {
                             probe.after(self, &mut passes, info, true);
                         }
@@ -6808,6 +7525,7 @@ impl MetalBackend {
                         encoder_break(EncoderBreak::Helper(OpTag::ClearDsv), 1);
                         gpu_profile::note(&cb, mark, EncoderClass::Clear);
                         gpu_profile::note_render(&cb, mark, &pass, &[&*target.texture]);
+                        deps_census::note_clear_pass(&cb, mark, &[], Some(target), &pass);
                         if let Some(trace) = light_trace.as_deref_mut() {
                             trace.depth_clear(target, &pass, i);
                         }
@@ -6855,6 +7573,7 @@ impl MetalBackend {
                         probe.before(self, &mut passes, info);
                     }
                     let result = sync_depth(depth_encoding, &mut passes, &reads, None, &|_| "rect_clear_preserve").and_then(|()| {
+                        let _census = deps_census::unexact_render(&cb);
                         self.with_clear_resolve(|pipelines| pipelines.clear_rects(
                             &cb, &Self::clear_attachment(target), (target.level, target.slice),
                             target.texture.desc.sample_count.max(1) as u8, scissors, *value,
@@ -6901,6 +7620,7 @@ impl MetalBackend {
                         probe.before(self, &mut passes, info);
                     }
                     let result = sync_depth(depth_encoding, &mut passes, &reads, None, &reason).and_then(|()| {
+                        let _census = deps_census::unexact_blit(&cb);
                         self.with_clear_resolve(|pipelines| pipelines.resolve_identified(
                             &cb, (&src.texture, src.resolve_generation), (&dst.texture, dst.resolve_generation), *plan,
                         ))
@@ -7370,6 +8090,10 @@ impl MetalBackend {
                             Err(error) => tracing::warn!(%error, "Metal indirect draw translation failed"),
                         }
                     }
+                    if fgraph_probe::sync_args_active()
+                        && ops[start..i].iter().any(|op| matches!(op, MetalOp::Draw(d) if d.call.reads_indirect_args())) {
+                        all_ok.require(self.sync_probe_for_indirect_args(&mut passes));
+                    }
 
                     // Stage shader arguments and expanded vertex/index data before encoding.
                     let writers = metal_render_merge::writers_apply(tbdr_merge_indirect(), metal_render_merge::same_attach_writers());
@@ -7722,6 +8446,8 @@ impl MetalBackend {
                                         encode(record.buffer, record.args_offset);
                                     }
                                 } else {
+                                    // Read by Metal as the title wrote it: no bound applies.
+                                    frame_profile::count(FrameCounter::IndirectDrawUntranslated, 1);
                                     encode(&args.buffer, args.offset);
                                 }
                             }
@@ -7905,16 +8631,25 @@ impl MetalBackend {
                                 census.render_barriers(barriers);
                             });
                         }
-                        if mark.is_some() {
+                        if mark.is_some() || super::metal_deps_census::enabled() {
                             let class = if attachmentless { EncoderClass::Attachmentless } else { EncoderClass::Title };
                             // Stamped by the draws it encoded, not the planned first.
                             let stamp = gpu_profile::pass_stamp(encoded_draws.iter().map(|draw| {
                                 (draw.pso.primary_shader.hash.as_str(), draw.pso.pixel_shader.as_ref().map(|shader| shader.hash.as_str()))
                             }));
-                            gpu_profile::note_title(&cb, mark, class, stamp, encoded_draws.len(), 0);
-                            let textures: Vec<&MetalTexture> = first_draw.targets.iter().flatten().map(|t| &*t.texture)
-                                .chain(first_draw.depth.iter().map(|d| &*d.texture)).collect();
-                            gpu_profile::note_render(&cb, mark, &pass, &textures);
+                            if mark.is_some() {
+                                gpu_profile::note_title(&cb, mark, class, stamp, encoded_draws.len(), 0);
+                                let textures: Vec<&MetalTexture> = first_draw.targets.iter().flatten().map(|t| &*t.texture)
+                                    .chain(first_draw.depth.iter().map(|d| &*d.texture)).collect();
+                                gpu_profile::note_render(&cb, mark, &pass, &textures);
+                            }
+                            if super::metal_deps_census::enabled() {
+                                let d_reads: Vec<u64> = depth_access.native_targets()
+                                    .map(|t| super::metal_deps_census::texture_key(t.resource_key, t.texture.handle())).collect();
+                                let d_writes: Vec<u64> = depth_access.writes().values()
+                                    .map(|tex| super::metal_deps_census::texture_key(tex.resource_key, tex.texture.handle())).collect();
+                                deps_census::note_render_pass(&cb, mark, first_draw, &encoded_draws, &pass, folded_clears, stamp.0, &d_reads, &d_writes);
+                            }
                         }
                         if let Some((probe, info)) = scene_writers.as_deref_mut().zip(writer_pass.as_ref()).filter(|_| writer_traced) {
                             probe.after(self, &mut passes, info, true);
@@ -8040,6 +8775,7 @@ impl MetalBackend {
                 MetalOp::SkinFill(fill) => {
                     let _stage = frame_profile::nested(FrameStage::EncodeCompute);
                     let _class = gpu_profile::scope(&cb, EncoderClass::SkinFill);
+                    let _census = deps_census::unexact_compute(&cb);
                     let helper = ambient.get_or_init(|| new_ambient(&self.device));
                     let mut steps = Vec::new();
                     if let Some(helper) = helper
@@ -8063,6 +8799,7 @@ impl MetalBackend {
                 MetalOp::Rt(run) => {
                     let _stage = frame_profile::nested(FrameStage::EncodeRt);
                     let _class = gpu_profile::scope(&cb, EncoderClass::Rt);
+                    let _census = deps_census::unexact_blit(&cb);
                     if let Some(native) = super::metal_rt_bridge::active() {
                         async_queue::rt_build();
                         let order = memory_order(&self.device);
@@ -8104,6 +8841,7 @@ impl MetalBackend {
                     if cb.has_intra_fences() {
                         memory_order(&self.device).unwrap().event_barrier(&cb);
                     }
+                    let _census = deps_census::unexact_compute(&cb);
                     let result = {
                         let _class = gpu_profile::scope(&cb, EncoderClass::MetalFx);
                         let barrier = |cb: &CommandBuffer| {
@@ -8260,6 +8998,7 @@ impl MetalBackend {
                                 size.iter().product::<u64>() * u64::from(gpu_profile::plane_bytes(pixel.0, gpu_profile::COLOR))
                             }).sum()
                         });
+                        deps_census::note_texture_copy_blit(&cb, mark, copies);
                         if let Some((probe, info)) = scene_writers.as_deref_mut().zip(writer_pass.as_ref()) {
                             probe.after(self, &mut passes, info, true);
                         }
@@ -8333,6 +9072,7 @@ impl MetalBackend {
                     if (first_write == writes.len() && passes.is_batching()) || passes.finish_last() {
                         let class = if first_write == writes.len() { EncoderClass::Copy } else { EncoderClass::WriteBuffer };
                         gpu_profile::note_copy(&cb, mark, class, || bytes_copied);
+                        deps_census::note_buffer_copy_blit(&cb, mark, copies);
                         encoder_break(EncoderBreak::Helper(copies[0].tag()), 1);
                         for write in &writes[first_write..] { crate::note_write(write.address, write.bytes, 1); }
                         if super::metal_invalid_writes::enabled() {
@@ -8356,7 +9096,11 @@ impl MetalBackend {
                     i += 1;
                 }
                 // Only the passes around them read these (`TilePlan`).
-                MetalOp::Discard { .. } | MetalOp::ResolveUnread { .. } => i += 1,
+                MetalOp::Discard { resource, texture, subresource } => {
+                    deps_census::note_discard(*resource, texture, *subresource);
+                    i += 1;
+                }
+                MetalOp::ResolveUnread { .. } => i += 1,
                 MetalOp::UavBarrier(_) => {
                     if let Some(order) = memory_order(&self.device) {
                         order.batch_barrier(&mut passes);
@@ -8370,7 +9114,22 @@ impl MetalBackend {
                 }
             }
         }
+        if !deps_barriers.is_empty() {
+            deps_census::drain_barriers(deps_barriers, &mut deps_barrier_cursor, ops.len());
+        }
         encode_phases::end();
+        // `VICTORY_METAL_FGRAPH_PROBE`: the direct buffer again.
+        if let Some((direct, at, scope)) = probe_side.take() {
+            all_ok.require(passes.flush() == 0);
+            drop(passes);
+            drop(scope);
+            // Its next pass, from a later op, follows every pass in it.
+            cb.hazard_boundary();
+            let side = std::mem::replace(&mut cb, direct);
+            fgraph_probe::add(fgraph_probe::Count::MovedEncoders, side.encoder_count().saturating_sub(at) as u64);
+            fgraph_probe::park_side(side);
+            passes = PassBatch::for_submission(&cb, coalesce);
+        }
         if let Some(tbdr) = tbdr {
             note_tbdr_merges(tbdr);
         }
@@ -8389,7 +9148,9 @@ impl MetalBackend {
         }
         let recorded = cb.encoder_count() != 0
             || depth_encoding.barrier_count() != fragment_depth_barriers
-            || !writes.is_empty();
+            || !writes.is_empty()
+            // `VICTORY_METAL_FGRAPH_PROBE`: its side buffer commits with it.
+            || fgraph_probe::side_pending();
         let flush = cb.recording_failed() || should_flush_open(false, cb.encoder_count(), started.elapsed())
             || cb_coalesce::take_flush_request();
         // Nothing is kept open past a shutdown request: the commit refuses

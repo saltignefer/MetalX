@@ -308,6 +308,12 @@ fn metal_target_matches_the_native_metal_backend_and_is_set_first() {
         "set_host_sampler_bias(true)",
         "set_host_const_window(true)",
         "set_host_shared_size_queries(true)",
+        "set_cvt_lean(",
+        "set_poison_bounds(",
+        "set_zero_sign(",
+        "own_index_waterfall::set_on(",
+        "set_rt_m2(",
+        "set_rt_first_hit(",
     ] {
         assert!(setter.contains(setting), "{setting}");
     }

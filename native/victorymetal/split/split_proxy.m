@@ -2760,6 +2760,13 @@ gpu_profile(struct vm_gpu_profile_params *P) {
     sbw_ptr(w, PF(Q, out), (const void *)(uintptr_t)P->out, (uint32_t)q.out_len, SB_OUT, &Q->out);
     NTSTATUS_T st = sync_sel(w, 171, 0);
     P->ret = st ? 0 : q.ret;
+    /* VM_GPU_PROFILE_ENCODE_ACCEL does not cross the bridge (the default
+     * case below answers it unrun): the PE side must not count on it, or
+     * every acceleration structure pass spends a sample reservation on a
+     * call that encodes nothing and the profile says accel=true while
+     * a_ms stays 0. */
+    if (P->op == VM_GPU_PROFILE_CAPS && P->ret == 1 && q.out_len >= sizeof(struct vm_gpu_profile_caps))
+      ((struct vm_gpu_profile_caps *)(uintptr_t)P->out)->features &= ~(uint32_t)VM_GPU_PROFILE_FEATURE_ACCEL;
     return st;
   }
   case VM_GPU_PROFILE_NEW_BUFFER: {

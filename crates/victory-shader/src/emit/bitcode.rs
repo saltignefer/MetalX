@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 pub mod census;
 pub mod opt;
@@ -234,23 +234,23 @@ enum MdDef {
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, u32>,
+    type_ids: FxHashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
-    const_ids: HashMap<(Ty, Const), u32>,
+    const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
-    tags: HashMap<u32, Tag>,
+    tags: FxHashMap<u32, Tag>,
     /// Private split-wave slots that must survive LLVM memory promotion.
-    wave_spill_slots: HashSet<V>,
+    wave_spill_slots: FxHashSet<V>,
     /// Slim half-leader `exchange_halves` LDS stores to wrap in a shared-IR `waveIsFirstLane`
     /// branch before bitcode/MSL emission (`guard_exchange_stores`).
-    exchange_stores: HashSet<u32>,
+    exchange_stores: FxHashSet<u32>,
 }
 
 impl Module {
@@ -351,7 +351,7 @@ impl Module {
     #[cfg(test)]
     pub(super) fn assert_phi_predecessors(&self) {
         let reached = self.reached();
-        let mut preds = vec![HashSet::new(); self.blocks.len()];
+        let mut preds = vec![FxHashSet::default(); self.blocks.len()];
         for (from, block) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &to in successors(block.term).iter() {
                 preds[to].insert(from);
@@ -361,7 +361,7 @@ impl Module {
         for (b, block) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &id in block.phis.iter().filter(|&&id| live[id as usize]) {
                 let Op::Phi(args) = &self.insts[id as usize].op else { unreachable!() };
-                let from: HashSet<_> = args.iter().map(|&(_, from)| from).collect();
+                let from: FxHashSet<_> = args.iter().map(|&(_, from)| from).collect();
                 assert_eq!(from, preds[b], "phi {id} in block {b}");
                 assert_eq!(from.len(), args.len(), "duplicate phi inputs in block {b}");
             }
@@ -973,7 +973,7 @@ impl Module {
     pub(crate) fn unconditional_calls(&self) -> Vec<(&str, &[V])> {
         let mut calls = Vec::new();
         let mut block = 0;
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default();
         while visited.insert(block) {
             let b = &self.blocks[block];
             for &i in &b.body {

@@ -246,6 +246,42 @@ pub(crate) fn metal_commands(this: This) -> std::sync::Arc<Vec<crate::backend::m
     state.metal.snapshot()
 }
 
+/// Snapshot of a list's recorded `VICTORY_METAL_STATE_CONTRACT` events and bound view heap,
+/// applied in execution order at `ExecuteCommandLists`.
+#[cfg(windows)]
+pub(crate) fn state_contract_snapshot(
+    this: This,
+) -> Option<(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.state_contract_frozen.is_none() && !state.state_contract.is_empty() {
+        state.freeze_state_contract();
+    }
+    state.state_contract_frozen.clone()
+}
+
+/// Snapshot of a list's recorded `VICTORY_METAL_DEPS_CENSUS` barrier events and unexact-compute log,
+/// applied in execution order at `ExecuteCommandLists`.
+#[cfg(windows)]
+pub(crate) fn deps_census_snapshot(
+    this: This,
+) -> Option<std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.deps_census_frozen.is_none() && !state.deps_census.is_empty() {
+        state.freeze_deps_census();
+    }
+    state.deps_census_frozen.clone()
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -746,6 +782,15 @@ extern "system" fn close(this: This) -> HRESULT {
             crate::backend::metal::record_prep_close(&state.metal);
             state.finish_metal_recording();
             state.metal.freeze();
+            if crate::backend::metal_state_contract::enabled() {
+                state.freeze_state_contract();
+            }
+            if crate::backend::metal_deps_census::enabled() {
+                state.freeze_deps_census();
+            }
+            if crate::backend::metal_barrier_access::tracking_enabled() {
+                state.barrier_access.close(crate::backend::metal_render::recording_frame());
+            }
         });
     }
     #[cfg(not(windows))]
@@ -1192,6 +1237,45 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             1 => [Some((b.first as usize, None)), Some((b.second as usize, None))],
             _ => [Some((b.first as usize, None)), None],
         }).flatten());
+        // `VICTORY_METAL_STATE_CONTRACT`: the transitions of textures; one of a subresource or
+        // a split barrier's half makes its texture mixed.
+        if crate::backend::metal_state_contract::enabled() {
+            use crate::backend::metal_state_contract::{ALL_SUBRESOURCES, Event, texture_identity};
+            with_metal_state(this, |state| {
+                for b in barriers.iter().filter(|b| b.kind == 0) {
+                    let texture = texture_identity(b.first as usize);
+                    if texture != 0 {
+                        state.state_contract.push(Event::Barrier {
+                            texture,
+                            whole: b.second as u32 == ALL_SUBRESOURCES && b.flags == 0,
+                            states: Some(((b.second >> 32) as u32, b.last as u32)),
+                        });
+                    }
+                }
+            });
+        }
+        if crate::backend::metal_deps_census::enabled() {
+            use crate::backend::metal_deps_census::{BarrierEvent, BarrierKind};
+            use crate::backend::metal_state_contract::{ALL_SUBRESOURCES, SubresourceRange, texture_identity};
+            with_metal_state(this, |state| {
+                let op_index = state.metal.len();
+                for b in barriers.iter().filter(|b| b.kind == 0) {
+                    let texture = texture_identity(b.first as usize);
+                    if texture != 0 {
+                        state.deps_census.push_barrier(BarrierEvent {
+                            op_index,
+                            texture,
+                            kind: BarrierKind::Legacy {
+                                state_after: b.last as u32,
+                                whole: b.second as u32 == ALL_SUBRESOURCES && b.flags == 0,
+                            },
+                            range: SubresourceRange::All,
+                            simultaneous: crate::resource::texture_simultaneous_access(b.first as This),
+                        });
+                    }
+                }
+            });
+        }
         return 0;
     }
     #[cfg(windows)]
@@ -2326,7 +2410,14 @@ mod state {
                 with_metal_state(this, |s| {
                     use crate::backend::metal_submit_plan::IndirectPlan;
                     let plan = IndirectPlan::new(10, 12, 1).expect("one mesh argument record");
-                    if !s.metal_execute_indirect(plan, indirect, None, 0) {
+                    if !s.metal_execute_indirect(
+                        plan,
+                        indirect,
+                        None,
+                        0,
+                        crate::resource::BufferMemoryKind::Address,
+                        crate::resource::BufferMemoryKind::Unknown,
+                    ) {
                         crate::backend::metal_telemetry::unimplemented(
                             "DispatchMeshX", "Metal indirect mesh arguments unavailable",
                         );
@@ -2430,6 +2521,10 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    #[cfg(windows)]
+    let args_memory = crate::resource::buffer_memory_kind(arguments);
+    #[cfg(windows)]
+    let count_memory = crate::resource::buffer_memory_kind(count);
     let arguments = crate::resource::buffer_bytes(arguments);
     #[cfg(windows)]
     let count_buffer = crate::resource::buffer_bytes(count);
@@ -2458,7 +2553,7 @@ extern "system" fn execute_indirect(
                 if count.is_null() || counter.is_some() {
                     with_metal_state(this, |s| {
                         // IdRound keys on the arguments' resource (`MetalIndirectArgs::round`).
-                        ran = s.metal_execute_indirect(plan, address, counter, base as u64);
+                        ran = s.metal_execute_indirect(plan, address, counter, base as u64, args_memory, count_memory);
                     });
                 }
             }
@@ -2769,6 +2864,75 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             log_barriers(this, barriers.iter().filter_map(|b| {
                 b.pResource.as_ref().map(|res| (res.as_raw() as usize, None))
             }));
+            // `VICTORY_METAL_STATE_CONTRACT`: track enhanced texture barrier layout, access, sync, and subresource range.
+            if crate::backend::metal_state_contract::enabled() {
+                use crate::backend::metal_state_contract::{Event, enhanced_subresource_range, texture_identity};
+                with_metal_state(this, |state| {
+                    for b in barriers {
+                        let Some(resource) = b.pResource.as_ref() else { continue };
+                        let raw = resource.as_raw() as usize;
+                        let texture = texture_identity(raw);
+                        if texture != 0 {
+                            let r = b.Subresources;
+                            let range = enhanced_subresource_range(
+                                raw,
+                                r.IndexOrFirstMipLevel,
+                                r.NumMipLevels,
+                                r.FirstArraySlice,
+                                r.NumArraySlices,
+                                r.FirstPlane,
+                                r.NumPlanes,
+                            );
+                            state.state_contract.push(Event::EnhancedBarrier {
+                                texture,
+                                layout_before: b.LayoutBefore.0 as u32,
+                                layout_after: b.LayoutAfter.0 as u32,
+                                access_before: b.AccessBefore.0 as u32,
+                                access_after: b.AccessAfter.0 as u32,
+                                sync_before: b.SyncBefore.0 as u32,
+                                sync_after: b.SyncAfter.0 as u32,
+                                range,
+                            });
+                        }
+                    }
+                });
+            }
+            if crate::backend::metal_deps_census::enabled() {
+                use crate::backend::metal_deps_census::{BarrierEvent, BarrierKind};
+                use crate::backend::metal_state_contract::{enhanced_subresource_range, texture_identity};
+                with_metal_state(this, |state| {
+                    let op_index = state.metal.len();
+                    for b in barriers {
+                        let Some(resource) = b.pResource.as_ref() else { continue };
+                        let raw = resource.as_raw() as usize;
+                        let texture = texture_identity(raw);
+                        if texture != 0 {
+                            let r = b.Subresources;
+                            let range = enhanced_subresource_range(
+                                raw,
+                                r.IndexOrFirstMipLevel,
+                                r.NumMipLevels,
+                                r.FirstArraySlice,
+                                r.NumArraySlices,
+                                r.FirstPlane,
+                                r.NumPlanes,
+                            );
+                            state.deps_census.push_barrier(BarrierEvent {
+                                op_index,
+                                texture,
+                                kind: BarrierKind::Enhanced {
+                                    layout_before: b.LayoutBefore.0 as u32,
+                                    layout_after: b.LayoutAfter.0 as u32,
+                                    access_after: b.AccessAfter.0 as u32,
+                                    sync_after: b.SyncAfter.0 as u32,
+                                },
+                                range,
+                                simultaneous: crate::resource::texture_simultaneous_access(raw as This),
+                            });
+                        }
+                    }
+                });
+            }
             with_metal_state(this, |state| {
                 for b in barriers {
                     let Some(resource) = b.pResource.as_ref() else {
@@ -2811,6 +2975,121 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         }
         if unknown {
             with_metal_state(this, |state| state.depth_write_scope.forget());
+        }
+        if crate::backend::metal_barrier_access::tracking_enabled() {
+            use crate::backend::metal_barrier_access::{
+                BufferBarrierEvent, TextureBarrierEvent, TextureSubresourceRange,
+            };
+            with_metal_state(this, |state| {
+                let op_index = state.metal.len() as u32;
+                for group in groups {
+                    match group.Type {
+                        D3D12_BARRIER_TYPE_BUFFER => {
+                            if group.NumBarriers == 0 {
+                                continue;
+                            }
+                            // SAFETY: Type selects the buffer barrier array.
+                            let ptr = unsafe { group.Anonymous.pBufferBarriers };
+                            if ptr.is_null() {
+                                state.barrier_access.record_unknown(op_index, group.Type.0);
+                                continue;
+                            }
+                            // SAFETY: the selected array has NumBarriers buffer barriers.
+                            let slice = unsafe { std::slice::from_raw_parts(ptr, group.NumBarriers as usize) };
+                            for b in slice {
+                                let (resource, va_range) = match b.pResource.as_ref() {
+                                    Some(res) => {
+                                        let raw = res.as_raw() as usize;
+                                        let range = crate::resource::buffer_bytes(raw as This).and_then(|(base, len)| {
+                                            let base_va = base as u64;
+                                            let start = base_va.checked_add(b.Offset)?;
+                                            let end = if b.Size == u64::MAX {
+                                                base_va.checked_add(len)?
+                                            } else {
+                                                start.saturating_add(b.Size).min(base_va.saturating_add(len))
+                                            };
+                                            (start < end).then_some((start, end))
+                                        });
+                                        (raw, range)
+                                    }
+                                    None => (0, None),
+                                };
+                                state.barrier_access.record_buffer(BufferBarrierEvent {
+                                    op_index,
+                                    resource,
+                                    va_range,
+                                    offset: b.Offset,
+                                    size: b.Size,
+                                    access_before: b.AccessBefore.0 as u32,
+                                    access_after: b.AccessAfter.0 as u32,
+                                    sync_before: b.SyncBefore.0 as u32,
+                                    sync_after: b.SyncAfter.0 as u32,
+                                });
+                            }
+                        }
+                        D3D12_BARRIER_TYPE_TEXTURE => {
+                            if group.NumBarriers == 0 {
+                                continue;
+                            }
+                            // SAFETY: Type selects the texture barrier array.
+                            let ptr = unsafe { group.Anonymous.pTextureBarriers };
+                            if ptr.is_null() {
+                                state.barrier_access.record_unknown(op_index, group.Type.0);
+                                continue;
+                            }
+                            // SAFETY: the selected array has NumBarriers texture barriers.
+                            let slice = unsafe { std::slice::from_raw_parts(ptr, group.NumBarriers as usize) };
+                            for b in slice {
+                                let resource = b.pResource.as_ref().map_or(0, |res| res.as_raw() as usize);
+                                let r = b.Subresources;
+                                state.barrier_access.record_texture(TextureBarrierEvent {
+                                    op_index,
+                                    resource,
+                                    layout_before: b.LayoutBefore.0 as u32,
+                                    layout_after: b.LayoutAfter.0 as u32,
+                                    access_before: b.AccessBefore.0 as u32,
+                                    access_after: b.AccessAfter.0 as u32,
+                                    sync_before: b.SyncBefore.0 as u32,
+                                    sync_after: b.SyncAfter.0 as u32,
+                                    subresources: TextureSubresourceRange {
+                                        index_or_first_mip: r.IndexOrFirstMipLevel,
+                                        num_mips: r.NumMipLevels,
+                                        first_array_slice: r.FirstArraySlice,
+                                        num_array_slices: r.NumArraySlices,
+                                        first_plane: r.FirstPlane,
+                                        num_planes: r.NumPlanes,
+                                    },
+                                });
+                            }
+                        }
+                        D3D12_BARRIER_TYPE_GLOBAL => {
+                            if group.NumBarriers == 0 {
+                                continue;
+                            }
+                            // SAFETY: Type selects the global barrier array.
+                            let ptr = unsafe { group.Anonymous.pGlobalBarriers };
+                            if ptr.is_null() {
+                                state.barrier_access.record_unknown(op_index, group.Type.0);
+                                continue;
+                            }
+                            // SAFETY: the selected array has NumBarriers global barriers.
+                            let slice = unsafe { std::slice::from_raw_parts(ptr, group.NumBarriers as usize) };
+                            for b in slice {
+                                state.barrier_access.record_global(
+                                    op_index,
+                                    b.AccessBefore.0 as u32,
+                                    b.AccessAfter.0 as u32,
+                                    b.SyncBefore.0 as u32,
+                                    b.SyncAfter.0 as u32,
+                                );
+                            }
+                        }
+                        other => {
+                            state.barrier_access.record_unknown(op_index, other.0);
+                        }
+                    }
+                }
+            });
         }
         return;
     }

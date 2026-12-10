@@ -72,6 +72,16 @@ impl ConverterOptions {
         }
     }
 
+    /// The compatibility flags the converter is given.
+    pub(super) fn compat_flags(&self) -> u32 {
+        self.compat_flags
+    }
+
+    /// These options with the compatibility flags `flags`.
+    pub(super) fn with_compat_flags(&self, flags: u32) -> Self {
+        Self { compat_flags: flags, ..self.clone() }
+    }
+
     /// Whether the compatibility flags hold `IRCompatibilityFlagBoundsCheck`.
     pub(super) fn bounds_checked(&self) -> bool {
         self.compat_flags & COMPAT_BOUNDS != 0
@@ -129,7 +139,7 @@ fn mask(value: &str, known: u64) -> Option<u32> {
     (mask & !known == 0).then_some(mask as u32)
 }
 
-fn compat_flags(value: &str) -> Option<u32> {
+pub(super) fn compat_flags(value: &str) -> Option<u32> {
     match value {
         "bounds" => Some(COMPAT_BOUNDS),
         "none" => Some(0),

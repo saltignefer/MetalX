@@ -69,7 +69,8 @@
 //! its range holds; the rules of `2` read them as before (Z3:
 //! `ergo-wave/d-veha5-gpu/z3_float_lean_v3.py`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::{Bool, Fields, Inst, Lower, Operand, Program, Reg, V, Value};
 
@@ -105,11 +106,11 @@ fn parse(value: Option<&str>) -> Mode {
 /// What the program's values allow (module notes).
 #[derive(Default)]
 pub(super) struct Facts {
-    sign_free: HashSet<Value>,
-    num: HashMap<Value, Num>,
+    sign_free: FxHashSet<Value>,
+    num: FxHashMap<Value, Num>,
     /// `VICTORY_FLOAT_LEAN=2` only: the factors and sources of legacy multiplies never negative
     /// (bit 31 clear unless a NaN: never -0) ([`Defs::nonneg`]).
-    nonneg: HashSet<Value>,
+    nonneg: FxHashSet<Value>,
 }
 
 /// What is proven about a float value, as bits: [`Num::NS`], [`Num::NZ`], [`Num::UB`],
@@ -363,18 +364,18 @@ struct Defs<'p> {
     /// are treated as unknown because a partial wave's ballot can differ from a literal written to
     /// `EXEC`.
     st_v3: Option<&'p crate::structure::Structured>,
-    defs: HashMap<Value, (usize, usize)>,
-    memo: HashMap<Value, Num>,
+    defs: FxHashMap<Value, (usize, usize)>,
+    memo: FxHashMap<Value, Num>,
     /// `VICTORY_FLOAT_LEAN=2` (and `3`): the rules of the module notes for it.
     v2: bool,
-    nonneg_memo: HashMap<Value, bool>,
+    nonneg_memo: FxHashMap<Value, bool>,
     /// `VICTORY_FLOAT_LEAN=3`: the value ranges of the program ([`range::ranges`]); empty
     /// otherwise.
-    ranges: HashMap<Value, range::Range>,
+    ranges: FxHashMap<Value, range::Range>,
     /// The instructions inside whole-wave sections, as [`range::ranges`] collects them. Their
     /// writes are the wave shape's, which may forward a NaN past the identity (`min(+inf, NaN)`):
     /// never [`Num::NN`].
-    sectioned: HashSet<(usize, usize)>,
+    sectioned: FxHashSet<(usize, usize)>,
 }
 
 impl Defs<'_> {
@@ -658,9 +659,9 @@ impl Facts {
 
     fn build(p: &Program, guards: &[Vec<Option<Bool>>], v2: bool, st_v3: Option<&crate::structure::Structured>) -> Self {
         let mut uses: BTreeMap<Value, Vec<(usize, usize)>> = BTreeMap::new();
-        let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
+        let mut defs: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
         // Phi argument -> the phi values it feeds.
-        let mut phi_uses: HashMap<Value, Vec<Value>> = HashMap::new();
+        let mut phi_uses: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
                 for &arg in &phi.args {
@@ -679,9 +680,9 @@ impl Facts {
                 }
             }
         }
-        let ranges = st_v3.map_or_else(HashMap::new, |st| range::ranges(p, st));
+        let ranges = st_v3.map_or_else(FxHashMap::default, |st| range::ranges(p, st));
         // Lattice only: off, no [`Num::NN`] is made, so there is nothing to clear.
-        let mut sectioned = HashSet::new();
+        let mut sectioned = FxHashSet::default();
         if nan_lattice() {
             for b in 0..p.blocks.len() {
                 for (&start, s) in &crate::emit::wave::sections(p, b) {
@@ -689,14 +690,14 @@ impl Facts {
                 }
             }
         }
-        let memo = HashMap::new();
-        let nonneg_memo = HashMap::new();
+        let memo = FxHashMap::default();
+        let nonneg_memo = FxHashMap::default();
         let mut d = Defs { p, guards, st_v3, defs, memo, v2, nonneg_memo, ranges, sectioned };
         // A value tells the sign of a zero if a use tells, or a value it passes the sign on to
         // tells: the least fixed point, found backwards from the uses that tell (phi cycles that
         // reach no such use stay sign-free).
-        let mut passed_from: HashMap<Value, Vec<Value>> = HashMap::new();
-        let mut tells: HashSet<Value> = HashSet::new();
+        let mut passed_from: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+        let mut tells: FxHashSet<Value> = FxHashSet::default();
         let mut work = Vec::new();
         let mut found = Vec::new();
         for (&v, list) in &uses {

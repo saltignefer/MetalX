@@ -40,6 +40,15 @@ const COUNT_WORK_PARTICLE: u32 = 4;
 /// dispatch untranslated: when its grid is bounded it counts in
 /// `clamps[13]` ([`tag_direct`]), whether work is counted or not.
 const COUNT_WORK_DIRECT: u32 = 8;
+/// `VICTORY_METAL_MESH_ZERO_AXIS`: a mesh record `(x, 0, 0)` with `x > 0`
+/// (either of y, z zero) runs as `(x, 1, 1)`, as a direct `DispatchMeshX`
+/// does ([`tag_mesh_zero_axis`]). Off, Metal launches no group for it.
+const COUNT_WORK_MESH_ZERO_AXIS: u32 = 16;
+/// Bits 16..=23 of `count_work` hold a 1-based head slot (`1..=EMPTY_HEAD_SLOTS`)
+/// for `VICTORY_METAL_BARRIER_ACCESS_CENSUS=1` (`empty_by_head`). Zero = off.
+const COUNT_WORK_EMPTY_HEAD_SHIFT: u32 = 16;
+const COUNT_WORK_EMPTY_HEAD_MASK: u32 = 0xff << COUNT_WORK_EMPTY_HEAD_SHIFT;
+pub const EMPTY_HEAD_SLOTS: usize = 128;
 /// Byte offset of the `count_work` word in the options.
 const COUNT_WORK_OFFSET: usize = 64;
 
@@ -193,6 +202,30 @@ fn tag_direct(options: &mut [u8; OPTIONS_BYTES]) {
     if word(0) == 2 {
         let count_work = word(COUNT_WORK_OFFSET) | COUNT_WORK_DIRECT;
         options[COUNT_WORK_OFFSET..COUNT_WORK_OFFSET + 4].copy_from_slice(&count_work.to_le_bytes());
+    }
+}
+
+/// Tags a mesh draw's options to run its zero-axis records one-dimensional
+/// ([`COUNT_WORK_MESH_ZERO_AXIS`]). Options of other kinds stay as they are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tag_mesh_zero_axis(options: &mut [u8; OPTIONS_BYTES]) {
+    let word = |at: usize| u32::from_le_bytes(options[at..at + 4].try_into().expect("4 bytes"));
+    if word(0) == 3 {
+        let count_work = word(COUNT_WORK_OFFSET) | COUNT_WORK_MESH_ZERO_AXIS;
+        options[COUNT_WORK_OFFSET..COUNT_WORK_OFFSET + 4].copy_from_slice(&count_work.to_le_bytes());
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tag_empty_head(options: &mut [u8; OPTIONS_BYTES], slot: u8) {
+    if usize::from(slot) >= EMPTY_HEAD_SLOTS {
+        return;
+    }
+    let word = |at: usize| u32::from_le_bytes(options[at..at + 4].try_into().expect("4 bytes"));
+    let count_work = word(COUNT_WORK_OFFSET);
+    if word(0) == 2 && count_work & COUNT_WORK != 0 {
+        let tagged = (count_work & !COUNT_WORK_EMPTY_HEAD_MASK) | ((u32::from(slot) + 1) << COUNT_WORK_EMPTY_HEAD_SHIFT);
+        options[COUNT_WORK_OFFSET..COUNT_WORK_OFFSET + 4].copy_from_slice(&tagged.to_le_bytes());
     }
 }
 
@@ -642,5 +675,180 @@ mod tests {
         let clamp_at = SOURCE.find("atomic_fetch_add_explicit(clamps, 1u").expect("clamps[0] atomic");
         let direct_at = SOURCE.find("if ((opts.count_work & 8u) != 0u) atomic_fetch_add_explicit(clamps + 13, 1u").expect("direct atomic");
         assert!(clamp_at < direct_at && direct_at < SOURCE.find("for (uint axis = 0; axis < 3; ++axis) result.args[axis]").unwrap());
+    }
+
+    /// CPU mirror of E1's mesh record census in `indirect.metal`: the record
+    /// after `VICTORY_METAL_MESH_ZERO_AXIS` (before the grid bound) and
+    /// `clamps[18..=19]`, from the record as the title wrote it.
+    fn mesh_axes(options: &[u8; OPTIONS_BYTES], asked: [u32; 3]) -> ([u32; 3], [u32; 2]) {
+        let word = |offset| u32::from_le_bytes(options[offset..offset + 4].try_into().unwrap());
+        let (kind, count_work) = (word(0), word(COUNT_WORK_OFFSET));
+        let mut counts = [0; 2];
+        let mut out = asked;
+        if kind == 3 {
+            let zero_axis = asked[0] > 0 && (asked[1] == 0 || asked[2] == 0);
+            if count_work & COUNT_WORK != 0 {
+                counts[0] += u32::from(zero_axis);
+                counts[1] += u32::from(asked[1] > 1 || asked[2] > 1);
+            }
+            if zero_axis && count_work & COUNT_WORK_MESH_ZERO_AXIS != 0 {
+                out[1] = out[1].max(1);
+                out[2] = out[2].max(1);
+            }
+        }
+        (out, counts)
+    }
+
+    /// The whole mesh record: the census and switch, then the grid bound.
+    fn mesh_record(options: &[u8; OPTIONS_BYTES], asked: [u32; 3]) -> ([u32; 3], [u32; 2], bool) {
+        let (args, counts) = mesh_axes(options, asked);
+        let (grid, clamped) = grid_record(options, 1, 0, || args);
+        (grid, counts, clamped)
+    }
+
+    #[test]
+    fn mesh_records_with_a_zero_axis_are_counted_and_run_one_dimensional_only_when_switched() {
+        let mesh = Layout::new(IndirectKind::DrawMesh).unwrap();
+        let counted = mesh.options(12, 1, false, mesh_groups(9), WIDE_X, true);
+        // Off (the default): the records launch what they did before; only the census moves.
+        for (asked, grid, counts) in [
+            ([5, 0, 0], [5, 0, 0], [1, 0]),
+            ([5, 1, 1], [5, 1, 1], [0, 0]),
+            ([5, 2, 1], [5, 2, 1], [0, 1]),
+            ([0, 0, 0], [0, 0, 0], [0, 0]),
+            ([5, 0, 3], [5, 0, 3], [1, 1]),
+            ([0, 2, 2], [0, 2, 2], [0, 1]),
+        ] {
+            assert_eq!(mesh_record(&counted, asked), (grid, counts, false), "{asked:?}");
+        }
+        let quiet = mesh.options(12, 1, false, mesh_groups(9), WIDE_X, false);
+        assert_eq!(mesh_record(&quiet, [5, 0, 0]), ([5, 0, 0], [0, 0], false));
+        // On: (x, 0, 0) runs as (min(x, axis), 1, 1), counted from what the title wrote.
+        let mut switched = counted;
+        tag_mesh_zero_axis(&mut switched);
+        assert_eq!(&switched[COUNT_WORK_OFFSET..], (COUNT_WORK | COUNT_WORK_MESH_ZERO_AXIS).to_le_bytes());
+        assert_eq!(switched[..COUNT_WORK_OFFSET], counted[..COUNT_WORK_OFFSET]);
+        for (asked, grid, counts, clamped) in [
+            ([5, 0, 0], [5, 1, 1], [1, 0], false),
+            ([5, 1, 1], [5, 1, 1], [0, 0], false),
+            ([5, 2, 1], [5, 2, 1], [0, 1], false),
+            ([0, 0, 0], [0, 0, 0], [0, 0], false),
+            ([70_000, 0, 0], [65_535, 1, 1], [1, 0], true),
+            // A zero y or z runs as 1; the other axis stays as written.
+            ([5, 0, 3], [5, 1, 3], [1, 1], false),
+            ([5, 2, 0], [5, 2, 1], [1, 1], false),
+        ] {
+            assert_eq!(mesh_record(&switched, asked), (grid, counts, clamped), "{asked:?}");
+        }
+        // Other kinds never take the switch.
+        for kind in [IndirectKind::Dispatch, IndirectKind::Draw] {
+            let options = Layout::new(kind).unwrap().options(16, 1, false, mesh_groups(9), WIDE_X, true);
+            let mut tagged = options;
+            tag_mesh_zero_axis(&mut tagged);
+            assert_eq!(tagged, options);
+        }
+        // The kernel: census and switch on the record as read, before the grid bound.
+        let census = SOURCE.find("if (opts.kind == 3u) {").expect("mesh census");
+        let block = &SOURCE[census..SOURCE.find("if (opts.max_groups != 0) {").unwrap()];
+        assert!(SOURCE.find("result.args[i] = args[i];").unwrap() < census);
+        assert!(block.contains("bool zero_axis = result.args[0] > 0u && (result.args[1] == 0u || result.args[2] == 0u);"));
+        assert!(block.contains("if (zero_axis) atomic_fetch_add_explicit(clamps + 18, 1u"));
+        assert!(block.contains("if (result.args[1] > 1u || result.args[2] > 1u) atomic_fetch_add_explicit(clamps + 19, 1u"));
+        assert!(block.contains("if (zero_axis && (opts.count_work & 16u) != 0u) {"));
+        assert!(block.contains("result.args[1] = max(result.args[1], 1u);"));
+        assert_eq!(COUNT_WORK_MESH_ZERO_AXIS, 16);
+    }
+
+    /// CPU mirror of E1's bound on plain draw records in `indirect.metal`:
+    /// the record's (count, instances) after it, and `clamps[0]`,
+    /// `clamps[16]` (max), `clamps[17]` (max) and `clamps[20]`.
+    fn draw_bound(options: &[u8; OPTIONS_BYTES], args: [u32; 2]) -> ([u32; 2], [u32; 4]) {
+        let word = |offset| u32::from_le_bytes(options[offset..offset + 4].try_into().unwrap());
+        let (kind, object_stride, count_work) = (word(0), word(24), word(COUNT_WORK_OFFSET));
+        let mut counts = [0; 4];
+        if object_stride != 0 || kind == 2 || kind == 3 {
+            return (args, counts);
+        }
+        let drawn = u64::from(args[0]) * u64::from(args[1]);
+        if count_work & COUNT_WORK != 0 {
+            counts[1] = args[1];
+            counts[2] = drawn.min(u64::from(u32::MAX)) as u32;
+        }
+        if args[1] > 1 << 20 || drawn > 1 << 26 {
+            counts[0] += 1;
+            if count_work & COUNT_WORK != 0 {
+                counts[3] += 1;
+            }
+            return ([0, 0], counts);
+        }
+        (args, counts)
+    }
+
+    #[test]
+    fn draw_records_past_the_instance_bounds_draw_nothing() {
+        let index = IndirectIndex { capacity: 1 << 30, index_type: 1, gpu_address: 0x1000 };
+        for kind in [IndirectKind::Draw, IndirectKind::DrawIndexed(index), IndirectKind::Expanded { capacity: 1 << 30, strip: false, indexed: true }] {
+            let options = Layout::new(kind).unwrap().options(20, 1, false, mesh_groups(9), WIDE_X, true);
+            for (asked, kept, counts) in [
+                ([36, 7], [36, 7], [0, 7, 252, 0]),
+                ([0, 0], [0, 0], [0, 0, 0, 0]),
+                ([64, 1 << 20], [64, 1 << 20], [0, 1 << 20, 1 << 26, 0]),
+                ([1, (1 << 20) + 1], [0, 0], [1, (1 << 20) + 1, (1 << 20) + 1, 1]),
+                ([0, (1 << 20) + 1], [0, 0], [1, (1 << 20) + 1, 0, 1]),
+                ([1 << 26, 1], [1 << 26, 1], [0, 1, 1 << 26, 0]),
+                ([(1 << 26) + 1, 1], [0, 0], [1, 1, (1 << 26) + 1, 1]),
+                ([1 << 13, 1 << 13], [1 << 13, 1 << 13], [0, 1 << 13, 1 << 26, 0]),
+                ([(1 << 13) + 1, 1 << 13], [0, 0], [1, 1 << 13, (1 << 26) + (1 << 13), 1]),
+                ([u32::MAX, 1 << 20], [0, 0], [1, 1 << 20, u32::MAX, 1]),
+                ([u32::MAX, u32::MAX], [0, 0], [1, u32::MAX, u32::MAX, 1]),
+            ] {
+                assert_eq!(draw_bound(&options, asked), (kept, counts), "{kind:?} {asked:?}");
+            }
+            // Uncounted: the bound and clamps[0] stay, the census does not.
+            let quiet = Layout::new(kind).unwrap().options(20, 1, false, mesh_groups(9), WIDE_X, false);
+            assert_eq!(draw_bound(&quiet, [1, (1 << 20) + 1]), ([0, 0], [1, 0, 0, 0]));
+            assert_eq!(draw_bound(&quiet, [36, 7]), ([36, 7], [0; 4]));
+        }
+        // Rectangles (their own stricter bound), meshes and dispatches are left out.
+        let config = GeometryConfig { vertex_output_size: 256, max_input_primitives: 32, max_payload_size: 16384 };
+        for kind in [IndirectKind::Rectangles(config), IndirectKind::DrawMesh, IndirectKind::Dispatch] {
+            let options = Layout::new(kind).unwrap().options(16, 1, false, mesh_groups(9), WIDE_X, true);
+            assert_eq!(draw_bound(&options, [1, u32::MAX]), ([1, u32::MAX], [0; 4]), "{kind:?}");
+        }
+        // The kernel: after the index-capacity trim, before the rectangles' block.
+        let at = SOURCE.find("if (opts.object_stride == 0u && opts.kind != 2u && opts.kind != 3u && id < live) {").expect("draw bound");
+        assert!(SOURCE.find("if (opts.kind == 1 || opts.kind >= 5) {").unwrap() < at);
+        let block = &SOURCE[at..SOURCE.find("if (opts.object_stride != 0) {").unwrap()];
+        assert!(block.contains("ulong drawn = ulong(result.args[0]) * result.args[1];"));
+        assert!(block.contains("atomic_fetch_max_explicit(clamps + 16, result.args[1]"));
+        assert!(block.contains("atomic_fetch_max_explicit(clamps + 17, uint(min(drawn, 0xfffffffful))"));
+        assert!(block.contains("if (result.args[1] > (1u << 20) || drawn > (1ul << 26)) {"));
+        assert!(block.contains("atomic_fetch_add_explicit(clamps, 1u"));
+        assert!(block.contains("if ((opts.count_work & 1u) != 0u) atomic_fetch_add_explicit(clamps + 20, 1u"));
+    }
+
+    #[test]
+    fn tag_empty_head_sets_high_slot_bits_only_on_counted_dispatches() {
+        let mut counted = Layout::new(IndirectKind::Dispatch).unwrap().options(12, 1, false, mesh_groups(9), WIDE_X, true);
+        tag_ray_resolve(&mut counted);
+        tag_empty_head(&mut counted, 5);
+        assert_eq!(
+            &counted[COUNT_WORK_OFFSET..],
+            (COUNT_WORK | COUNT_WORK_RESOLVE | (6u32 << COUNT_WORK_EMPTY_HEAD_SHIFT)).to_le_bytes()
+        );
+        // Out-of-range slot is ignored.
+        tag_empty_head(&mut counted, EMPTY_HEAD_SLOTS as u8);
+        assert_eq!(
+            &counted[COUNT_WORK_OFFSET..],
+            (COUNT_WORK | COUNT_WORK_RESOLVE | (6u32 << COUNT_WORK_EMPTY_HEAD_SHIFT)).to_le_bytes()
+        );
+        // Uncounted dispatch and non-dispatch kinds stay untouched.
+        let mut quiet = Layout::new(IndirectKind::Dispatch).unwrap().options(12, 1, false, mesh_groups(9), WIDE_X, false);
+        tag_empty_head(&mut quiet, 0);
+        assert_eq!(&quiet[COUNT_WORK_OFFSET..], 0u32.to_le_bytes());
+        let mut draw = Layout::new(IndirectKind::Draw).unwrap().options(16, 1, false, mesh_groups(9), WIDE_X, true);
+        tag_empty_head(&mut draw, 0);
+        assert_eq!(&draw[COUNT_WORK_OFFSET..], COUNT_WORK.to_le_bytes());
+        assert!(SOURCE.contains("atomic_fetch_add_explicit(clamps + 20u + head_slot, 1u, memory_order_relaxed);"));
     }
 }

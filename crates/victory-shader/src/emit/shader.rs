@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
@@ -28,7 +28,9 @@ pub(super) const FINISH_PASSES: u32 = super::bitcode::opt::MODULE
     | super::bitcode::opt::SPILL_DIET_V2
     | super::bitcode::opt::RT_DIET
     | super::bitcode::opt::POISON_EXACT
-    | super::bitcode::opt::TYPED_BUF_CSE;
+    | super::bitcode::opt::TYPED_BUF_CSE
+    | super::bitcode::opt::POISON_BOUNDS
+    | super::bitcode::opt::ZERO_SIGN;
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -376,12 +378,12 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// The view heap index of each heap handle of a texture or typed buffer
     /// view (resource kinds 1 to 10), for the reads of the host's view word.
-    pub texture_index: HashMap<V, V>,
+    pub texture_index: FxHashMap<V, V>,
     /// The sampler heap index (clamped) of each heap handle of a sampler,
     /// for the reads of its LOD bias ([`SLOT_SAMPLER_HEAP`]).
-    pub sampler_index: HashMap<V, V>,
+    pub sampler_index: FxHashMap<V, V>,
     /// Those reads, by block and sampler handle.
-    pub sampler_bias: HashMap<(usize, V), V>,
+    pub sampler_bias: FxHashMap<(usize, V), V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// Host launch dimensions when they differ from the guest dimensions.
@@ -447,9 +449,9 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
-            texture_index: HashMap::new(),
-            sampler_index: HashMap::new(),
-            sampler_bias: HashMap::new(),
+            texture_index: FxHashMap::default(),
+            sampler_index: FxHashMap::default(),
+            sampler_bias: FxHashMap::default(),
             threads: None,
             host_threads: None,
             wave_size: None,

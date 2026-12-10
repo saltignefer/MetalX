@@ -73,6 +73,8 @@ pub(crate) mod rt_as_view_addr;
 #[cfg(any(windows, test))]
 pub(crate) mod rt_gpu_probe;
 #[cfg(any(windows, test))]
+pub(crate) mod rt_gpu_sanitize;
+#[cfg(any(windows, test))]
 pub(crate) mod rt_ray_flags;
 #[cfg(any(windows, test))]
 pub(crate) mod rt_use_heaps;
@@ -111,6 +113,8 @@ pub mod shader_cache {
 mod memory;
 #[cfg(any(windows, test))]
 mod map_shards;
+#[cfg(any(windows, test))]
+mod msc_bounds;
 mod remap_epoch;
 #[cfg(windows)]
 mod shadow;

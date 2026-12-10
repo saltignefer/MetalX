@@ -41,7 +41,7 @@
 //!
 //! The pass keeps its work only if the program's peak pressure drops.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::census::Pressure;
 use super::super::wave_schedule::read_only_view;
@@ -107,7 +107,7 @@ struct Facts<'a> {
     /// Per block: liveness snapshot before the pass.
     pressure: &'a Pressure,
     /// The instructions moved.
-    moved: HashSet<u32>,
+    moved: FxHashSet<u32>,
 }
 
 /// The nearest block that dominates both `a` and `b`.
@@ -268,7 +268,7 @@ impl Module {
             home,
             users,
             pressure,
-            moved: HashSet::new(),
+            moved: FxHashSet::default(),
         }
     }
 
@@ -362,13 +362,13 @@ impl Module {
     /// Whether handle value `v` derives from a dynamic `createHandleFromHeap(..., nonUniform=false)`.
     pub(super) fn uses_dynamic_uniform_heap_handle(&self, v: V) -> bool {
         let mut work = vec![v];
-        let mut seen = Vec::new();
+        // (a set: the walk goes through whole phi and select webs)
+        let mut seen = FxHashSet::default();
         while let Some(cur) = work.pop() {
             let V::Inst(i) = cur else { continue };
-            if seen.contains(&i) {
+            if !seen.insert(i) {
                 continue;
             }
-            seen.push(i);
             if self.is_dynamic_uniform_heap_handle_inst(i) {
                 return true;
             }
@@ -562,7 +562,7 @@ impl Module {
             }
         }
         // The readers of the group, and the nearest block that dominates them all.
-        let mut readers = HashSet::new();
+        let mut readers = FxHashSet::default();
         let mut d = usize::MAX;
         for &g in &group {
             for &u in &facts.users[g as usize] {
@@ -707,7 +707,7 @@ impl Module {
     /// Whether every moved instruction's operands are defined where every path to it has run
     /// them, and it is where every path to each of its readers has run it.
     fn moves_dominate(&self, facts: &Facts<'_>) -> bool {
-        let mut at = HashMap::new();
+        let mut at = FxHashMap::default();
         for &b in &facts.tree.order {
             for &i in &self.blocks[b].phis {
                 at.insert(i, (b, 0));
@@ -737,7 +737,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::fxhash::FxHashMap;
 
     use super::super::super::{Attr, Bin, Module, Op, Term, Ty, V, for_each_operand, pred};
     use super::super::{ALL, DEAD, DEFAULT, MODULE, SINK_D, SINK_SAMPLES, dominates};
@@ -1010,7 +1010,7 @@ mod tests {
     /// Every value read is defined where every path to the read has run its definition.
     fn assert_dominance(m: &Module) {
         let tree = m.dominator_tree();
-        let mut at = HashMap::new();
+        let mut at = FxHashMap::default();
         for &b in &tree.order {
             for &i in &m.blocks[b].phis {
                 at.insert(i, (b, 0));

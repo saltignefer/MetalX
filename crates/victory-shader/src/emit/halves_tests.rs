@@ -285,3 +285,110 @@ fn half_moves_keep_their_unsigned_view() {
     assert_eq!(float.module.calls("dx.op.bufferLoad.f32").len(), 1);
     assert_eq!(float.module.calls("dx.op.bufferLoad.i32").len(), 2);
 }
+
+/// VOP3P `op vdst, src0, src1, src2` with `op_sel_hi` (bit k: source k).
+const fn vop3p(op: u32, vdst: u8, src: [u16; 3], opsel_hi: u8) -> [u32; 2] {
+    [
+        0xCC00_0000 | op << 16 | (opsel_hi as u32 >> 2 & 1) << 14 | vdst as u32,
+        (opsel_hi as u32 & 3) << 27 | (src[2] as u32) << 18 | (src[1] as u32) << 9 | src[0] as u32,
+    ]
+}
+
+/// The decoded instructions the random programs of the next test copy:
+/// the half readers (`v_cvt_f32_f16`, `v_fma_mix*` with each `op_sel_hi`)
+/// and other reads (VALU, SALU, a store).
+fn half_templates() -> Vec<ir::Inst> {
+    let mut words = vec![
+        vop1(V_CVT_F32_F16, 1, vgpr(0)),
+        vop2(V_ADD_F32, 2, vgpr(0), 1),
+        s_mov_b32(4, 5),
+    ];
+    for op in [0x20, 0x21, 0x22] {
+        for opsel_hi in [0, 1, 2, 5, 7] {
+            words.extend(vop3p(op, 3, [vgpr(0), vgpr(1), vgpr(2)], opsel_hi));
+        }
+    }
+    words.extend(vop3p(0x20, 3, [vgpr(0), 4, vgpr(0)], 1));
+    words.extend(buffer_store_dword(1, 8));
+    words.push(S_ENDPGM);
+    let p = ir::random::decode(&words, false);
+    let insts: Vec<ir::Inst> = p.blocks.into_iter().flat_map(|b| b.insts).collect();
+    assert!(insts.iter().any(|i| i.name() == "v_fma_mixhi_f16"));
+    insts
+}
+
+/// The scan of every block per value that `read_only_as_halves` made before
+/// it looked the users up in an index.
+fn read_only_as_halves_by_scan(p: &ir::Program, value: ir::Value) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let mut used = false;
+    let mut seen = crate::fxhash::FxHashSet::from_iter([value]);
+    let mut todo = vec![value];
+    while let Some(value) = todo.pop() {
+        for b in &p.blocks {
+            for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
+                if seen.insert(phi.value) {
+                    todo.push(phi.value);
+                }
+            }
+            for i in &b.insts {
+                if !i.reads.iter().any(|r| r.1 == value) {
+                    continue;
+                }
+                let operands = ir::operand_reads(p, i);
+                let regs: Vec<ir::Reg> = i
+                    .reads
+                    .iter()
+                    .filter(|r| r.1 == value && operands.contains(&r.0))
+                    .map(|r| r.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                used = true;
+                let Fields::Valu(v) = &i.fields else {
+                    return false;
+                };
+                match i.name() {
+                    "v_cvt_f32_f16" => {}
+                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                        let whole = v.src.iter().enumerate().any(|(k, op)| {
+                            let vector = matches!(*op, Operand::Vector { reg, .. }
+                                if regs.contains(&ir::Reg::V(reg)));
+                            vector && v.opsel_hi >> k & 1 == 0
+                        });
+                        if whole {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    used
+}
+
+#[test]
+fn read_only_as_halves_through_the_user_index_matches_the_scan() {
+    let templates = half_templates();
+    let mut rng = ir::random::Rng::new(0x4a1f);
+    let (mut halves, mut other) = (0, 0);
+    for _ in 0..4000 {
+        let values = 4 + rng.below(20) as u32;
+        let p = ir::random::program(&mut rng, &templates, false, 6, values);
+        let users = ir::Users::new(&p);
+        for v in 0..values {
+            let v = ir::Value(v);
+            let want = read_only_as_halves_by_scan(&p, v);
+            assert_eq!(super::halves::read_only_as_halves(&p, &users, v), want, "{v:?} in {p:#?}");
+            if want {
+                halves += 1;
+            } else {
+                other += 1;
+            }
+        }
+    }
+    // (both answers occur often enough to compare)
+    assert!(halves > 1000 && other > 1000, "{halves} read only as halves, {other} not");
+}

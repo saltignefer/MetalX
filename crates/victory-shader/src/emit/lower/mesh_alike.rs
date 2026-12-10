@@ -17,7 +17,7 @@
 //! another. A lane mask read as data is a half's own where its bit tests one. [`reads`] drops
 //! every value made from one of those, and all of them when the program writes memory.
 
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet;
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -59,7 +59,7 @@ pub(super) fn first_lane_read(inst: &Inst) -> bool {
 
 /// Whether an unguarded first-lane read of `same` (what [`reads`] returned) takes this half's
 /// first lane, without the exchange.
-pub(super) fn alike(same: &HashSet<Value>, guarded: bool, inst: &Inst) -> bool {
+pub(super) fn alike(same: &FxHashSet<Value>, guarded: bool, inst: &Inst) -> bool {
     !guarded
         && inst.name() == "v_readfirstlane_b32"
         && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(),
@@ -76,19 +76,19 @@ pub(super) fn reads(
     st: &Structured,
     all: Option<&[bool]>,
     once: impl Fn(usize) -> bool,
-) -> HashSet<Value> {
+) -> FxHashSet<Value> {
     let Some(all) = all.filter(|_| on()) else {
-        return HashSet::new();
+        return FxHashSet::default();
     };
     let insts = || p.blocks.iter().flat_map(|b| &b.insts);
     if insts().any(writes_memory) {
-        return HashSet::new();
+        return FxHashSet::default();
     }
     let lane = super::lane_uniform(p, st, all);
     let lane_join = lane_joins(p, st);
     let exec = |r: &Reg| matches!(r, Reg::S(c) if *c == EXEC || *c == EXEC + 1);
     let bits = |v: &Value| st.masks.get(st.highs.get(v).unwrap_or(v)).copied();
-    let mut half: HashSet<Value> = HashSet::new();
+    let mut half: FxHashSet<Value> = FxHashSet::default();
     loop {
         let before = half.len();
         // A mask whose bit is the same in every lane: of SCC values and compares of values

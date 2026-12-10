@@ -1046,7 +1046,7 @@ fn sdwa_word0_sign_extends_a_16_bit_result() {
             mesh_stride: 0,
         };
         let inst = &p.blocks[0].insts[0];
-        let bad = std::collections::HashMap::new();
+        let bad = crate::fxhash::FxHashMap::default();
         let mut lowered = Lower::new(&parts, &bad, LowerMode::Normal);
         let value = lowered.s.m.i32(result);
         lowered.write_half(inst, value, None).unwrap();
@@ -2647,7 +2647,7 @@ fn pixel_ordering_seeds_distinct_wave_ids_and_keeps_requested_early_depth() {
         prims: vec![],
         mesh_stride: 0,
     };
-    let bad = std::collections::HashMap::new();
+    let bad = crate::fxhash::FxHashMap::default();
     let previous = super::super::TEST_EARLY_DEPTH.replace(Some(true));
     let mut lowered = Lower::new(&parts, &bad, LowerMode::Normal);
     super::super::TEST_EARLY_DEPTH.set(previous);
@@ -6973,4 +6973,37 @@ fn agx_fp16_sat_mask24_and_fma_f16_lowering() {
     let fma_fp16 = lower_fma(AgxFp16SatOpt::Fp16);
     assert!(!fma_fp16.module.calls("dx.op.tertiary.f16").is_empty(), "fp16 emits FMad.f16");
     assert!(fma_fp16.module.calls("dx.op.legacyF16ToF32").is_empty(), "fp16 does not widen to f32");
+}
+
+/// `VICTORY_SHADER_CVT_LEAN=1` (`lower/cvt_lean.rs`): `v_cvt_u32_f32` lowered both ways gives
+/// the console's saturating conversion at every edge of either form and their neighbours (the
+/// evaluator also refuses an `fptoui` out of range), in four instructions fewer.
+#[test]
+fn lean_unsigned_conversion_is_the_general_one_in_fewer_instructions() {
+    // v_cvt_u32_f32 v0, v1
+    let body = [0x7E00_0000 | 0x007 << 9 | u32::from(vgpr(1))];
+    let lowered = |lean: bool, x: u32| {
+        let old = crate::emit::TEST_CVT_LEAN.replace(Some(lean));
+        let (got, insts) = valu_lowered(&body, 0, [x, 0, 0], |m, v| {
+            let got =
+                super::super::bitcode::const_eval_tests::constant_bits_given(m, v, &|name, _| {
+                    assert_eq!(name, "dx.op.threadIdInGroup.i32");
+                    0
+                }) as u32;
+            (got, m.census().counts[0])
+        });
+        crate::emit::TEST_CVT_LEAN.set(old);
+        (got, insts)
+    };
+    for x in super::cvt_lean::edges() {
+        let want = super::cvt_lean::console(x);
+        let ((general, n_general), (lean, n_lean)) = (lowered(false, x), lowered(true, x));
+        assert_eq!(general, want, "general v_cvt_u32_f32({x:#010x})");
+        assert_eq!(lean, want, "lean v_cvt_u32_f32({x:#010x})");
+        assert_eq!(
+            n_general - n_lean,
+            4,
+            "{x:#010x}: {n_general} and {n_lean} instructions"
+        );
+    }
 }

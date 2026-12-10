@@ -25,7 +25,7 @@
 //!   back-edge resetting the induction variable), and its forced branch condition must imply
 //!   the bounded continuation predicate.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Inst, Program, Reg, Value};
@@ -44,9 +44,9 @@ pub(super) fn proven_bounded_headers(
     reachable: &[bool],
     headers: &[usize],
     max_limit: u32,
-) -> HashSet<usize> {
+) -> FxHashSet<usize> {
     if headers.is_empty() || max_limit == 0 {
-        return HashSet::new();
+        return FxHashSet::default();
     }
     let ctx = Ctx::new(p, st, rpo, reachable, max_limit);
     // Compute natural loop body for each header and sort inner-to-outer (smallest body first).
@@ -62,10 +62,10 @@ pub(super) fn proven_bounded_headers(
         .collect();
     loops.sort_by_key(|&(h, _, size)| (size, std::cmp::Reverse(rpo[h])));
 
-    let header_set: HashSet<usize> = headers.iter().copied().collect();
-    let loop_bodies: HashMap<usize, Vec<bool>> =
+    let header_set: FxHashSet<usize> = headers.iter().copied().collect();
+    let loop_bodies: FxHashMap<usize, Vec<bool>> =
         loops.iter().map(|(h, body, _)| (*h, body.clone())).collect();
-    let mut proven: HashMap<usize, u32> = HashMap::new();
+    let mut proven: FxHashMap<usize, u32> = FxHashMap::default();
     for (h, in_loop, _) in loops {
         crate::budget::tick();
         if let Some(cum_trips) = ctx.prove_header(h, &in_loop, &header_set, &loop_bodies, &proven) {
@@ -81,8 +81,8 @@ struct Ctx<'a> {
     rpo: &'a [usize],
     reachable: &'a [bool],
     max_limit: u32,
-    def_inst: HashMap<Value, (usize, usize)>,
-    def_phi: HashMap<Value, (usize, usize)>,
+    def_inst: FxHashMap<Value, (usize, usize)>,
+    def_phi: FxHashMap<Value, (usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,8 +195,8 @@ impl<'a> Ctx<'a> {
         reachable: &'a [bool],
         max_limit: u32,
     ) -> Self {
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
+        let mut def_inst = FxHashMap::default();
+        let mut def_phi = FxHashMap::default();
         for (b, blk) in p.blocks.iter().enumerate() {
             if !reachable[b] {
                 continue;
@@ -766,9 +766,9 @@ impl<'a> Ctx<'a> {
         &self,
         h: usize,
         in_loop: &[bool],
-        all_headers: &HashSet<usize>,
-        loop_bodies: &HashMap<usize, Vec<bool>>,
-        proven: &HashMap<usize, u32>,
+        all_headers: &FxHashSet<usize>,
+        loop_bodies: &FxHashMap<usize, Vec<bool>>,
+        proven: &FxHashMap<usize, u32>,
     ) -> Option<u32> {
         // 1. Single-entry natural loop: every predecessor of a body block b != h must lie in L(h).
         for (b, &inside) in in_loop.iter().enumerate() {
@@ -2003,7 +2003,7 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
-    fn run_proof(words: &[u32], limit: u32) -> (usize, HashSet<usize>) {
+    fn run_proof(words: &[u32], limit: u32) -> (usize, FxHashSet<usize>) {
         let code: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
         let p = ir::build(&code, false, 8).expect("ir::build");
         let st = structure::structure(&p).expect("structure");

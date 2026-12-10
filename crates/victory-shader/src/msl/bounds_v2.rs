@@ -25,7 +25,7 @@
 //! reads it, and only those keys hash it. Formal proofs and mutation tests live in
 //! `scripts/formal/dmsl_bounds_v2/check.py`.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::emit::bitcode::view::{ConstView, OpView, TyView};
 use crate::emit::bitcode::{Bin, Cast, Module, Term, Ty, V, pred};
@@ -253,7 +253,7 @@ pub(super) struct CoalesceRun {
     /// Maximum `delta + width` across all member ops in the run (`1..=4096`, or `<= u32::MAX` for `BaseKey::Zero`).
     pub max_end: u32,
     /// Instruction IDs of member `rawBufferLoad`/`rawBufferStore` ops inside `[start..=end]`.
-    pub members: HashSet<u32>,
+    pub members: FxHashSet<u32>,
 }
 
 /// Precomputed bounds-v2 analysis for a module.
@@ -262,20 +262,20 @@ pub(super) struct Analysis {
     /// Dominated bounds guards established by `CondBr`s.
     pub guards: Vec<GuardFact>,
     /// Collapsed constant-offset VRL diamonds, keyed by `head_bb`.
-    pub diamonds: HashMap<usize, CollapsedDiamond>,
+    pub diamonds: FxHashMap<usize, CollapsedDiamond>,
     /// Blocks skipped because they belong to a collapsed diamond (`fast_bb`, `slow_bb`).
-    pub skipped_blocks: HashSet<usize>,
+    pub skipped_blocks: FxHashSet<usize>,
     /// Dead instructions skipped because their diamond collapsed.
-    pub dead_insts: HashSet<u32>,
+    pub dead_insts: FxHashSet<u32>,
     /// Per-block coalesced runs, sorted by `start` (non-overlapping).
-    pub runs: HashMap<usize, Vec<CoalesceRun>>,
+    pub runs: FxHashMap<usize, Vec<CoalesceRun>>,
     /// Instructions whose `def_site_locals` must be disabled because they sit inside a
     /// coalesced `if/else` run and may be read after it.
-    pub non_local_insts: HashSet<u32>,
+    pub non_local_insts: FxHashSet<u32>,
     /// Computed heap index SSA instructions (`V::Inst(idx)`) allowed to use dominator-scoped
     /// descriptor caching (`P::cached`). Empty when barrier or register pressure is high;
     /// otherwise capped to the top `<= 24` reused (`>= 2` accesses) indices (never single-use).
-    pub cache_allowed: HashSet<u32>,
+    pub cache_allowed: FxHashSet<u32>,
 }
 
 /// Maximum `max_end` for a variable-base coalesced run (matches Z3 Lemma 4).
@@ -303,7 +303,7 @@ impl Analysis {
         }
 
         // Map instruction -> defining block for dominance / run-boundary checks.
-        let mut def_block: HashMap<u32, usize> = HashMap::new();
+        let mut def_block: FxHashMap<u32, usize> = FxHashMap::default();
         for &b in &shape.order {
             for &p in m.view_phis(b) {
                 def_block.insert(p, b);
@@ -315,7 +315,7 @@ impl Analysis {
 
         // Count instruction uses across reached blocks (for safe dead-code elimination on
         // collapsed diamonds).
-        let mut uses: HashMap<u32, u32> = HashMap::new();
+        let mut uses: FxHashMap<u32, u32> = FxHashMap::default();
         for &b in &shape.order {
             for &p in m.view_phis(b) {
                 if !live[p as usize] {
@@ -338,7 +338,7 @@ impl Analysis {
         }
 
         // Rank #1: discover dominated guards & collapsible constant-offset VRL diamonds.
-        let mut vrl_slow_blocks: HashSet<usize> = HashSet::new();
+        let mut vrl_slow_blocks: FxHashSet<usize> = FxHashSet::default();
         for &head in &shape.order {
             let Some(Term::CondBr(cond, true_bb, false_bb)) = m.view_term(head) else {
                 continue;
@@ -746,7 +746,7 @@ fn try_collapse_diamond(
     m: &Module,
     live: &[bool],
     pred_count: &[usize],
-    uses: &HashMap<u32, u32>,
+    uses: &FxHashMap<u32, u32>,
     fast_bb: usize,
     slow_bb: usize,
     handle: HeapKey,
@@ -771,8 +771,8 @@ fn try_collapse_diamond(
     // plus only `Extract` / `Cast(Bitcast)` / handle annotations.
     let mut fast_load: Option<u32> = None;
     // Map inst_id -> lane index (0..n)
-    let mut fast_lane: HashMap<u32, u32> = HashMap::new();
-    let mut fast_set: HashSet<u32> = HashSet::new();
+    let mut fast_lane: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut fast_set: FxHashSet<u32> = FxHashSet::default();
     for &i in m.view_body(fast_bb) {
         fast_set.insert(i);
         match m.view_inst(i).1 {
@@ -809,10 +809,10 @@ fn try_collapse_diamond(
 
     // Validate `slow_bb`: `n` `rawBufferLoad`s (mask 1) at `offset + 4*k`, plus `Bin::Add`,
     // `Extract(_, 0)`, `Cast(Bitcast)`, handle annotations.
-    let mut slow_loads: HashMap<u32, u32> = HashMap::new(); // load_inst -> lane k
-    let mut slow_lane: HashMap<u32, u32> = HashMap::new();
-    let mut slow_const_add: HashMap<u32, u32> = HashMap::new();
-    let mut slow_set: HashSet<u32> = HashSet::new();
+    let mut slow_loads: FxHashMap<u32, u32> = FxHashMap::default(); // load_inst -> lane k
+    let mut slow_lane: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut slow_const_add: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut slow_set: FxHashSet<u32> = FxHashSet::default();
     for &i in m.view_body(slow_bb) {
         slow_set.insert(i);
         match m.view_inst(i).1 {
@@ -857,7 +857,7 @@ fn try_collapse_diamond(
     }
 
     // Verify no instruction in `fast_bb` or `slow_bb` is used outside its block except by `join_bb` phis.
-    let mut phi_uses: HashMap<u32, u32> = HashMap::new();
+    let mut phi_uses: FxHashMap<u32, u32> = FxHashMap::default();
     let mut phis = Vec::new();
     for &p in m.view_phis(join_bb) {
         if !live[p as usize] {
@@ -890,7 +890,7 @@ fn try_collapse_diamond(
 
     // Ensure every instruction in `fast_bb`/`slow_bb` has all uses accounted for internally or in `join_bb` phis.
     for (bb, set) in [(fast_bb, &fast_set), (slow_bb, &slow_set)] {
-        let mut internal_uses: HashMap<u32, u32> = HashMap::new();
+        let mut internal_uses: FxHashMap<u32, u32> = FxHashMap::default();
         for &i in m.view_body(bb) {
             visit_inst_uses(m, i, |k| {
                 if set.contains(&k) {
@@ -920,10 +920,10 @@ fn try_collapse_diamond(
 fn mark_dead_cond_tree(
     m: &Module,
     cond: V,
-    uses: &mut HashMap<u32, u32>,
-    dead: &mut HashSet<u32>,
+    uses: &mut FxHashMap<u32, u32>,
+    dead: &mut FxHashSet<u32>,
     head: usize,
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) {
     let mut work = Vec::new();
     if let V::Inst(k) = cond
@@ -1080,11 +1080,11 @@ fn find_coalesce_runs(
     block: usize,
     body: &[u32],
     guards: &[GuardFact],
-    dead_insts: &HashSet<u32>,
-    def_block: &HashMap<u32, usize>,
+    dead_insts: &FxHashSet<u32>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> Vec<CoalesceRun> {
     // Map each instruction in `body` to its position for checking "defined strictly before start".
-    let pos_in_block: HashMap<u32, usize> = body.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let pos_in_block: FxHashMap<u32, usize> = body.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let defined_before = |v: Option<u32>, start: usize| -> bool {
         let Some(inst) = v else { return true };
         if def_block.get(&inst) == Some(&block) {
@@ -1121,7 +1121,7 @@ fn find_coalesce_runs(
 
         let mut last_pos = k;
         let mut max_end = first.end_byte as u32;
-        let mut members = HashSet::new();
+        let mut members = FxHashSet::default();
         members.insert(first.inst);
 
         let mut j = k + 1;
@@ -1191,10 +1191,10 @@ fn peak_cross_block_live(
     m: &Module,
     shape: &Shape,
     live: &[bool],
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> usize {
     let n_blocks = m.view_block_count();
-    let mut cross_id: HashMap<u32, usize> = HashMap::new();
+    let mut cross_id: FxHashMap<u32, usize> = FxHashMap::default();
     let mut mark_if_cross = |k: u32, use_bb: usize| {
         if (k as usize) < live.len()
             && live[k as usize]
@@ -1343,17 +1343,17 @@ fn select_cached_indices(
     m: &Module,
     shape: &Shape,
     live: &[bool],
-    dead_insts: &HashSet<u32>,
-    diamonds: &HashMap<usize, CollapsedDiamond>,
-    def_block: &HashMap<u32, usize>,
+    dead_insts: &FxHashSet<u32>,
+    diamonds: &FxHashMap<usize, CollapsedDiamond>,
+    def_block: &FxHashMap<u32, usize>,
     is_fragment: bool,
-) -> HashSet<u32> {
+) -> FxHashSet<u32> {
     if is_fragment && count_barriers(m, shape) > MAX_CACHE_BARRIERS {
-        return HashSet::new();
+        return FxHashSet::default();
     }
 
     // Collect every block where each computed heap index is used by a descriptor op.
-    let mut uses_by_idx: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut uses_by_idx: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
     for (&head, d) in diamonds {
         if let Some(idx) = heap_inst_index(m, d.handle_v) {
             uses_by_idx.entry(idx).or_default().push(head);
@@ -1403,7 +1403,7 @@ fn select_cached_indices(
         }
     }
     if reused.is_empty() {
-        return HashSet::new();
+        return FxHashSet::default();
     }
 
     if !is_fragment {
@@ -1413,7 +1413,7 @@ fn select_cached_indices(
     let max_reuse = reused.iter().map(|&(_, c)| c).max().unwrap_or(0);
     let max_live = peak_cross_block_live(m, shape, live, def_block);
     if max_live > MAX_CACHE_LIVE && !(is_fragment && max_reuse >= FRAG_EXTREME_REUSE) {
-        return HashSet::new();
+        return FxHashSet::default();
     }
 
     // Sort by highest reuse count first (tie-break by SSA id for determinism), cap at MAX_CACHED_DESCS.

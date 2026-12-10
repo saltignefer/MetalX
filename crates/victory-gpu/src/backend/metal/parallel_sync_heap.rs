@@ -1345,7 +1345,7 @@ impl MetalBackend {
         late_only: &mut Vec<u32>,
         requeued: &std::collections::HashSet<u32>,
         env: &LiveGuardEnv,
-        stamps_on: bool,
+        stamps: super::PendingStamps,
         profiling: bool,
         pending_memory: SlotMemory,
         pending_v2: &mut Option<PendingV2>,
@@ -1396,7 +1396,7 @@ impl MetalBackend {
             heap,
             &indices,
             env,
-            stamps_on,
+            stamps != super::PendingStamps::Off,
             profiling,
             gate.pending_fast_on,
             pending_v2_on,
@@ -1524,7 +1524,7 @@ impl MetalBackend {
                         class,
                         before,
                         env,
-                        stamps_on,
+                        stamps,
                         pending_memory,
                         pending_publish,
                         pending_fast_stats,
@@ -1954,7 +1954,7 @@ impl MetalBackend {
         class: Option<usize>,
         before: Option<DescriptorEntry>,
         env: &LiveGuardEnv,
-        stamps_on: bool,
+        stamps: super::PendingStamps,
         pending_memory: SlotMemory,
         pending_publish: &mut Vec<(usize, u32, SlotPublication)>,
         pending_fast_stats: &mut PendingFastCounts,
@@ -1997,26 +1997,33 @@ impl MetalBackend {
         self.adopt_gained_views(heap, index, entry);
 
         let same = before.is_some() && before == entry_now(heap, index);
+        let record = super::SlotRecord::new(Some(pred.key));
         let mut owned = None;
         let mut pure_owned = || {
-            *owned.get_or_insert_with(|| {
-                self.pure_owns_record(title, index, &super::SlotRecord::new(Some(pred.key)))
-            })
+            *owned.get_or_insert_with(|| self.pure_owns_record(title, index, &record))
         };
+        let stamps_on = stamps != super::PendingStamps::Off;
         if stamps_on && heap.freshness.stampable(index) {
             use frame_profile::Counter as C;
             let cacheable = missing.is_none()
                 && entry != DescriptorEntry::NULL
                 && (entry.gpu_va == 0 || !guest_miss.contended);
-            if !cacheable {
-                frame_profile::count(C::PendStampRefusedUnfit, 1);
-            } else if matches!(scope, SlotScope::Global) {
-                frame_profile::count(C::PendStampRefusedGlobal, 1);
-            } else if pure_owned() {
-                frame_profile::count(C::PendStampRefusedPure, 1);
-            } else {
-                let memory = (entry.gpu_va != 0).then_some(pending_memory);
-                pending_publish.push((ptr, index, (pred.key, memory, scope)));
+            match super::decide_pending_stamp(
+                stamps,
+                cacheable,
+                heap.provisional.contains(index),
+                heap.evicted_slots.contains(index),
+                scope,
+                &mut pure_owned,
+            ) {
+                super::PendingStampDecision::RefusedUnfit => frame_profile::count(C::PendStampRefusedUnfit, 1),
+                super::PendingStampDecision::RefusedRange => frame_profile::count(C::PendStampRefusedRange, 1),
+                super::PendingStampDecision::RefusedGlobal => frame_profile::count(C::PendStampRefusedGlobal, 1),
+                super::PendingStampDecision::RefusedPure => frame_profile::count(C::PendStampRefusedPure, 1),
+                super::PendingStampDecision::Publish => {
+                    let memory = (entry.gpu_va != 0).then_some(pending_memory);
+                    pending_publish.push((ptr, index, (pred.key, memory, scope)));
+                }
             }
         }
         *pending_same += u64::from(same);
@@ -2031,9 +2038,19 @@ impl MetalBackend {
             let (all, unchanged) = CLASSES[class];
             frame_profile::count(all, 1);
             frame_profile::count(unchanged, u64::from(same));
-            if class == 0 && pure_owned() {
-                frame_profile::count(C::HsPendPure, 1);
-                frame_profile::count(C::HsPendPureSame, u64::from(same));
+            if class == 0 {
+                let is_pure = pure_owned();
+                if is_pure {
+                    frame_profile::count(C::HsPendPure, 1);
+                    frame_profile::count(C::HsPendPureSame, u64::from(same));
+                }
+                let inv_scope = if stamps_on {
+                    scope
+                } else {
+                    super::diagnostic_slot_scope(&record)
+                };
+                let has_guest_range = entry.gpu_va != 0 && heap.guest_slots.bounds(index).is_some();
+                super::count_pending_inv_scope(inv_scope, is_pure, has_guest_range, same);
             }
         }
         true

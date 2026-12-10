@@ -132,6 +132,8 @@ impl MetalBackend {
             self as frame_profile, DeferredKind, DeferredMiss, DeferredPhase, DeferredRefreshBatch, DeferredSub, Stage as FrameStage,
         };
         use super::metal_render::MetalOp;
+        let fixed_on = super::super::metal_pure_fixed_laps::enabled();
+        let fixed_boundary_entry = super::super::metal_pure_fixed_laps::start(fixed_on);
         let BoundaryScratch {
             plan,
             pending_publish,
@@ -239,7 +241,9 @@ impl MetalBackend {
             frame_profile::count(Hs::HsEpochMoves, now.saturating_sub(last).min(1 << 20));
         }
         let lock_part = count_us(Hs::HsLockUs);
+        let fixed_heaps_lock = super::super::metal_pure_fixed_laps::start(fixed_on);
         let mut state = self.lock_heaps_at_boundary();
+        let fixed_heaps_lock_wait_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_heaps_lock);
         // Held regrows made from here to the release after the slot writes
         // are this boundary's own: that release waits for a non-view one.
         let slot_writes = super::metal_texture::BoundarySlotWrites::begin();
@@ -402,7 +406,7 @@ impl MetalBackend {
                     &mut late_only,
                     &requeued,
                     &view_same_env,
-                    stamps != PendingStamps::Off,
+                    stamps,
                     profiling,
                     pending_memory,
                     &mut pending_v2,
@@ -569,15 +573,22 @@ impl MetalBackend {
                             // As refresh judges a write cacheable (`refresh_slots_locked`).
                             let cacheable = missing.is_none() && entry != DescriptorEntry::NULL
                                 && (entry.gpu_va == 0 || !guest_miss.contended);
-                            if !cacheable {
-                                frame_profile::count(C::PendStampRefusedUnfit, 1);
-                            } else if matches!(scope, SlotScope::Global) {
-                                frame_profile::count(C::PendStampRefusedGlobal, 1);
-                            } else if pure_owned() {
-                                frame_profile::count(C::PendStampRefusedPure, 1);
-                            } else {
-                                let memory = (entry.gpu_va != 0).then_some(pending_memory);
-                                pending_publish.push((ptr, index, (key, memory, scope)));
+                            match decide_pending_stamp(
+                                stamps,
+                                cacheable,
+                                heap.provisional.contains(index),
+                                heap.evicted_slots.contains(index),
+                                scope,
+                                &mut pure_owned,
+                            ) {
+                                PendingStampDecision::RefusedUnfit => frame_profile::count(C::PendStampRefusedUnfit, 1),
+                                PendingStampDecision::RefusedRange => frame_profile::count(C::PendStampRefusedRange, 1),
+                                PendingStampDecision::RefusedGlobal => frame_profile::count(C::PendStampRefusedGlobal, 1),
+                                PendingStampDecision::RefusedPure => frame_profile::count(C::PendStampRefusedPure, 1),
+                                PendingStampDecision::Publish => {
+                                    let memory = (entry.gpu_va != 0).then_some(pending_memory);
+                                    pending_publish.push((ptr, index, (key, memory, scope)));
+                                }
                             }
                         }
                         pending_same += u64::from(same);
@@ -614,9 +625,19 @@ impl MetalBackend {
                             frame_profile::count(unchanged, u64::from(same));
                             // Of class 0, the slots the pure pass owns: the part a pending
                             // stamp may not take (`pend_stamp_refused_pure`).
-                            if class == 0 && key.is_some() && pure_owned() {
-                                frame_profile::count(C::HsPendPure, 1);
-                                frame_profile::count(C::HsPendPureSame, u64::from(same));
+                            if class == 0 {
+                                let is_pure = key.is_some() && pure_owned();
+                                if is_pure {
+                                    frame_profile::count(C::HsPendPure, 1);
+                                    frame_profile::count(C::HsPendPureSame, u64::from(same));
+                                }
+                                let inv_scope = if stamps != PendingStamps::Off {
+                                    scope
+                                } else {
+                                    diagnostic_slot_scope(&record)
+                                };
+                                let has_guest_range = entry.gpu_va != 0 && heap.guest_slots.bounds(index).is_some();
+                                count_pending_inv_scope(inv_scope, is_pure, has_guest_range, same);
                             }
                         }
                     }
@@ -713,6 +734,9 @@ impl MetalBackend {
             v4_commit_on,
         );
         let mut par_ord_shadow: Option<(u64, super::metal_parallel_sync_heap::ShadowMovedSlots, Vec<parallel_sync_heap::OrdinaryShadowEntry>)> = None;
+        let mut fixed_pure_called = false;
+        let mut fixed_pre_ns = 0u64;
+        let mut fixed_pure_ret_at: Option<Instant> = None;
         let epoch = if let Some((true, pre_epoch, _)) = par_ord {
             StaleRun::note_bypass(stale_run.as_mut());
             let epoch = if par_sync.fallback_requests.is_empty() {
@@ -723,7 +747,13 @@ impl MetalBackend {
                     (crate::descriptor::heap(heap_ptr as crate::object::This), index, handle)
                 });
                 let (fb_reqs, mut pure) = if pure_mode != super::metal_pure_slots::Mode::Off {
-                    (None, Some(self.pure_pass(fb_iter, &mut state, pure_mode, profile.as_mut(), true, false, pure_pages, None)))
+                    if fixed_on {
+                        fixed_pre_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_boundary_entry);
+                        fixed_pure_called = true;
+                    }
+                    let pass = self.pure_pass(fb_iter, &mut state, pure_mode, profile.as_mut(), true, false, pure_pages, None);
+                    fixed_pure_ret_at = super::super::metal_pure_fixed_laps::start(fixed_on);
+                    (None, Some(pass))
                 } else {
                     (Some(fb_iter.map(|r| (r, None))), None)
                 };
@@ -773,7 +803,13 @@ impl MetalBackend {
             // the general path gets the rest, in order (off: all of them).
             let pure_mode = super::metal_pure_slots::mode();
             let (requests, mut pure) = if pure_mode != super::metal_pure_slots::Mode::Off {
-                (None, Some(self.pure_pass(requests, &mut state, pure_mode, profile.as_mut(), true, false, pure_pages, None)))
+                if fixed_on {
+                    fixed_pre_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_boundary_entry);
+                    fixed_pure_called = true;
+                }
+                let pass = self.pure_pass(requests, &mut state, pure_mode, profile.as_mut(), true, false, pure_pages, None);
+                fixed_pure_ret_at = super::super::metal_pure_fixed_laps::start(fixed_on);
+                (None, Some(pass))
             } else {
                 (Some(requests.map(|r| (r, None))), None)
             };
@@ -867,10 +903,15 @@ impl MetalBackend {
             frame_profile::note_submit_scratch(pending_before, pending_publish.len(), pending_publish.capacity());
             for (heap_ptr, index, (key, memory, scope)) in pending_publish.drain(..) {
                 let cache = &state.heaps[&heap_ptr].freshness;
-                if stamps == PendingStamps::On {
-                    cache.publish(index, key, pending_epoch, memory, scope);
-                } else {
-                    cache.publish_shadow(index, key, pending_epoch, memory, scope);
+                match stamps {
+                    PendingStamps::On => cache.publish(index, key, pending_epoch, memory, scope),
+                    PendingStamps::Narrow => {
+                        if pending_stamp_publish_allowed(stamps, scope) {
+                            cache.publish(index, key, pending_epoch, memory, scope);
+                        }
+                    }
+                    PendingStamps::Shadow => cache.publish_shadow(index, key, pending_epoch, memory, scope),
+                    PendingStamps::Off => {}
                 }
             }
         }
@@ -951,5 +992,9 @@ impl MetalBackend {
             drop(state);
         }
         drop(drains);
+        if fixed_pure_called {
+            let post_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_pure_ret_at);
+            super::super::metal_pure_fixed_laps::record_boundary_caller(fixed_pre_ns, post_ns, fixed_heaps_lock_wait_ns);
+        }
     }
 }

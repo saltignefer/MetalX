@@ -653,7 +653,7 @@ impl Probes<'_> {
                         let windows_here = if self.bindings { 0 } else { windows_at(windows, view_heap, index) };
                         let used = slot_use(self.slot_access, index, reached, windows_here, extended);
                         let live = (gpu_va, metadata);
-                        let checked = victory_metal::msc::bounds_checked();
+                        let checked = crate::backend::metal::ab_bounds_checked(&cmd.pso);
                         if self.scope == Scope::All
                             && let Some(why) = window_entry(windows, view_heap, index, live, self.windows, checked, self.window_shadow)
                         {
@@ -688,7 +688,7 @@ impl Probes<'_> {
                         Some((gpu_va, metadata, facts)) => {
                             access.split_windows += u32::from(split);
                             let live = (gpu_va, metadata);
-                            let checked = victory_metal::msc::bounds_checked();
+                            let checked = crate::backend::metal::ab_bounds_checked(&cmd.pso);
                             let why = window_entry(windows, view_heap, index, live, self.windows, checked, self.window_shadow);
                             match const_window::window_probe_step(why, split) {
                                 const_window::WindowProbe::ReadAny => access.read_any(),

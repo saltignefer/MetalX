@@ -21,7 +21,7 @@
 //! barrier there once per visit.
 //! (`scripts/formal/wave32_proven_v2/check.py`, models M and U.)
 
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet;
 
 use super::exact_loop::{self, Memory};
 use crate::gfx10::Fields;
@@ -162,11 +162,11 @@ fn meetings(p: &Program, st: &Structured, all: &[bool]) -> Vec<bool> {
 /// `v_readlane_b32`, a compare), `s_getreg`/`s_memtime`, other memory, and every scalar set in
 /// a block not every lane runs (whether the wave runs it depends on its lanes) or in a loop a
 /// lane branch leaves (`in_lane_loop`: its rounds depend on them).
-fn wave_alike(p: &Program, cs: &ComputeIo, mem: Memory, all: &[bool], in_lane_loop: &[bool]) -> HashSet<Value> {
+fn wave_alike(p: &Program, cs: &ComputeIo, mem: Memory, all: &[bool], in_lane_loop: &[bool]) -> FxHashSet<Value> {
     let user = cs.user_sgprs();
     let (ids, _) = cs.system_sgprs();
     let uniform_input = |c: u8| c < user || ids.contains(&Some(c));
-    let mut differs: HashSet<Value> = p
+    let mut differs: FxHashSet<Value> = p
         .inputs
         .iter()
         .filter(|(r, _)| match *r {
@@ -208,7 +208,7 @@ fn wave_alike(p: &Program, cs: &ComputeIo, mem: Memory, all: &[bool], in_lane_lo
             break;
         }
     }
-    let mut alike = HashSet::new();
+    let mut alike = FxHashSet::default();
     for block in &p.blocks {
         alike.extend(block.phis.iter().filter(|phi| scalar(phi.reg)).map(|phi| phi.value));
         for inst in &block.insts {

@@ -60,7 +60,7 @@
 //! With it unset nothing differs from `VICTORY_SHADER_WAVE32_PROVEN_V2` alone
 //! (`scripts/formal/wave32_proven_v3/check.py`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::exact_loop::{Choice, Memory, is_explicitly_off, parse_proven, read_only_load, read_only_view};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -132,7 +132,7 @@ pub(super) fn with_v3<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// Each value an instruction of `p` writes, with that instruction.
-pub(super) fn definitions(p: &Program) -> HashMap<Value, &Inst> {
+pub(super) fn definitions(p: &Program) -> FxHashMap<Value, &Inst> {
     p.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.writes.iter().map(move |w| (w.1, i))).collect()
 }
 
@@ -150,8 +150,8 @@ pub(super) fn definitions(p: &Program) -> HashMap<Value, &Inst> {
 pub(super) fn whole_wave_select(
     p: &Program,
     b: usize,
-    masks: &HashSet<Value>,
-    def: &HashMap<Value, &Inst>,
+    masks: &FxHashSet<Value>,
+    def: &FxHashMap<Value, &Inst>,
     idom: &[usize],
 ) -> bool {
     let Some(branch) = p.blocks[b].insts.last() else { return false };
@@ -215,8 +215,8 @@ fn is_v3_cselect_mask(
     mask: [Value; 2],
     m: u8,
     exec: [Value; 2],
-    masks: &HashSet<Value>,
-    def: &HashMap<Value, &Inst>,
+    masks: &FxHashSet<Value>,
+    def: &FxHashMap<Value, &Inst>,
 ) -> bool {
     let pair = |inst: &Inst, code: u8| Some([inst.read(Reg::S(code))?, inst.read(Reg::S(code + 1))?]);
     let Some(select) = def.get(&mask[0]).copied() else { return false };
@@ -244,7 +244,7 @@ fn is_v3_cselect_mask(
 
 /// Whether `inst` is a non-modifying `v_cmp_*` (not `v_cmpx_*`) whose explicit sources are all
 /// non-mask scalars or constants, so every active lane computes the identical comparison bit.
-fn is_scalar_vcmp(inst: &Inst, masks: &HashSet<Value>) -> bool {
+fn is_scalar_vcmp(inst: &Inst, masks: &FxHashSet<Value>) -> bool {
     let name = inst.name();
     if !name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") {
         return false;
@@ -269,8 +269,8 @@ fn is_scalar_vcmp(inst: &Inst, masks: &HashSet<Value>) -> bool {
 fn is_uniform_mask(
     val: [Value; 2],
     exec: [Value; 2],
-    masks: &HashSet<Value>,
-    def: &HashMap<Value, &Inst>,
+    masks: &FxHashSet<Value>,
+    def: &FxHashMap<Value, &Inst>,
     depth: u8,
 ) -> bool {
     if depth == 0 {
@@ -371,7 +371,7 @@ fn has_active_lane(p: &Program, b: usize, exec: [Value; 2], idom: &[usize], use_
 }
 
 /// Whether EXEC pair `now` is `from` or made from it by instructions that only narrow EXEC.
-fn narrowed_from(def: &HashMap<Value, &Inst>, now: [Value; 2], from: [Value; 2]) -> bool {
+fn narrowed_from(def: &FxHashMap<Value, &Inst>, now: [Value; 2], from: [Value; 2]) -> bool {
     (0..2).all(|k| {
         let mut v = now[k];
         for _ in 0..=def.len() {
@@ -441,7 +441,7 @@ pub(super) fn merges_read_scalar(p: &Program, succ: &[Vec<usize>], b: usize, joi
     };
     let ways: Vec<Vec<bool>> = succ[b].iter().map(|&s| reach(s)).collect();
     let [x, y] = ways.as_slice() else { return true };
-    let read: HashSet<Value> = p
+    let read: FxHashSet<Value> = p
         .blocks
         .iter()
         .flat_map(|q| q.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)).chain(q.phis.iter().flat_map(|phi| phi.args.iter().copied())))
@@ -481,7 +481,7 @@ pub(super) fn commuting_atomics(p: &Program, mem: Memory) -> bool {
     if !COMMUTING.contains(&op) || !atomics.iter().all(|(_, i)| key(i) == key(first) && !returns(i)) {
         return false;
     }
-    let checks: HashSet<Site> = atomics.iter().filter_map(|&(site, a)| pre_check(p, site, a, op)).collect();
+    let checks: FxHashSet<Site> = atomics.iter().filter_map(|&(site, a)| pre_check(p, site, a, op)).collect();
     sites(p).all(|(site, inst)| checks.contains(&site) || apart(mem, site, inst))
 }
 
@@ -620,7 +620,7 @@ fn same_place(load: &Inst, a: &Inst, dwords: u8) -> bool {
 
 /// Whether nothing reads the values `vals` but the instructions `by`, through phis too.
 fn unread(p: &Program, vals: &[Value], by: &[&Inst]) -> bool {
-    let mut seen: HashSet<Value> = vals.iter().copied().collect();
+    let mut seen: FxHashSet<Value> = vals.iter().copied().collect();
     let mut work: Vec<Value> = vals.to_vec();
     while let Some(v) = work.pop() {
         for inst in p.blocks.iter().flat_map(|b| &b.insts) {
@@ -658,9 +658,9 @@ fn guards_only(p: &Program, old: &[Value], guard: &Inst) -> bool {
     if sites(p).any(|(_, i)| i.name().starts_with("v_movrel") || i.name().starts_with("v_swaprel")) {
         return false;
     }
-    let mut taint: HashMap<Value, Taint> = old.iter().map(|&v| (v, Taint::All)).collect();
+    let mut taint: FxHashMap<Value, Taint> = old.iter().map(|&v| (v, Taint::All)).collect();
     let mut work: Vec<Value> = old.to_vec();
-    let add = |taint: &mut HashMap<Value, Taint>, work: &mut Vec<Value>, v: Value, t: Taint| {
+    let add = |taint: &mut FxHashMap<Value, Taint>, work: &mut Vec<Value>, v: Value, t: Taint| {
         let now = match (taint.get(&v), t) {
             (None, t) => t,
             (Some(Taint::All), _) | (_, Taint::All) => Taint::All,

@@ -110,6 +110,10 @@ pub(crate) struct Shader {
     /// (zero `Mutex` / `HashMap` / `blake3` on steady-state dispatch).
     #[cfg(windows)]
     pub(crate) metal_compute_pso: OnceLock<Arc<crate::backend::metal::MetalCompute>>,
+    /// `VICTORY_AB` shader lever: its pipelines per side, `None` when not paired
+    /// (`backend::metal::ab_shader`), decided once.
+    #[cfg(windows)]
+    pub(crate) metal_ab_pair: OnceLock<Option<Arc<crate::backend::metal::AbPair>>>,
     /// Whether it is a pixel program of the title's decoration bake
     /// ([`Shader::is_bake_pixel`]), looked at once.
     #[cfg(any(windows, test))]
@@ -118,6 +122,11 @@ pub(crate) struct Shader {
     /// ([`Shader::is_ray_resolve`]), looked at once.
     #[cfg(any(windows, test))]
     ray_resolve: OnceLock<bool>,
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: cached static reason, class (`T`/`B`/`W`),
+    /// and table bindings why `metal_heap_access` returned `None` for this shader,
+    /// computed at most once per shader.
+    #[cfg(any(windows, test))]
+    pub(crate) heap_unexact_info: OnceLock<crate::backend::metal_deps_census::UnexactShaderInfo>,
     /// The title's own key of the program, only for a container made from
     /// loose pieces ([`pieces`]); `None` for every container the title
     /// passed itself, so with `VICTORY_PIPELINE_PIECES` unset it is `None`
@@ -424,12 +433,76 @@ impl Shader {
             indirect_write_bindings: OnceLock::new(),
             access_summary: OnceLock::new(),
             metal_compute_pso: OnceLock::new(),
+            metal_ab_pair: OnceLock::new(),
             bake_pixel: OnceLock::new(),
             ray_resolve: OnceLock::new(),
+            heap_unexact_info: OnceLock::new(),
             program: None,
             stock: OnceLock::new(),
         })
     }
+
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: caches the static reason, class (`T`/`B`/`W`),
+    /// and listed table bindings when `metal_heap_access` returned `None` for this
+    /// shader so repeated unexact dispatches/draws are O(1).
+    #[cfg(any(windows, test))]
+    pub(crate) fn cached_heap_unexact_info(
+        &self,
+        analyze: impl FnOnce() -> crate::backend::metal_deps_census::UnexactShaderInfo,
+    ) -> &crate::backend::metal_deps_census::UnexactShaderInfo {
+        self.heap_unexact_info.get_or_init(analyze)
+    }
+
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: caches the static reason why `metal_heap_access`
+    /// returned `None` for this shader so repeated unexact dispatches are O(1).
+    #[cfg(test)]
+    pub(crate) fn cached_heap_unexact_reason(
+        &self,
+        analyze: impl FnOnce() -> crate::backend::metal_deps_census::UnexactReason,
+    ) -> crate::backend::metal_deps_census::UnexactReason {
+        self.cached_heap_unexact_info(|| crate::backend::metal_deps_census::UnexactShaderInfo {
+            reason: analyze(),
+            class: crate::backend::metal_deps_census::UnexactClass::W,
+            bindings: Vec::new(),
+        })
+        .reason
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shader_for_test(stage: &'static str, container: &[u8]) -> Arc<Shader> {
+    let full = blake3::hash(container);
+    Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        container: container.to_vec(),
+        frontend: OnceLock::new(),
+        translated: OnceLock::new(),
+        pixel_variants: OnceLock::new(),
+        #[cfg(windows)]
+        ambient_pass: OnceLock::new(),
+        #[cfg(windows)]
+        ambient_sky: OnceLock::new(),
+        #[cfg(windows)]
+        skin_material: OnceLock::new(),
+        #[cfg(windows)]
+        raw_memory_stores: OnceLock::new(),
+        #[cfg(windows)]
+        heap_access: OnceLock::new(),
+        #[cfg(windows)]
+        indirect_write_bindings: OnceLock::new(),
+        #[cfg(windows)]
+        access_summary: OnceLock::new(),
+        #[cfg(windows)]
+        metal_compute_pso: OnceLock::new(),
+        #[cfg(windows)]
+        metal_ab_pair: OnceLock::new(),
+        bake_pixel: OnceLock::new(),
+        ray_resolve: OnceLock::new(),
+        heap_unexact_info: OnceLock::new(),
+        program: None,
+        stock: OnceLock::new(),
+    })
 }
 
 /// The archive key uses a fixed shader-stage order and the rasterizer state
@@ -470,9 +543,12 @@ fn graphics_pso_key_tagged(
 ) -> [u8; 32] {
     let mesh = shaders.iter().any(|s| s.stage == "mesh");
     let (shaders, input) = normalized_graphics_state(shaders, input);
+    // (`VICTORY_MSC_BOUNDS_SHADERS`: empty unless a program converts with the bounds check;
+    // indices in the normalized stage order, so warm and live orders key alike)
+    let bounds = crate::msc_bounds::key_tag(shaders.iter().map(|s| s.hash.as_str()));
     let tag = pso_hints::key_tag(hints);
     let cap = mesh_tg_cap::key_tag(mesh_tg_cap, mesh);
-    *blake3::hash(format!("{shaders:?} {input:?} {variant:?}{tag}{cap}").as_bytes()).as_bytes()
+    *blake3::hash(format!("{shaders:?} {input:?} {variant:?}{tag}{cap}{bounds}").as_bytes()).as_bytes()
 }
 
 #[cfg(any(windows, test))]
@@ -590,10 +666,14 @@ fn shader_keyed(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program
                     access_summary: OnceLock::new(),
                     #[cfg(windows)]
                     metal_compute_pso: OnceLock::new(),
+                    #[cfg(windows)]
+                    metal_ab_pair: OnceLock::new(),
                     #[cfg(any(windows, test))]
                     bake_pixel: OnceLock::new(),
                     #[cfg(any(windows, test))]
                     ray_resolve: OnceLock::new(),
+                    #[cfg(any(windows, test))]
+                    heap_unexact_info: OnceLock::new(),
                 })
             })
             .clone()
@@ -638,6 +718,8 @@ pub(crate) struct Translated {
     #[cfg(windows)]
     pub(crate) exact_image_refs: Option<Result<std::sync::Arc<crate::backend::metal_tbdr_exact_slots::ExactImageRefs>, crate::backend::metal_tbdr_exact_slots::UnresolvedWhy>>,
     pub(crate) root_layout: std::sync::OnceLock<Box<[crate::backend::metal_compute_encode_v3::RootSlot]>>,
+    /// Whether `VICTORY_MSC_BOUNDS_SHADERS` lists its program ([`crate::msc_bounds`]).
+    pub(crate) msc_bounds: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -739,6 +821,17 @@ impl Shader {
     #[cfg(windows)]
     pub(crate) fn translated_arc(&self) -> Option<Arc<Translated>> {
         self.translation().cloned()
+    }
+
+    /// The default form translated as if the translator switches of `set` had those values
+    /// (`victory_shader::emit::overrides`, this thread only; `VICTORY_AB`'s shader sides),
+    /// through the shader cache under keys of those values. Not kept here.
+    #[cfg(windows)]
+    pub(crate) fn translated_under(
+        &self,
+        set: &[(victory_shader::emit::overrides::Switch, Option<&str>)],
+    ) -> Result<Translated, String> {
+        victory_shader::emit::overrides::with_overrides(set, || translate_from(&self.container, &self.frontend, PixelVariant::default()))
     }
 
     /// `[vm-rt-ray-flags]`: the lift's report of the default form, from a
@@ -1106,6 +1199,7 @@ fn translate_with_host(
         #[cfg(windows)]
         exact_image_refs,
         root_layout: std::sync::OnceLock::new(),
+        msc_bounds: crate::msc_bounds::listed(&frontend.hash.to_hex()[..16]),
     })
 }
 

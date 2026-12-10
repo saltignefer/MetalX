@@ -19,7 +19,8 @@
 //! legacy write-only shortcut for `!all` regions without plain `ds_read*`
 //! (allowing unresolved writes, shared-base writes, and non-plain-read atomics).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::io::{Input, Io};
@@ -231,7 +232,7 @@ pub(super) fn meetings(
     cs: ComputeIo,
     all: &[bool],
 ) -> Option<Vec<(bool, bool)>> {
-    analyze(p, st, io, res, cs, all, &HashSet::new()).ok()
+    analyze(p, st, io, res, cs, all, &FxHashSet::default()).ok()
 }
 
 /// Computes per-block `(meet_before, meet_before_exit)` barrier placements for LDS regions in a
@@ -244,7 +245,7 @@ pub(super) fn analyze(
     res: &Resources,
     cs: ComputeIo,
     all: &[bool],
-    loop_atomics: &HashSet<usize>,
+    loop_atomics: &FxHashSet<usize>,
 ) -> Result<Vec<(bool, bool)>, Refusal> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -561,8 +562,8 @@ pub(super) fn loop_atomics_on() -> bool {
 
 /// Find atomic LDS accesses that can repeat before an explicit group barrier.
 /// A plain LDS access on any incoming path in that interval needs the usual ordering.
-pub(super) fn loop_atomic_blocks(p: &Program) -> HashSet<usize> {
-    let mut blocks = HashSet::new();
+pub(super) fn loop_atomic_blocks(p: &Program) -> FxHashSet<usize> {
+    let mut blocks = FxHashSet::default();
     let order = reverse_postorder(&p.blocks);
     let mut position = vec![usize::MAX; p.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
@@ -1077,7 +1078,7 @@ fn implied_atom(
     b: Bool,
     a: Atom,
     want: bool,
-    memo: &mut HashMap<Bool, bool>,
+    memo: &mut FxHashMap<Bool, bool>,
 ) -> bool {
     if b == Bool::FALSE {
         return true;
@@ -1491,16 +1492,16 @@ struct AddrCtx<'a> {
     cs: ComputeIo,
     idom: Vec<usize>,
     uniform_cfg: Vec<bool>,
-    def_inst: HashMap<Value, (usize, usize)>,
-    def_phi: HashMap<Value, (usize, usize)>,
-    waterfall_loads: HashSet<(usize, usize)>,
-    scalar: HashMap<(usize, usize), Address>,
+    def_inst: FxHashMap<Value, (usize, usize)>,
+    def_phi: FxHashMap<Value, (usize, usize)>,
+    waterfall_loads: FxHashSet<(usize, usize)>,
+    scalar: FxHashMap<(usize, usize), Address>,
     writes_memory: bool,
-    reg_inputs: HashMap<Value, InputKind>,
+    reg_inputs: FxHashMap<Value, InputKind>,
     /// Per-SSA-value memo table for `eval_val`, keeping shared DAGs (`x = x + x`) linear.
-    eval_memo: std::cell::RefCell<HashMap<Value, Option<SymVal>>>,
+    eval_memo: std::cell::RefCell<FxHashMap<Value, Option<SymVal>>>,
     /// Per-SSA-value memo table for exact per-thread concrete `tid` evaluation (`len == group`).
-    tid_memo: std::cell::RefCell<HashMap<Value, Option<Vec<u32>>>>,
+    tid_memo: std::cell::RefCell<FxHashMap<Value, Option<Vec<u32>>>>,
 }
 
 impl<'a> AddrCtx<'a> {
@@ -1520,8 +1521,8 @@ impl<'a> AddrCtx<'a> {
         }
         let idom = idoms(&p.blocks, &order, &rpo_index);
 
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
+        let mut def_inst = FxHashMap::default();
+        let mut def_phi = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (pi, phi) in block.phis.iter().enumerate() {
                 def_phi.insert(phi.value, (b, pi));
@@ -1545,9 +1546,9 @@ impl<'a> AddrCtx<'a> {
             }
         });
 
-        let io_map: HashMap<Value, Input> = io.inputs.iter().copied().collect();
+        let io_map: FxHashMap<Value, Input> = io.inputs.iter().copied().collect();
         let user_sgprs = cs.user_sgprs();
-        let mut reg_inputs = HashMap::new();
+        let mut reg_inputs = FxHashMap::default();
         for &(reg, val) in &p.inputs {
             let kind = match io_map.get(&val).copied() {
                 Some(Input::ThreadIdInGroup(c)) if c < 3 => InputKind::Tid(usize::from(c)),
@@ -1561,8 +1562,8 @@ impl<'a> AddrCtx<'a> {
             reg_inputs.insert(val, kind);
         }
 
-        let waterfall_loads: HashSet<(usize, usize)> = res.waterfall.loads.iter().copied().collect();
-        let scalar: HashMap<(usize, usize), Address> = res.scalar.iter().copied().collect();
+        let waterfall_loads: FxHashSet<(usize, usize)> = res.waterfall.loads.iter().copied().collect();
+        let scalar: FxHashMap<(usize, usize), Address> = res.scalar.iter().copied().collect();
         let uniform_cfg = compute_uniform_cfg(
             p,
             st,
@@ -1587,8 +1588,8 @@ impl<'a> AddrCtx<'a> {
             scalar,
             writes_memory,
             reg_inputs,
-            eval_memo: std::cell::RefCell::new(HashMap::new()),
-            tid_memo: std::cell::RefCell::new(HashMap::new()),
+            eval_memo: std::cell::RefCell::new(FxHashMap::default()),
+            tid_memo: std::cell::RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -1628,7 +1629,7 @@ impl<'a> AddrCtx<'a> {
         let Fields::Ds { addr: Some(op), .. } = &inst.fields else {
             return None;
         };
-        let mut visiting = HashSet::new();
+        let mut visiting = FxHashSet::default();
         let vals = self.eval_tid_operand(inst, op, use_block, group, &mut visiting)?;
         let mut out = Vec::with_capacity(vals.len());
         for v in vals {
@@ -1662,9 +1663,9 @@ impl<'a> AddrCtx<'a> {
             }
             for atom in self.st.bools.support(cond) {
                 let Atom::Lane(w) = atom else { continue };
-                let want = if implied_atom(&self.st.bools, cond, atom, true, &mut HashMap::new()) {
+                let want = if implied_atom(&self.st.bools, cond, atom, true, &mut FxHashMap::default()) {
                     true
-                } else if implied_atom(&self.st.bools, cond, atom, false, &mut HashMap::new()) {
+                } else if implied_atom(&self.st.bools, cond, atom, false, &mut FxHashMap::default()) {
                     false
                 } else {
                     continue;
@@ -1703,8 +1704,8 @@ impl<'a> AddrCtx<'a> {
                     _ => continue,
                 };
                 // Case A: exact pure-`tid` evaluation of both operands.
-                let mut v0 = HashSet::new();
-                let mut v1 = HashSet::new();
+                let mut v0 = FxHashSet::default();
+                let mut v1 = FxHashSet::default();
                 if let (Some(a_vals), Some(b_vals)) = (
                     self.eval_tid_operand(cmp_inst, &valu.src[0], def_b, group, &mut v0),
                     self.eval_tid_operand(cmp_inst, &valu.src[1], def_b, group, &mut v1),
@@ -1723,8 +1724,8 @@ impl<'a> AddrCtx<'a> {
                 }
                 let mut hit0 = false;
                 let mut hit1 = false;
-                let s0 = self.eval_operand(cmp_inst, &valu.src[0], def_b, &mut HashSet::new(), &mut hit0);
-                let s1 = self.eval_operand(cmp_inst, &valu.src[1], def_b, &mut HashSet::new(), &mut hit1);
+                let s0 = self.eval_operand(cmp_inst, &valu.src[0], def_b, &mut FxHashSet::default(), &mut hit0);
+                let s1 = self.eval_operand(cmp_inst, &valu.src[1], def_b, &mut FxHashSet::default(), &mut hit1);
                 let (Some(s0), Some(s1)) = (s0, s1) else {
                     continue;
                 };
@@ -1758,7 +1759,7 @@ impl<'a> AddrCtx<'a> {
                     _ => None,
                 };
                 if let Some((rhs_uniforms, rhs_off)) = rhs {
-                    let mut uniq: HashSet<u32> = HashSet::with_capacity(group as usize);
+                    let mut uniq: FxHashSet<u32> = FxHashSet::with_capacity_and_hasher(group as usize, Default::default());
                     if tid_vals.iter().all(|&x| uniq.insert(x)) {
                         let base_tid_vals: Vec<u32> = tid_vals
                             .iter()
@@ -1786,7 +1787,7 @@ impl<'a> AddrCtx<'a> {
         op: &Operand,
         use_block: usize,
         group: u64,
-        visiting: &mut HashSet<Value>,
+        visiting: &mut FxHashSet<Value>,
     ) -> Option<Vec<u32>> {
         match *op {
             Operand::Const(c) => inline(c).map(|k| vec![k; group as usize]),
@@ -1809,7 +1810,7 @@ impl<'a> AddrCtx<'a> {
         v: Value,
         use_block: usize,
         group: u64,
-        visiting: &mut HashSet<Value>,
+        visiting: &mut FxHashSet<Value>,
     ) -> Option<Vec<u32>> {
         if let Some(&kind) = self.reg_inputs.get(&v) {
             return match kind {
@@ -1855,7 +1856,7 @@ impl<'a> AddrCtx<'a> {
         def_b: usize,
         val: Value,
         group: u64,
-        visiting: &mut HashSet<Value>,
+        visiting: &mut FxHashSet<Value>,
     ) -> Option<Vec<u32>> {
         let name = inst.name();
         match &inst.fields {
@@ -2141,7 +2142,7 @@ impl<'a> AddrCtx<'a> {
         let Fields::Ds { addr: Some(op), .. } = &inst.fields else {
             return None;
         };
-        let mut visiting = HashSet::new();
+        let mut visiting = FxHashSet::default();
         let mut hit_cycle = false;
         let sym = self.eval_operand(inst, op, use_block, &mut visiting, &mut hit_cycle)?;
         match sym {
@@ -2191,7 +2192,7 @@ impl<'a> AddrCtx<'a> {
             let Some(rv) = inst.read(Reg::V(reg + k)) else {
                 return false;
             };
-            let mut visiting = HashSet::new();
+            let mut visiting = FxHashSet::default();
             let mut hit_cycle = false;
             if let Some(sym) = self.eval_val(rv, use_block, &mut visiting, &mut hit_cycle) {
                 match sym {
@@ -2202,7 +2203,7 @@ impl<'a> AddrCtx<'a> {
                     _ => {}
                 }
             }
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             is_group_uniform_val(
                 self.p,
                 self.st,
@@ -2225,7 +2226,7 @@ impl<'a> AddrCtx<'a> {
         inst: &Inst,
         op: &Operand,
         use_block: usize,
-        visiting: &mut HashSet<Value>,
+        visiting: &mut FxHashSet<Value>,
         hit_cycle: &mut bool,
     ) -> Option<SymVal> {
         match *op {
@@ -2248,7 +2249,7 @@ impl<'a> AddrCtx<'a> {
         &self,
         v: Value,
         use_block: usize,
-        visiting: &mut HashSet<Value>,
+        visiting: &mut FxHashSet<Value>,
         hit_cycle: &mut bool,
     ) -> Option<SymVal> {
         if let Some(&kind) = self.reg_inputs.get(&v) {
@@ -2271,7 +2272,7 @@ impl<'a> AddrCtx<'a> {
                 self.eval_memo.borrow_mut().insert(v, None);
                 return None;
             }
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             let uniform_ok = phi.args.iter().all(|&a| {
                 is_group_uniform_val(
                     self.p,
@@ -2318,7 +2319,7 @@ impl<'a> AddrCtx<'a> {
         let res = if folded.is_some() {
             folded
         } else if self.uniform_block(def_b) {
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             if is_group_uniform_val(
                 self.p,
                 self.st,
@@ -2382,7 +2383,7 @@ impl<'a> AddrCtx<'a> {
         inst: &Inst,
         def_b: usize,
         val: Value,
-        visiting: &mut HashSet<Value>,
+        visiting: &mut FxHashSet<Value>,
         hit_cycle: &mut bool,
     ) -> Option<SymVal> {
         let name = inst.name();
@@ -2779,10 +2780,10 @@ fn compute_uniform_cfg(
     p: &Program,
     st: &Structured,
     all: &[bool],
-    def_inst: &HashMap<Value, (usize, usize)>,
-    reg_inputs: &HashMap<Value, InputKind>,
-    waterfall_loads: &HashSet<(usize, usize)>,
-    scalar: &HashMap<(usize, usize), Address>,
+    def_inst: &FxHashMap<Value, (usize, usize)>,
+    reg_inputs: &FxHashMap<Value, InputKind>,
+    waterfall_loads: &FxHashSet<(usize, usize)>,
+    scalar: &FxHashMap<(usize, usize), Address>,
     writes_memory: bool,
 ) -> Vec<bool> {
     let n = p.blocks.len();
@@ -2854,10 +2855,10 @@ fn is_uniform_branch(
     p: &Program,
     st: &Structured,
     all: &[bool],
-    def_inst: &HashMap<Value, (usize, usize)>,
-    reg_inputs: &HashMap<Value, InputKind>,
-    waterfall_loads: &HashSet<(usize, usize)>,
-    scalar: &HashMap<(usize, usize), Address>,
+    def_inst: &FxHashMap<Value, (usize, usize)>,
+    reg_inputs: &FxHashMap<Value, InputKind>,
+    waterfall_loads: &FxHashSet<(usize, usize)>,
+    scalar: &FxHashMap<(usize, usize), Address>,
     writes_memory: bool,
     block: &Block,
 ) -> bool {
@@ -2871,8 +2872,8 @@ fn is_uniform_branch(
         return false;
     };
     let all_true = vec![true; p.blocks.len()];
-    let def_phi = HashMap::new();
-    let mut seen = HashSet::new();
+    let def_phi = FxHashMap::default();
+    let mut seen = FxHashSet::default();
     is_group_uniform_val(
         p,
         st,
@@ -2895,14 +2896,14 @@ fn is_group_uniform_val(
     st: &Structured,
     all: &[bool],
     uniform_cfg: &[bool],
-    def_inst: &HashMap<Value, (usize, usize)>,
-    def_phi: &HashMap<Value, (usize, usize)>,
-    waterfall_loads: &HashSet<(usize, usize)>,
-    scalar: &HashMap<(usize, usize), Address>,
+    def_inst: &FxHashMap<Value, (usize, usize)>,
+    def_phi: &FxHashMap<Value, (usize, usize)>,
+    waterfall_loads: &FxHashSet<(usize, usize)>,
+    scalar: &FxHashMap<(usize, usize), Address>,
     writes_memory: bool,
-    reg_inputs: &HashMap<Value, InputKind>,
+    reg_inputs: &FxHashMap<Value, InputKind>,
     v: Value,
-    seen: &mut HashSet<Value>,
+    seen: &mut FxHashSet<Value>,
 ) -> bool {
     if let Some(&kind) = reg_inputs.get(&v) {
         return kind == InputKind::GroupUniform;
@@ -2944,7 +2945,7 @@ fn is_group_uniform_val(
     }
     let inst = &p.blocks[b].insts[i];
     let name = inst.name();
-    let check_op = |op: &Operand, seen: &mut HashSet<Value>| -> bool {
+    let check_op = |op: &Operand, seen: &mut FxHashSet<Value>| -> bool {
         match *op {
             Operand::Const(c) => inline(c).is_some(),
             Operand::Literal(_) => true,
@@ -3305,7 +3306,7 @@ mod tests {
         let StageIo::Cs(cs) = native.io else {
             unreachable!();
         };
-        super::analyze(&p, &st, &io, &res, cs, &all, &std::collections::HashSet::new())
+        super::analyze(&p, &st, &io, &res, cs, &all, &crate::fxhash::FxHashSet::default())
     }
 
     fn with_write_only_ok<T>(host_wave: u32, enabled: bool, f: impl FnOnce() -> T) -> T {

@@ -39,7 +39,7 @@
 //! skips left out, the branches around it taken wave-wide), where the halves do exchange.
 //! `VICTORY_WAVE_OWN_BITS=0` turns this off.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::wave::{self, Op, Shape};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -63,10 +63,10 @@ const MASK: Why = "a wave OR over a mask a running lane may be outside";
 #[derive(Debug, Default)]
 pub(super) struct OwnBits {
     /// Wave ORs (the values their sections leave) a host wave may take over its own lanes.
-    pub totals: HashSet<Value>,
+    pub totals: FxHashSet<Value>,
     /// VGPR values of those loops that every lane of a host wave holds alike (the bits still
     /// to visit): a first-lane read of one is the lane's own value.
-    pub alike: HashSet<Value>,
+    pub alike: FxHashSet<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,13 +85,13 @@ enum Arg {
 struct Ctx<'a> {
     p: &'a Program,
     st: &'a Structured,
-    users: HashMap<Value, Vec<User>>,
+    users: FxHashMap<Value, Vec<User>>,
     /// The instruction writing each value.
-    def: HashMap<Value, (usize, usize)>,
+    def: FxHashMap<Value, (usize, usize)>,
     /// Values an instruction reads, directly or through joins.
-    live: HashSet<Value>,
+    live: FxHashSet<Value>,
     idom: Vec<usize>,
-    sections: Vec<HashMap<usize, wave::Section>>,
+    sections: Vec<FxHashMap<usize, wave::Section>>,
 }
 
 /// The values instruction `i` of block `b` uses: what its operands read, without EXEC (lane
@@ -220,9 +220,9 @@ fn effect(inst: &Inst) -> bool {
 
 impl Ctx<'_> {
     fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
-        let mut users: HashMap<Value, Vec<User>> = HashMap::new();
-        let mut def = HashMap::new();
-        let mut live: HashSet<Value> = HashSet::new();
+        let mut users: FxHashMap<Value, Vec<User>> = FxHashMap::default();
+        let mut def = FxHashMap::default();
+        let mut live: FxHashSet<Value> = FxHashSet::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
                 for &a in &phi.args {
@@ -350,7 +350,7 @@ impl Ctx<'_> {
     }
 
     /// Whether `b` holds only in lanes where `a` does.
-    fn implied(&self, b: Bool, a: Atom, memo: &mut HashMap<Bool, bool>) -> bool {
+    fn implied(&self, b: Bool, a: Atom, memo: &mut FxHashMap<Bool, bool>) -> bool {
         if b == Bool::FALSE {
             return true;
         }
@@ -399,7 +399,7 @@ impl Ctx<'_> {
         }
         // `overwritten[v]` holds guards `G` such that every lane where ANY `g in G` is true has
         // already overwritten `w` along every tainted path reaching `v`.
-        let mut overwritten: HashMap<Value, Vec<Bool>> = HashMap::from([(w, Vec::new())]);
+        let mut overwritten: FxHashMap<Value, Vec<Bool>> = FxHashMap::from_iter([(w, Vec::new())]);
         let mut work: Vec<Value> = vec![w];
         let mut steps = 0usize;
         let limit = 64 * (p.blocks.len() + 16);
@@ -528,8 +528,8 @@ impl Ctx<'_> {
             return Err((here, MASK));
         }
         // ---- the bits still to visit, and the loop's own steps ----
-        let mut rem: HashSet<Value> = HashSet::from([t]);
-        let mut pattern: HashSet<(usize, usize)> = HashSet::new();
+        let mut rem: FxHashSet<Value> = FxHashSet::from_iter([t]);
+        let mut pattern: FxHashSet<(usize, usize)> = FxHashSet::default();
         let mut alike: Vec<Value> = Vec::new();
         // an unguarded copy
         let copy = |u: (usize, usize)| -> Option<Value> {
@@ -714,7 +714,7 @@ impl Ctx<'_> {
             }
         }
         // the loop goes on while bits remain and is left when none does
-        let mut leaves: HashSet<usize> = HashSet::new();
+        let mut leaves: FxHashSet<usize> = FxHashSet::default();
         for &(scc, set_while_more) in &more {
             if !self.joins(scc).is_empty() {
                 return Err((head, USED));
@@ -837,7 +837,7 @@ impl Ctx<'_> {
         if tests.is_empty() {
             return Err((head, TEST));
         }
-        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::new(); tests.len()];
+        let mut memo: Vec<FxHashMap<Bool, bool>> = vec![FxHashMap::default(); tests.len()];
         // what a lane only reaches with its own bit set, in the round of that test
         let mut body_block = vec![false; n];
         for b in (0..n).filter(|&b| lp[b]) {
@@ -845,7 +845,7 @@ impl Ctx<'_> {
                 b != tb && self.dominates(tb, b) && self.implied(st.reach[b], a, &mut memo[j])
             });
         }
-        let body_inst = |b: usize, i: usize, memo: &mut Vec<HashMap<Bool, bool>>| {
+        let body_inst = |b: usize, i: usize, memo: &mut Vec<FxHashMap<Bool, bool>>| {
             body_block[b]
                 || lp[b]
                     && st.guards[b][i].is_some_and(|g| {
@@ -915,7 +915,7 @@ impl Ctx<'_> {
             }
         }
         // ---- no mask that depends on the test outlives its round ----
-        let mut dep: HashSet<Atom> = tests.iter().map(|t| t.0).collect();
+        let mut dep: FxHashSet<Atom> = tests.iter().map(|t| t.0).collect();
         let mut changed = true;
         while changed {
             changed = false;
@@ -928,7 +928,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let mut seen: HashMap<Bool, bool> = HashMap::new();
+        let mut seen: FxHashMap<Bool, bool> = FxHashMap::default();
         let mut tainted = |b: Bool| -> bool {
             *seen
                 .entry(b)
@@ -1087,7 +1087,7 @@ mod tests {
             .rfind(|i| i.name() == "v_readlane_b32")
             .and_then(|i| i.write(Reg::S(7)))
             .unwrap();
-        assert_eq!(own.totals, HashSet::from([total]));
+        assert_eq!(own.totals, FxHashSet::from_iter([total]));
         let first = insts().find(|i| i.name() == "v_readfirstlane_b32").unwrap();
         assert!(own.alike.contains(&first.read(Reg::V(3)).unwrap()));
     }

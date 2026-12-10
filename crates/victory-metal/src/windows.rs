@@ -1054,6 +1054,15 @@ impl CommandBuffer {
         self.object.handle()
     }
 
+    /// `GPUStartTime` and `GPUEndTime` in ns of `CLOCK_UPTIME_RAW` after GPU completion.
+    pub fn gpu_time_ns(&self) -> Option<(u64, u64)> {
+        let handle = self.raw_handle();
+        // SAFETY: `handle` is a valid completed `MTLCommandBuffer`.
+        let start = unsafe { sys::MTLCommandBuffer_property(handle, sys::WMTCommandBufferProperty::WMTCommandBufferPropertyGPUStartTime) };
+        let end = unsafe { sys::MTLCommandBuffer_property(handle, sys::WMTCommandBufferProperty::WMTCommandBufferPropertyGPUEndTime) };
+        (start != 0 && end > start).then_some((start, end))
+    }
+
     pub fn set_label(&self, label: &str) {
         if !native_sync_pools() {
             let _pool = Pool::new();

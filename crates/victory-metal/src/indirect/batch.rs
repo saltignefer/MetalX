@@ -325,7 +325,7 @@ mod tests {
         let word = |n: usize| u32::from_le_bytes(options[n * 4..n * 4 + 4].try_into().unwrap());
         let (kind, words, stride, max_count, has_count, index_capacity, object_stride) =
             (word(0), word(1), word(2), word(3), word(4), word(5), word(6));
-        let (max_axis, max_groups, wide_x) = (word(13), word(14), word(15));
+        let (max_axis, max_groups, wide_x, count_work) = (word(13), word(14), word(15), word(16));
         if id >= max_count {
             return None;
         }
@@ -334,6 +334,10 @@ mod tests {
         if id < live {
             for i in 0..words as usize {
                 out[i] = src[(id * stride) as usize + i];
+            }
+            if kind == 3 && count_work & 16 != 0 && out[0] > 0 && (out[1] == 0 || out[2] == 0) {
+                out[1] = out[1].max(1);
+                out[2] = out[2].max(1);
             }
             if max_groups != 0 {
                 let original = [out[0], out[1], out[2]];
@@ -370,6 +374,12 @@ mod tests {
         if kind == 1 || kind >= 5 {
             let first = out[2];
             out[0] = if first < index_capacity { out[0].min(index_capacity - first) } else { 0 };
+        }
+        if object_stride == 0 && kind != 2 && kind != 3 && id < live
+            && (out[1] > 1 << 20 || u64::from(out[0]) * u64::from(out[1]) > 1 << 26)
+        {
+            out[0] = 0;
+            out[1] = 0;
         }
         if object_stride != 0 {
             let n = (out[0] / 3) * 3;

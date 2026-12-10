@@ -34,7 +34,7 @@
 //! ([`Module::max_live`]) drops and the sum of the blocks' peaks drops. It runs before [`SINK_D`](super::SINK_D),
 //! whose reads can then follow their readers down.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::census::Pressure;
 use super::super::{Const, Module, Op, Term, V, for_each_operand};
@@ -158,7 +158,7 @@ impl Module {
         let regs_before = before.max.div_ceil(2);
         let sum_before: u64 = before.peak.iter().map(|&p| u64::from(p)).sum();
         let saved = self.blocks.clone();
-        let mut moved = HashSet::new();
+        let mut moved = FxHashSet::default();
         for round in 0..ROUNDS {
             crate::budget::check();
             let round_pressure;
@@ -402,9 +402,9 @@ impl Module {
 
     /// Whether every read in the blocks reached from the entry of a `moved` value, or by a
     /// `moved` instruction, comes after the value's definition on every path to it.
-    fn shrink_sound(&self, moved: &HashSet<u32>) -> bool {
+    fn shrink_sound(&self, moved: &FxHashSet<u32>) -> bool {
         let tree = self.dominator_tree();
-        let mut at = HashMap::new();
+        let mut at = FxHashMap::default();
         for &b in &tree.order {
             for &i in &self.blocks[b].phis {
                 at.insert(i, (b, 0));
@@ -491,7 +491,7 @@ impl Module {
         }
         let effects = self.effects();
         let saved = self.blocks.clone();
-        let mut all_moved = HashSet::new();
+        let mut all_moved = FxHashSet::default();
 
         // Phase 1: Cross-block exclusive pure expression-tree sinking (same soundness rules as
         // `SPILL_SHRINK`: strictly pure ops only, common dominator of all readers, never into a
@@ -665,7 +665,7 @@ impl Module {
         &mut self,
         initial: &Pressure,
         effects: &[Effect],
-        all_moved: &mut HashSet<u32>,
+        all_moved: &mut FxHashSet<u32>,
     ) {
         for round in 0..4usize {
             crate::budget::check();
@@ -730,7 +730,7 @@ impl Module {
                 }
                 // Build exclusive pure tree in `from` rooted at `root`.
                 let mut tree = vec![root];
-                let mut tree_set = HashSet::new();
+                let mut tree_set = FxHashSet::default();
                 tree_set.insert(root);
                 let mut idx = 0;
                 while idx < tree.len() && tree.len() < PS_OPT_MAX_TREE {
@@ -769,7 +769,7 @@ impl Module {
                     .unwrap_or(self.blocks[to].body.len());
                 // Check register pressure delta: added external operands <= halves(root).
                 let freed = self.halves(self.insts[root as usize].ty);
-                let mut ext_seen = HashSet::new();
+                let mut ext_seen = FxHashSet::default();
                 let mut added = 0u32;
                 for &g in &tree {
                     for_each_operand(&self.insts[g as usize].op, |v| {
@@ -829,7 +829,7 @@ impl Module {
         b: usize,
         pressure: &Pressure,
         effects: &[Effect],
-        all_moved: &mut HashSet<u32>,
+        all_moved: &mut FxHashSet<u32>,
     ) {
         let n = self.blocks[b].body.len();
         if n < 3 {
@@ -851,10 +851,10 @@ impl Module {
             Read,
             Fence,
         }
-        let mut kind_of: HashMap<u32, Kind> = HashMap::with_capacity(n);
-        let mut op_regs_of: HashMap<u32, Vec<u32>> = HashMap::with_capacity(n);
-        let mut halves_of: HashMap<u32, u32> = HashMap::with_capacity(n * 2);
-        let mut users_of: HashMap<u32, Vec<u32>> = HashMap::with_capacity(n * 2);
+        let mut kind_of: FxHashMap<u32, Kind> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut op_regs_of: FxHashMap<u32, Vec<u32>> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut halves_of: FxHashMap<u32, u32> = FxHashMap::with_capacity_and_hasher(n * 2, Default::default());
+        let mut users_of: FxHashMap<u32, Vec<u32>> = FxHashMap::with_capacity_and_hasher(n * 2, Default::default());
 
         for &inst in &orig_body {
             crate::budget::tick();
@@ -886,8 +886,8 @@ impl Module {
 
         // Exact backward liveness profile of `seq`: returns `(peak_halves, k_peak, live_at_peak)`.
         // `live_at_peak` is the set of values live immediately BEFORE instruction `k_peak`.
-        let profile = |seq: &[u32]| -> (u32, usize, HashSet<u32>) {
-            let mut live: HashSet<u32> = HashSet::with_capacity(64);
+        let profile = |seq: &[u32]| -> (u32, usize, FxHashSet<u32>) {
+            let mut live: FxHashSet<u32> = FxHashSet::with_capacity_and_hasher(64, Default::default());
             let mut cur: u32 = 0;
             for &id in seq {
                 if is_live_out(id) && live.insert(id) {
@@ -953,7 +953,7 @@ impl Module {
             if k_peak == 0 || k_peak >= body.len() {
                 break;
             }
-            let mut pos_of: HashMap<u32, usize> = HashMap::with_capacity(body.len());
+            let mut pos_of: FxHashMap<u32, usize> = FxHashMap::with_capacity_and_hasher(body.len(), Default::default());
             for (k, &id) in body.iter().enumerate() {
                 pos_of.insert(id, k);
             }
@@ -1037,7 +1037,7 @@ impl Module {
                 }
                 comp_pos.sort_unstable();
                 let cluster: Vec<u32> = comp_pos.iter().map(|&p| body[p]).collect();
-                let cset: HashSet<u32> = cluster.iter().copied().collect();
+                let cset: FxHashSet<u32> = cluster.iter().copied().collect();
                 let freed: i32 = cluster
                     .iter()
                     .filter(|g| live_at_peak.contains(g))
@@ -1046,7 +1046,7 @@ impl Module {
                 if freed == 0 {
                     continue;
                 }
-                let mut ext_seen = HashSet::new();
+                let mut ext_seen = FxHashSet::default();
                 let mut added: i32 = 0;
                 for &g in &cluster {
                     for &q in &op_regs_of[&g] {
@@ -1124,7 +1124,7 @@ impl Module {
                     continue;
                 }
                 let mut cluster = Vec::new();
-                let mut cset = HashSet::new();
+                let mut cset = FxHashSet::default();
                 if rkind == Kind::Read {
                     // Bundle a read (`cbufferLoadLegacy`, `sample`, `sampleLevel`, `textureLoad`,
                     // etc.) together with ALL its in-block `Op::Extract`s (and check that at
@@ -1256,7 +1256,7 @@ impl Module {
                     .filter(|g| live_at_peak.contains(g))
                     .map(|g| halves_of[g] as i32)
                     .sum();
-                let mut ext_seen = HashSet::new();
+                let mut ext_seen = FxHashSet::default();
                 let mut added: i32 = 0;
                 for &g in &cluster {
                     for &q in &op_regs_of[&g] {
@@ -1354,7 +1354,7 @@ impl Module {
 
             match best_move {
                 Some(Move::Sink { cluster, target, .. }) => {
-                    let cset: HashSet<u32> = cluster.iter().copied().collect();
+                    let cset: FxHashSet<u32> = cluster.iter().copied().collect();
                     let min_pos = pos_of[&cluster[0]];
                     let mut kept = Vec::with_capacity(target - min_pos - cluster.len());
                     for &id in &body[min_pos..target] {
@@ -1402,7 +1402,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::fxhash::FxHashMap;
 
     use super::super::super::{Attr, Bin, Module, Op, Term, Ty, V, for_each_operand, pred};
     use super::super::{ALL, DEAD, DEFAULT, MODULE, SPILL_SHRINK, dominates};
@@ -1527,7 +1527,7 @@ mod tests {
     /// Every value read is defined where every path to the read has run its definition.
     fn assert_dominance(m: &Module) {
         let tree = m.dominator_tree();
-        let mut at = HashMap::new();
+        let mut at = FxHashMap::default();
         for &b in &tree.order {
             for &i in &m.blocks[b].phis {
                 at.insert(i, (b, 0));

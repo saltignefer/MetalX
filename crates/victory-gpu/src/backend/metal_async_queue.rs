@@ -125,6 +125,17 @@ pub(crate) enum AsyncQueueMode {
     On,
 }
 
+/// Whether an unset (or empty) switch of the Series S async pair
+/// (`VICTORY_METAL_ASYNC_COMPUTE_QUEUE`, `VICTORY_METAL_ASYNC_CB_KEEP`) is on
+/// by default: on Series S (`VICTORY_CONSOLE=series-s`) without native ray
+/// tracing (`VICTORY_RT=native`, armed), the pair measured there. Series X,
+/// and Series S with native ray tracing, keep it off until measured. An
+/// explicit value, `0` included, is taken as given.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn series_default(value: Option<&OsStr>, console: crate::console::Console, rt: crate::rt::Mode) -> bool {
+    value.is_none_or(OsStr::is_empty) && console == crate::console::Console::SeriesS && rt != crate::rt::Mode::Native
+}
+
 impl AsyncQueueMode {
     /// Strict backward-compatible parser: only exact `"1"` enables `On`, exact
     /// `"shadow"` enables `Shadow`, and anything else stays `Off`.
@@ -775,11 +786,18 @@ mod metal {
         strict_one(std::env::var_os(name).as_deref())
     }
 
-    /// `VICTORY_METAL_ASYNC_COMPUTE_QUEUE=0|shadow|1`.
+    /// `VICTORY_METAL_ASYNC_COMPUTE_QUEUE=0|shadow|1`; unset is `1` on Series S
+    /// without `VICTORY_RT=native` ([`super::series_default`]).
     pub(crate) fn mode() -> super::AsyncQueueMode {
         static MODE: OnceLock<super::AsyncQueueMode> = OnceLock::new();
         *MODE.get_or_init(|| {
-            super::AsyncQueueMode::parse(std::env::var_os("VICTORY_METAL_ASYNC_COMPUTE_QUEUE").as_deref())
+            let raw = std::env::var_os("VICTORY_METAL_ASYNC_COMPUTE_QUEUE");
+            if super::series_default(raw.as_deref(), crate::console::current(), crate::rt::mode()) {
+                tracing::info!("VICTORY_METAL_ASYNC_COMPUTE_QUEUE unset: on (the Series S default without VICTORY_RT=native)");
+                super::AsyncQueueMode::On
+            } else {
+                super::AsyncQueueMode::parse(raw.as_deref())
+            }
         })
     }
 
@@ -981,18 +999,29 @@ mod metal {
     /// (both lanes' order events, the upload event); otherwise every queue
     /// stays on the primary queue.
     pub(crate) fn init_queue(device: &Device, renders: bool) {
+        use super::super::metal_fgraph_probe as fgraph_probe;
         match mode() {
             super::AsyncQueueMode::Off => {
                 if aggressive_requested() {
                     tracing::warn!("VICTORY_METAL_ASYNC_COMPUTE_AGGRESSIVE=1 ignored: VICTORY_METAL_ASYNC_COMPUTE_QUEUE is not 1");
                 }
+                if fgraph_probe::requested() {
+                    init_probe_queue(device, renders);
+                }
                 return;
             }
             super::AsyncQueueMode::Shadow => {
                 tracing::info!("VICTORY_METAL_ASYNC_COMPUTE_QUEUE=shadow: serial GPU execution with W12-312 dependency-DAG hazard oracle active");
+                if fgraph_probe::requested() {
+                    tracing::warn!("VICTORY_METAL_FGRAPH_PROBE ignored: VICTORY_METAL_ASYNC_COMPUTE_QUEUE is set");
+                }
                 return;
             }
-            super::AsyncQueueMode::On => {}
+            super::AsyncQueueMode::On => {
+                if fgraph_probe::requested() {
+                    tracing::warn!("VICTORY_METAL_FGRAPH_PROBE ignored: VICTORY_METAL_ASYNC_COMPUTE_QUEUE is set");
+                }
+            }
         }
         if !renders {
             tracing::warn!("VICTORY_METAL_ASYNC_COMPUTE_QUEUE=1 ignored: Metal does not render natively");
@@ -1027,6 +1056,45 @@ mod metal {
         AGGRESSIVE.store(aggressive, Ordering::Relaxed);
         ACTIVE.store(true, Ordering::Release);
         tracing::info!(telemetry = telemetry(), aggressive, "Metal async compute queue on: title compute queues encode on a second MTLCommandQueue");
+    }
+
+    /// `VICTORY_METAL_FGRAPH_PROBE` with the lanes off: the second queue
+    /// exists (its residency sets mirror the primary queue's,
+    /// [`add_residency_set`]) and the lanes stay off ([`active`] is false):
+    /// only the probe's side buffers use it.
+    fn init_probe_queue(device: &Device, renders: bool) {
+        use super::super::metal_fgraph_probe as fgraph_probe;
+        if !renders {
+            tracing::warn!("VICTORY_METAL_FGRAPH_PROBE ignored: Metal does not render natively");
+            return;
+        }
+        if !super::super::metal_render::init_probe_order(device) {
+            tracing::error!("VICTORY_METAL_FGRAPH_PROBE ignored: no order event for its side buffers");
+            return;
+        }
+        let event = match Event::new(device) {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::error!(%error, "VICTORY_METAL_FGRAPH_PROBE ignored: no join event");
+                return;
+            }
+        };
+        let queue = match device.new_queue(64) {
+            Ok(queue) => queue,
+            Err(error) => {
+                tracing::error!(%error, "VICTORY_METAL_FGRAPH_PROBE ignored: no second queue");
+                return;
+            }
+        };
+        if QUEUE.set(queue).is_err() {
+            return;
+        }
+        fgraph_probe::activate(event);
+    }
+
+    /// The second queue, when it exists (the lanes or the frame graph probe).
+    pub(crate) fn second_queue() -> Option<&'static Queue> {
+        QUEUE.get()
     }
 
     /// Every residency set the primary queue has, the compute lane has too.
@@ -1221,6 +1289,37 @@ mod metal {
         true
     }
 
+    thread_local! {
+        /// `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE`: the commit order a
+        /// lent compute buffer's close took ([`hold_order_for_upload_close`]),
+        /// for that buffer's commit on this thread ([`order_commit`]).
+        static HELD_ORDER: std::cell::RefCell<CommitOrder> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE`, before a lent compute
+    /// buffer commits for an upload: takes the commit order and keeps it for
+    /// that commit unless an upload committed after the buffer began still
+    /// runs ([`order_commit`]'s own test). Uploads commit only under the
+    /// order, so none can fall behind the buffer before its commit, and the
+    /// commit never waits on the CPU (it runs under the heaps lock).
+    /// `false`: the order is not held; the buffer stays open.
+    pub(crate) fn hold_order_for_upload_close() -> bool {
+        let Some(order) = order_side_buffer() else { return false };
+        let behind = UPLOADS.get().is_some_and(|uploads| {
+            let waited = uploads.waited.load(Ordering::Relaxed);
+            uploads.state.lock().unwrap_or_else(|e| e.into_inner()).seqs.behind(waited).is_some()
+        });
+        if behind { return false; }
+        HELD_ORDER.with_borrow_mut(|held| *held = Some(order));
+        true
+    }
+
+    /// Drops an order [`hold_order_for_upload_close`] kept that no commit
+    /// took (a commit refused before `order_commit`, at a shutdown).
+    pub(crate) fn release_held_order() {
+        drop(HELD_ORDER.with_borrow_mut(Option::take));
+    }
+
     fn uploads_behind(lane: Lane) -> bool {
         lane == Lane::Compute && UPLOADS.get().is_some_and(|uploads| {
             uploads.committed.load(Ordering::Acquire) > uploads.waited.load(Ordering::Relaxed)
@@ -1289,6 +1388,9 @@ mod metal {
     /// a wait encoded now would not hold the passes already encoded.
     pub(crate) fn order_commit(lane: Lane) -> CommitOrder {
         if lane != Lane::Compute { return None; }
+        if let Some(order) = HELD_ORDER.with_borrow_mut(Option::take) {
+            return Some(order);
+        }
         loop {
             let order = order_side_buffer()?;
             let Some(uploads) = UPLOADS.get() else { return Some(order) };
@@ -1465,6 +1567,23 @@ mod metal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn series_s_async_pair_defaults_on_without_native_rt() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        use crate::rt::Mode;
+        let unset: Option<&OsStr> = None;
+        assert!(series_default(unset, SeriesS, Mode::Log));
+        assert!(series_default(unset, SeriesS, Mode::Off));
+        assert!(series_default(Some(OsStr::new("")), SeriesS, Mode::Log));
+        assert!(!series_default(unset, SeriesS, Mode::Native));
+        assert!(!series_default(unset, SeriesX, Mode::Log));
+        assert!(!series_default(unset, SeriesX, Mode::Off));
+        for explicit in ["0", "off", "1", "shadow"] {
+            assert!(!series_default(Some(OsStr::new(explicit)), SeriesS, Mode::Log), "{explicit}");
+        }
+        assert_eq!(AsyncQueueMode::parse(Some(OsStr::new("off"))), AsyncQueueMode::Off);
+    }
 
     /// A model of the native path over [`Joins`]: one global serial, each
     /// lane its own boundary counter, buffers committed in encode order.

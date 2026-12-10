@@ -16,7 +16,7 @@
 //!   branch on `(SLOT_STRIDES[slot] & VIEW_INTEGER)` and `VIEW_SIGNED` to emit
 //!   exact `FLOAT` (`0x409`), `UINT` (`0x405`), or `SINT` (`0x404`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -60,7 +60,7 @@ pub(super) enum ImageValueTier {
 
 #[derive(Default)]
 pub(super) struct ImageAnalysis {
-    tiers: HashMap<Site, ImageValueTier>,
+    tiers: FxHashMap<Site, ImageValueTier>,
 }
 
 #[derive(Clone, Copy)]
@@ -425,13 +425,13 @@ fn is_definite_int_or_bit_op(name: &str) -> bool {
 fn build_def_use(
     p: &Program,
 ) -> (
-    HashMap<Value, Vec<UseSite>>,
-    HashMap<Value, Site>,
-    HashMap<Value, (usize, usize)>,
+    FxHashMap<Value, Vec<UseSite>>,
+    FxHashMap<Value, Site>,
+    FxHashMap<Value, (usize, usize)>,
 ) {
-    let mut uses: HashMap<Value, Vec<UseSite>> = HashMap::new();
-    let mut defs: HashMap<Value, Site> = HashMap::new();
-    let mut phis: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut uses: FxHashMap<Value, Vec<UseSite>> = FxHashMap::default();
+    let mut defs: FxHashMap<Value, Site> = FxHashMap::default();
+    let mut phis: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
 
     for (b, block) in p.blocks.iter().enumerate() {
         for (pi, phi) in block.phis.iter().enumerate() {
@@ -552,7 +552,7 @@ fn build_def_use(
     (uses, defs, phis)
 }
 
-fn descriptor_entry(src: &Source, scalar: &HashMap<Site, Address>) -> Option<(usize, u32)> {
+fn descriptor_entry(src: &Source, scalar: &FxHashMap<Site, Address>) -> Option<(usize, u32)> {
     let Source::Loaded { load, first } = src else {
         return None;
     };
@@ -560,7 +560,7 @@ fn descriptor_entry(src: &Source, scalar: &HashMap<Site, Address>) -> Option<(us
     Some((a.param, a.offset.wrapping_add(4 * u32::from(*first))))
 }
 
-fn descriptors_match(a: &Source, b: &Source, scalar: &HashMap<Site, Address>) -> bool {
+fn descriptors_match(a: &Source, b: &Source, scalar: &FxHashMap<Site, Address>) -> bool {
     if a == b {
         return true;
     }
@@ -630,7 +630,7 @@ fn passthrough_outputs(inst: &Inst, role: UseRole, op_idx: usize) -> Option<Vec<
 /// operation (or `v_and_b32(_, 0x7fff_ffff)` `fabs` without integer consumers).
 fn load_uses_proven_float(
     p: &Program,
-    uses: &HashMap<Value, Vec<UseSite>>,
+    uses: &FxHashMap<Value, Vec<UseSite>>,
     inst: &Inst,
     d16: bool,
 ) -> bool {
@@ -649,7 +649,7 @@ fn load_uses_proven_float(
         return true;
     }
 
-    let mut visited: HashSet<Value> = HashSet::new();
+    let mut visited: FxHashSet<Value> = FxHashSet::default();
     let mut stack = start_vals;
     let mut saw_float = false;
 
@@ -810,8 +810,8 @@ fn load_uses_proven_float(
 /// integer/bitwise).
 fn store_producers_proven_float(
     p: &Program,
-    defs: &HashMap<Value, Site>,
-    phis: &HashMap<Value, (usize, usize)>,
+    defs: &FxHashMap<Value, Site>,
+    phis: &FxHashMap<Value, (usize, usize)>,
     inst: &Inst,
     dmask: u8,
     d16: bool,
@@ -835,7 +835,7 @@ fn store_producers_proven_float(
         stack.push(v);
     }
 
-    let mut visited: HashSet<Value> = HashSet::new();
+    let mut visited: FxHashSet<Value> = FxHashSet::default();
     let mut saw_float = false;
 
     while let Some(v) = stack.pop() {
@@ -960,8 +960,8 @@ fn store_producers_proven_float(
 impl ImageAnalysis {
     pub(super) fn compute(
         x: &Parts,
-        scalar: &HashMap<Site, Address>,
-        descriptors: &HashMap<(Site, bool), &Source>,
+        scalar: &FxHashMap<Site, Address>,
+        descriptors: &FxHashMap<(Site, bool), &Source>,
     ) -> Self {
         let mut any_atomic_descs: Vec<&Source> = Vec::new();
         let mut umax64_descs: Vec<&Source> = Vec::new();
@@ -998,7 +998,7 @@ impl ImageAnalysis {
         }
 
         let (uses, defs, phis) = build_def_use(x.p);
-        let mut tiers = HashMap::with_capacity(targets.len());
+        let mut tiers = FxHashMap::with_capacity_and_hasher(targets.len(), Default::default());
 
         for (site, is_store, no_direct_uint, dmask, d16) in targets {
             let Some(&src) = descriptors.get(&(site, false)) else {

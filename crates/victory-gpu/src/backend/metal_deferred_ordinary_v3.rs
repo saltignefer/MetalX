@@ -174,7 +174,11 @@ static SHADOW_INTENT: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct Intent(&'static AtomicU32);
 
 impl Drop for Intent {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 && std::ptr::eq(self.0, &INTENT) {
+            super::metal_refresh_ahead::wake_helper();
+        }
+    }
 }
 
 /// The submit thread is about to take the heaps lock many times: with the
@@ -196,6 +200,13 @@ pub(crate) fn intent() -> Option<Intent> {
 #[inline]
 pub(crate) fn intent_now() -> bool {
     INTENT.load(Ordering::Relaxed) != 0
+}
+
+/// The active intent counter, for [`super::metal_refresh_ahead::yield_to_submit`]
+/// to re-check with `SeqCst` before parking in `VICTORY_METAL_AHEAD_WAIT=park`.
+#[inline]
+pub(crate) fn intent_atomic() -> &'static AtomicU32 {
+    &INTENT
 }
 
 /// Whether the submit thread is inside an intent window, with the switch

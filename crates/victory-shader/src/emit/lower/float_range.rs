@@ -44,7 +44,7 @@
 //! than DXIL allows any of them. Memory, image and cross-lane results, DPP, SDWA and output
 //! modifiers: nothing is claimed.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::{CONVERTED, Num, operand_reg};
 use crate::gfx10::{Fields, Operand};
@@ -452,23 +452,23 @@ pub(super) fn saturate(x: Range) -> Range {
 struct Analysis<'p> {
     p: &'p Program,
     guards: &'p [Vec<Option<Bool>>],
-    masks: &'p HashMap<Value, Bool>,
-    highs: &'p HashMap<Value, Value>,
+    masks: &'p FxHashMap<Value, Bool>,
+    highs: &'p FxHashMap<Value, Value>,
     /// The range so far and how many times it changed.
-    state: HashMap<Value, (Range, u8)>,
+    state: FxHashMap<Value, (Range, u8)>,
     /// Values a phi or an instruction defines: bottom until first computed.
-    defined: HashSet<Value>,
+    defined: FxHashSet<Value>,
     /// The instructions (block, index) inside a whole-wave section (module notes).
-    sectioned: HashSet<(usize, usize)>,
+    sectioned: FxHashSet<(usize, usize)>,
 }
 
 /// The ranges of `p`'s values; `st` is its structured control-flow analysis
 /// ([`crate::structure::Structured`]). Ballot-derived lane masks (`st.masks` / `st.highs`) and
 /// `EXEC` reads are treated as unknown (`Range::TOP`) because a partial wave's ballot can differ
 /// from a literal written to `EXEC`. A value missing has nothing proven.
-pub(super) fn ranges(p: &Program, st: &crate::structure::Structured) -> HashMap<Value, Range> {
-    let mut defined = HashSet::new();
-    let mut sectioned = HashSet::new();
+pub(super) fn ranges(p: &Program, st: &crate::structure::Structured) -> FxHashMap<Value, Range> {
+    let mut defined = FxHashSet::default();
+    let mut sectioned = FxHashSet::default();
     for (b, block) in p.blocks.iter().enumerate() {
         defined.extend(block.phis.iter().map(|phi| phi.value));
         for inst in &block.insts {
@@ -484,7 +484,7 @@ pub(super) fn ranges(p: &Program, st: &crate::structure::Structured) -> HashMap<
         guards: &st.guards,
         masks: &st.masks,
         highs: &st.highs,
-        state: HashMap::new(),
+        state: FxHashMap::default(),
         defined,
         sectioned,
     };
@@ -494,7 +494,7 @@ pub(super) fn ranges(p: &Program, st: &crate::structure::Structured) -> HashMap<
             return a.state.into_iter().map(|(v, (r, _))| (v, r)).collect();
         }
     }
-    HashMap::new()
+    FxHashMap::default()
 }
 
 impl Analysis<'_> {

@@ -8,7 +8,7 @@
 //! Only pure arithmetic, addresses, handles and immutable constant-buffer reads
 //! are eligible; buffer/texture loads, wave/quad operations and derivatives are excluded.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::census::LiveRef;
 use super::super::{Module, Op, Term, V, for_each_operand};
@@ -24,15 +24,15 @@ const MAX_LIVE_WORDS: usize = 32_000_000 / 64;
 
 struct BlockUses {
     /// Definitions in the original body; inserted copies are excluded.
-    defs: HashSet<u32>,
-    readers: HashMap<u32, Vec<usize>>,
+    defs: FxHashSet<u32>,
+    readers: FxHashMap<u32, Vec<usize>>,
 }
 
 impl BlockUses {
     fn new(m: &Module, b: usize) -> Self {
         let body = &m.blocks[b].body;
         let defs = body.iter().copied().collect();
-        let mut readers = HashMap::<u32, Vec<usize>>::new();
+        let mut readers = FxHashMap::<u32, Vec<usize>>::default();
         for (p, &id) in body.iter().enumerate() {
             for_each_operand(&m.insts[id as usize].op, |v| {
                 if let V::Inst(i) = v {
@@ -207,7 +207,7 @@ impl Module {
             }
             let first = original[target];
             let at = self.blocks[b].body.iter().position(|&i| i == first).expect("original reader");
-            let mut copies = HashMap::new();
+            let mut copies = FxHashMap::default();
             for (offset, &node) in plan.nodes.iter().enumerate() {
                 let mut inst = self.insts[node as usize].clone();
                 map_operands(&mut inst.op, |v| copies.get(&v).copied().unwrap_or(v));

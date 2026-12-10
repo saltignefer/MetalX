@@ -685,8 +685,8 @@ MUTANTS: List[SourceMutant] = [
     SourceMutant(
         "M09_live_out_scalar_ignored",
         REL_DIET,
-        "            return Err(\"a scalar of the region read past it\");",
-        "            if !crate::emit::diet_mut(\"M09_live_out_scalar_ignored\") { return Err(\"a scalar of the region read past it\"); }",
+        "        let reads = users.insts_of(v).iter().map(|&(b, _)| (b, false));",
+        "        let reads = users.insts_of(v).iter().filter(|_| !crate::emit::diet_mut(\"M09_live_out_scalar_ignored\")).map(|&(b, _)| (b, false));",
     ),
     # Fable R11: local loop admits unbounded back-edge EXEC
     SourceMutant(

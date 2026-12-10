@@ -6,7 +6,8 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
@@ -22,6 +23,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 pub(super) mod alike;
 mod class_mask;
+mod cvt_lean;
 mod compare;
 mod image;
 mod mesh;
@@ -313,7 +315,7 @@ fn lower_in_mode(
     mode: LowerMode,
     specialize: impl Fn(&mut Lower<'_>),
 ) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = FxHashMap::default();
     let mut banks = exchange::banks_on();
     let mut slim_tg = exchange::slim_tg_on();
     // (one for every run: the Structured does not change)
@@ -508,23 +510,23 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     /// Lane facts of `x.st`, shared by the runs of one lowering ([`lower_in_mode`]).
     lanes: Lanes<'a>,
-    bad: &'a HashMap<Value, Why>,
-    lane_fail: HashMap<Value, Why>,
-    vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
+    bad: &'a FxHashMap<Value, Why>,
+    lane_fail: FxHashMap<Value, Why>,
+    vals: FxHashMap<Value, Val>,
+    floats: FxHashMap<Value, V>,
     /// The known half of an otherwise unavailable packed result, and whether it is high.
-    partial_halves: HashMap<Value, (V, bool)>,
+    partial_halves: FxHashMap<Value, (V, bool)>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
-    bools: HashMap<(usize, Bool), V>,
-    lane_bits: HashMap<Value, V>,
+    bools: FxHashMap<(usize, Bool), V>,
+    lane_bits: FxHashMap<Value, V>,
     dispatched: Option<V>,
     /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: FxHashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
-    mask_phis: HashMap<Value, V>,
+    mask_phis: FxHashMap<Value, V>,
     page_there: Option<V>,
     /// Whether the program reaches title memory by address ([`Self::memory`]):
     /// its memory views lie in the view heap after the title's slots, so
@@ -537,10 +539,10 @@ struct Lower<'a> {
     idom: Option<Vec<usize>>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
-    read_phis: HashSet<Value>,
+    read_phis: FxHashSet<Value>,
     /// Numeric joins retained while rebuilding scalar bitwise operands.
-    packed_phis: HashSet<Value>,
-    params: HashMap<Value, (usize, u32)>,
+    packed_phis: FxHashSet<Value>,
+    params: FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table descriptors the shader moves halves through
@@ -552,14 +554,14 @@ struct Lower<'a> {
     windows: Vec<super::const_window::ConstantWindow>,
     window_mode: super::const_window::Mode,
     samplers: Vec<[u32; 4]>,
-    descriptors: HashMap<(Site, bool), &'a Source>,
-    scalar: HashMap<Site, Address>,
-    exports: HashMap<Site, &'a Export>,
-    interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    descriptors: FxHashMap<(Site, bool), &'a Source>,
+    scalar: FxHashMap<Site, Address>,
+    exports: FxHashMap<Site, &'a Export>,
+    interps: FxHashMap<Site, &'a Interp>,
+    handles: FxHashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
-    strides: HashMap<(usize, Site, u8), V>,
+    strides: FxHashMap<(usize, Site, u8), V>,
     /// View metadata words read from [`super::shader::SLOT_STRIDES`] on the
     /// dominating top-level spine of an IR block, keyed by `(ir_block, Source)`
     /// so repeated Tier-2 accesses in one IR block reuse a single load across
@@ -569,7 +571,7 @@ struct Lower<'a> {
     /// `image_gather4*`), computed lazily on first use.
     image_tiers: Option<image::ImageAnalysis>,
     /// Blocks splitting the edge from one IR block to another.
-    edges: HashMap<(usize, usize), usize>,
+    edges: FxHashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -578,8 +580,11 @@ struct Lower<'a> {
     live_in: std::cell::OnceCell<crate::ir::LiveIn>,
     /// Per block: where its DONE exports stand ([`done_exports`]).
     done_at: std::cell::OnceCell<Vec<Vec<usize>>>,
-    /// The instructions (block, index) that read each value, made on first use.
-    readers: std::cell::OnceCell<HashMap<Value, Vec<(usize, usize)>>>,
+    /// The phis and instructions that read each value, made on first use.
+    users: std::cell::OnceCell<crate::ir::Users>,
+    /// Per load: the resource descriptors that read it ([`Self::descriptor_uses`]),
+    /// made on first use.
+    descriptor_uses: std::cell::OnceCell<FxHashMap<Site, Vec<(Site, u8)>>>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
@@ -592,27 +597,27 @@ struct Lower<'a> {
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
-    no_barrier: HashSet<usize>,
+    no_barrier: FxHashSet<usize>,
     /// Mesh Wave64 first-lane reads: the start of the LDS slots and the blocks safe to synchronize.
     mesh_exchange: Option<(u32, Vec<bool>)>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
-    fence_only: HashSet<usize>,
+    fence_only: FxHashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     lds_started: bool,
     /// In the dispatcher, source barriers park a console wave. The other
     /// barriers just separate two consecutive pieces of its instructions.
-    scheduled: Option<HashSet<V>>,
+    scheduled: Option<FxHashSet<V>>,
     xcl_lds: Vec<super::bitcode::wave_xcl::LdsBarrier>,
     xcl_exchanges: Vec<super::bitcode::wave_xcl::ExchangeSite>,
     packed: Option<Box<packed::Packed>>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
-    loop_atomics: HashSet<usize>,
+    loop_atomics: FxHashSet<usize>,
     /// A console wave64 program whose halves exchange through LDS.
     exchange: Option<Exchange>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
@@ -628,9 +633,11 @@ struct Lower<'a> {
     local_any: bool,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
-    uniform: HashSet<Value>,
+    uniform: FxHashSet<Value>,
     /// First-lane results proved safe to obtain independently in each half.
-    first_alone: HashSet<Value>,
+    first_alone: FxHashSet<Value>,
+    /// Register-index waterfall reads taken as the lane's own ([`super::own_index_waterfall`]).
+    own_index: FxHashSet<Value>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -648,27 +655,27 @@ struct Lower<'a> {
     wave_base: Option<(V, V)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
-    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    half_outputs: FxHashMap<u8, (bool, Option<u8>)>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
-    ballots: HashMap<Value, (V, V)>,
+    ballots: FxHashMap<Value, (V, V)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
-    balloting: HashSet<Value>,
+    balloting: FxHashSet<Value>,
     /// Block writing each value.
-    def_block: HashMap<Value, usize>,
+    def_block: FxHashMap<Value, usize>,
     /// The instruction index for each non-phi definition.
-    def_index: HashMap<Value, usize>,
+    def_index: FxHashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
-    sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
+    sections: FxHashMap<usize, FxHashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
-    section_out: HashSet<Value>,
+    section_out: FxHashSet<Value>,
     mode16: round16::Mode,
     native_f16: bool,
     /// The program's constant table (the code from the first byte read
@@ -676,10 +683,10 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// All natural loop headers in IR block indices (kept even when a header's counter
     /// is elided by [`loop_bound`] so `look_before` and `limit_leaves_by_exit` still see it).
-    loop_headers: HashSet<usize>,
+    loop_headers: FxHashSet<usize>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
-    counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    counters: FxHashMap<usize, (V, Vec<(V, usize)>)>,
     back_edge_budget: Option<V>,
     pops: bool,
     /// What `VICTORY_FLOAT_LEAN=1` or `=2` may drop ([`float_lean`]), made on first use.
@@ -784,13 +791,13 @@ fn runs_once(p: &Program, b: usize, rpo: &[usize]) -> bool {
 }
 
 /// Mask branches that close or leave a loop and are still per-lane.
-pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+pub(super) fn loop_branches(p: &Program, st: &Structured) -> FxHashSet<usize> {
     let n = p.blocks.len();
     let mut rpo = vec![usize::MAX; n];
     for (i, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
         rpo[b] = i;
     }
-    let mut out = HashSet::new();
+    let mut out = FxHashSet::default();
     for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
         for head in p.blocks[latch].exit.successors().into_iter().filter(|&h| rpo[h] <= rpo[latch]) {
             // the loop's blocks: the head, and what reaches the latch without passing it
@@ -868,10 +875,10 @@ fn need(block: usize) {
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
 /// [`alike::More`] adds three shapes for the programs it is on for.
-fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> FxHashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let more = alike::More::new(p, st);
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: FxHashSet<Value> = FxHashSet::default();
     for b in crate::ir::reverse_postorder(&p.blocks) {
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false))
@@ -1001,10 +1008,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
     const MIXED: Why = "a value that depends on the wave on some paths only";
     const EFFECT: Why = "a write by the wave's first lane other than its reservation";
-    fn of(kind: &HashMap<Value, Wave>, v: Option<Value>) -> Wave {
+    fn of(kind: &FxHashMap<Value, Wave>, v: Option<Value>) -> Wave {
         v.and_then(|v| kind.get(&v).copied()).unwrap_or(Wave::Plain)
     }
-    fn put(kind: &mut HashMap<Value, Wave>, v: Value, k: Wave) {
+    fn put(kind: &mut FxHashMap<Value, Wave>, v: Value, k: Wave) {
         if k == Wave::Plain {
             kind.remove(&v);
         } else {
@@ -1019,7 +1026,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         _ => MIXED,
     };
     // a mask (by its low dword) under which only a wave's first lane runs
-    let first_mask = |firsts: &HashSet<Value>, m: Option<Value>| {
+    let first_mask = |firsts: &FxHashSet<Value>, m: Option<Value>| {
         m.and_then(|m| st.masks.get(&m)).is_some_and(|&b| {
             st.bools
                 .support(b)
@@ -1029,7 +1036,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     };
     // One instruction outside a section: the kind of what it writes, and whether it is a
     // first lane's reservation.
-    let step = |inst: &Inst, kind: &HashMap<Value, Wave>, firsts: &mut HashSet<Value>| -> Result<(Wave, bool), Why> {
+    let step = |inst: &Inst, kind: &FxHashMap<Value, Wave>, firsts: &mut FxHashSet<Value>| -> Result<(Wave, bool), Why> {
         let name = inst.name();
         let val = |op: &Operand| match *op {
             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
@@ -1161,7 +1168,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     };
     let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
+    let pass = |kind: &mut FxHashMap<Value, Wave>, firsts: &mut FxHashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -1263,8 +1270,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         }
         Ok(())
     };
-    let mut kind: HashMap<Value, Wave> = HashMap::new();
-    let mut firsts: HashSet<Value> = HashSet::new();
+    let mut kind: FxHashMap<Value, Wave> = FxHashMap::default();
+    let mut firsts: FxHashSet<Value> = FxHashSet::default();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
@@ -1416,7 +1423,7 @@ fn lds_meetings(
     p: &Program,
     st: &Structured,
     all: &[bool],
-    loop_atomics: &HashSet<usize>,
+    loop_atomics: &FxHashSet<usize>,
 ) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -1524,7 +1531,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     // the lane's own bit of it.
     // shortcut: masks only selects read (`v_cndmask_b32`, carries in) are not followed; such
     // a program still stops with "a constant lane mask" or "an opaque lane mask".
-    let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+    let (mut seen, mut joins) = (FxHashSet::default(), FxHashSet::default());
     while let Some(g) = work.pop() {
         if !seen.insert(g) {
             continue;
@@ -1944,11 +1951,11 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
-fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
+fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> FxHashMap<u8, (bool, Option<u8>)> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return FxHashMap::default(),
     };
     let per_vertex = || entries.iter().filter(|o| o.param & 0x80 == 0);
     let mut free: Vec<u8> = outputs
@@ -1978,12 +1985,12 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
 /// ([`half_outputs`]), the next 16-bit row of the signature that no input
 /// entry names, taken in row order (rows the metadata does give are taken
 /// first).
-fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
+fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> FxHashMap<u8, u8> {
     let StageIo::Ps {
         inputs: entries, ..
     } = io
     else {
-        return HashMap::new();
+        return FxHashMap::default();
     };
     let packed = || entries.iter().filter(|i| i.fp16 && i.pack2);
     let mut free: Vec<u8> = inputs
@@ -1997,7 +2004,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     free.dedup();
     let mut missing: Vec<_> = packed().filter(|i| i.row2 == i.row).collect();
     missing.sort_by_key(|i| i.row);
-    let mut partners = HashMap::new();
+    let mut partners = FxHashMap::default();
     for i in missing {
         if let Some(k) = free.iter().position(|&r| r > i.row) {
             partners.insert(i.row, free.remove(k));
@@ -2012,14 +2019,14 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 
 impl<'a> Lower<'a> {
     #[cfg(test)]
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, mode: LowerMode) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a FxHashMap<Value, Why>, mode: LowerMode) -> Self {
         Self::with_lanes(x, bad, mode, Lanes::Own(LaneFacts::new(x.st)))
     }
 
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: FxHashMap<Value, (usize, usize, usize)> = FxHashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -4749,6 +4756,10 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
+                if name == "v_cvt_u32_f32" && super::cvt_lean() {
+                    let r = self.cvt_u32_lean(a);
+                    return int(self, r);
+                }
                 if name == "v_cvt_rpi_i32_f32" {
                     // Floor the exact x + 0.5 without rounding the addition
                     // to f32 first (Darner 4355f384).
@@ -5160,6 +5171,12 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
+            }
+            "v_readfirstlane_b32"
+                if inst.writes.first().is_some_and(|w| self.own_index.contains(&w.1)) && self.packed.is_none() =>
+            {
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32"
                 if inst
@@ -5981,7 +5998,7 @@ impl<'a> Lower<'a> {
     /// A bounded walk of a phi web. All of its incoming definitions must
     /// be copies of the same value.
     fn copy_leaf(&self, phi: Value) -> Option<Value> {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![phi];
         let mut leaf = None;
         while let Some(value) = todo.pop() {

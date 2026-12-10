@@ -29,7 +29,7 @@
 //! reads it, and only those keys hash it. Formal Z3 proofs and C++ guard-page tests live in
 //! `scripts/formal/dmsl_bounds_v3/check.py`.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::emit::bitcode::view::{ConstView, OpView, TyView};
 use crate::emit::bitcode::{Bin, Cast, Module, Term, Ty, V, pred};
@@ -602,11 +602,11 @@ impl KnownBits {
 
 /// Computes sound `KnownBits` for `v` (bounded recursion with cycle guard for phis).
 pub(super) fn known_bits(m: &Module, v: V, depth: u8) -> KnownBits {
-    let mut visiting = HashSet::new();
+    let mut visiting = FxHashSet::default();
     known_bits_rec(m, v, depth, &mut visiting)
 }
 
-fn known_bits_rec(m: &Module, v: V, depth: u8, visiting: &mut HashSet<u32>) -> KnownBits {
+fn known_bits_rec(m: &Module, v: V, depth: u8, visiting: &mut FxHashSet<u32>) -> KnownBits {
     if let Some(c) = m.int_value(v) {
         return KnownBits::constant(c as u32);
     }
@@ -902,21 +902,21 @@ pub(super) struct AnalysisV3 {
     /// Additional dominated raw bounds guards (including disjoint-OR offsets).
     pub guards: Vec<GuardFact>,
     /// Collapsed VRL diamonds (`n ∈ 2..=8`, const & aligned non-wrapping var), keyed by `head_bb`.
-    pub diamonds: HashMap<usize, CollapsedDiamondV3>,
+    pub diamonds: FxHashMap<usize, CollapsedDiamondV3>,
     /// Blocks skipped because they belong to a collapsed diamond.
-    pub skipped_blocks: HashSet<usize>,
+    pub skipped_blocks: FxHashSet<usize>,
     /// Dead instructions skipped because their diamond collapsed.
-    pub dead_insts: HashSet<u32>,
+    pub dead_insts: FxHashSet<u32>,
     /// Same-BB coalesced runs (with disjoint-OR decomposition & pure math intrinsics allowed).
-    pub runs: HashMap<usize, Vec<CoalesceRun>>,
+    pub runs: FxHashMap<usize, Vec<CoalesceRun>>,
     /// Instructions whose `def_site_locals` must be disabled.
-    pub non_local_insts: HashSet<u32>,
+    pub non_local_insts: FxHashSet<u32>,
     /// Pressure-safe descriptor cache allowlist (inherited from `bounds_v2`).
-    pub cache_allowed: HashSet<u32>,
+    pub cache_allowed: FxHashSet<u32>,
     /// Preheader range hoists keyed by loop header block ID.
-    pub loop_hoists: HashMap<usize, Vec<LoopHoist>>,
+    pub loop_hoists: FxHashMap<usize, Vec<LoopHoist>>,
     /// Map from covered raw buffer op instruction ID -> `(header_bb, hoist_id)`.
-    pub hoisted_op: HashMap<u32, (usize, usize)>,
+    pub hoisted_op: FxHashMap<u32, (usize, usize)>,
 }
 
 /// Maximum `max_end` for variable-base coalesced runs and loop hoists.
@@ -943,7 +943,7 @@ impl AnalysisV3 {
             }
         }
 
-        let mut def_block: HashMap<u32, usize> = HashMap::new();
+        let mut def_block: FxHashMap<u32, usize> = FxHashMap::default();
         for &b in &shape.order {
             for &p in m.view_phis(b) {
                 def_block.insert(p, b);
@@ -981,7 +981,7 @@ impl AnalysisV3 {
 
         // Count instruction uses across reached blocks for safe dead-code elimination on
         // collapsed diamonds.
-        let mut uses: HashMap<u32, u32> = HashMap::new();
+        let mut uses: FxHashMap<u32, u32> = FxHashMap::default();
         for &b in &shape.order {
             for &p in m.view_phis(b) {
                 if !live[p as usize] {
@@ -1005,7 +1005,7 @@ impl AnalysisV3 {
 
         // Pass 2: discover dominated raw bounds guards AND generalized VRL diamonds (`n ∈ 2..=8`,
         // both constant and proven 4B-aligned non-wrapping variable offsets).
-        let mut vrl_slow_blocks: HashSet<usize> = HashSet::new();
+        let mut vrl_slow_blocks: FxHashSet<usize> = FxHashSet::default();
         for &head in &shape.order {
             let Some(Term::CondBr(cond, true_bb, false_bb)) = m.view_term(head) else {
                 continue;
@@ -1805,7 +1805,7 @@ fn parse_guard_cond_v3(m: &Module, cond: V) -> Option<ParsedGuardV3> {
 /// Resolves an offset `v` inside `fast_bb`/`slow_bb` relative to `at_v`, returning byte delta
 /// `0..span` if `v == at_v` or `v == Add(at_v, delta)` (including constant-folded `at_v + delta`
 /// when `at_v` is a constant).
-fn match_rel_offset(m: &Module, v: V, at_v: V, block_adds: &HashMap<u32, u32>) -> Option<u32> {
+fn match_rel_offset(m: &Module, v: V, at_v: V, block_adds: &FxHashMap<u32, u32>) -> Option<u32> {
     if v == at_v {
         return Some(0);
     }
@@ -1829,7 +1829,7 @@ fn try_collapse_diamond_v3(
     m: &Module,
     live: &[bool],
     pred_count: &[usize],
-    uses: &HashMap<u32, u32>,
+    uses: &FxHashMap<u32, u32>,
     fast_bb: usize,
     slow_bb: usize,
     handle: HeapKey,
@@ -1852,10 +1852,10 @@ fn try_collapse_diamond_v3(
 
     // Validate `fast_bb`: wide `rawBufferLoad`s covering lanes within `0..n` at `at_v + 4*start`,
     // plus only `Bin::Add(at_v, c)`, `Extract`, `Cast(Bitcast)`, handle annotations.
-    let mut fast_adds: HashMap<u32, u32> = HashMap::new();
-    let mut fast_load_base: HashMap<u32, (u32, u32)> = HashMap::new(); // load_inst -> (start_lane, width_lanes)
-    let mut fast_lane: HashMap<u32, u32> = HashMap::new();
-    let mut fast_set: HashSet<u32> = HashSet::new();
+    let mut fast_adds: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut fast_load_base: FxHashMap<u32, (u32, u32)> = FxHashMap::default(); // load_inst -> (start_lane, width_lanes)
+    let mut fast_lane: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut fast_set: FxHashSet<u32> = FxHashSet::default();
     for &i in m.view_body(fast_bb) {
         fast_set.insert(i);
         match m.view_inst(i).1 {
@@ -1920,10 +1920,10 @@ fn try_collapse_diamond_v3(
 
     // Validate `slow_bb`: scalar `rawBufferLoad`s (mask 1) at `at_v + 4*lane`, plus `Bin::Add`,
     // `Extract(_, 0)`, `Cast(Bitcast)`, handle annotations.
-    let mut slow_adds: HashMap<u32, u32> = HashMap::new();
-    let mut slow_loads: HashMap<u32, u32> = HashMap::new();
-    let mut slow_lane: HashMap<u32, u32> = HashMap::new();
-    let mut slow_set: HashSet<u32> = HashSet::new();
+    let mut slow_adds: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut slow_loads: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut slow_lane: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut slow_set: FxHashSet<u32> = FxHashSet::default();
     for &i in m.view_body(slow_bb) {
         slow_set.insert(i);
         match m.view_inst(i).1 {
@@ -1978,7 +1978,7 @@ fn try_collapse_diamond_v3(
     }
 
     // Match every live phi in `join_bb` lane-for-lane.
-    let mut phi_uses: HashMap<u32, u32> = HashMap::new();
+    let mut phi_uses: FxHashMap<u32, u32> = FxHashMap::default();
     let mut phis = Vec::new();
     for &p in m.view_phis(join_bb) {
         if !live[p as usize] {
@@ -2010,7 +2010,7 @@ fn try_collapse_diamond_v3(
 
     // Verify zero uses escape `fast_bb`/`slow_bb` except through `join_bb` phis.
     for (bb, set) in [(fast_bb, &fast_set), (slow_bb, &slow_set)] {
-        let mut internal_uses: HashMap<u32, u32> = HashMap::new();
+        let mut internal_uses: FxHashMap<u32, u32> = FxHashMap::default();
         for &i in m.view_body(bb) {
             visit_inst_uses(m, i, |k| {
                 if set.contains(&k) {
@@ -2043,10 +2043,10 @@ fn try_collapse_diamond_v3(
 fn mark_dead_cond_tree(
     m: &Module,
     cond: V,
-    uses: &mut HashMap<u32, u32>,
-    dead: &mut HashSet<u32>,
+    uses: &mut FxHashMap<u32, u32>,
+    dead: &mut FxHashSet<u32>,
     head: usize,
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) {
     let mut work = Vec::new();
     if let V::Inst(k) = cond
@@ -2132,7 +2132,7 @@ struct BoundedIv {
     guard_bb: usize,
 }
 
-fn is_loop_invariant(v: V, header: usize, shape: &Shape, def_block: &HashMap<u32, usize>) -> bool {
+fn is_loop_invariant(v: V, header: usize, shape: &Shape, def_block: &FxHashMap<u32, usize>) -> bool {
     match v {
         V::Const(_) => true,
         V::Inst(i) => def_block
@@ -2146,7 +2146,7 @@ fn handle_loop_invariant(
     hk: HeapKey,
     header: usize,
     shape: &Shape,
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> bool {
     match hk {
         HeapKey::Const(_) => true,
@@ -2158,7 +2158,7 @@ fn base_loop_invariant(
     bk: BaseKey,
     header: usize,
     shape: &Shape,
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> bool {
     match bk {
         BaseKey::Zero => true,
@@ -2175,7 +2175,7 @@ fn match_iv_upper_cmp(
     arm_is_true: bool,
     header: usize,
     shape: &Shape,
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> Option<(V, bool)> {
     let mut terms = Vec::new();
     if arm_is_true {
@@ -2221,7 +2221,7 @@ fn match_affine_offset(
     ivs: &[BoundedIv],
     header: usize,
     shape: &Shape,
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> Option<(usize, BaseKey, u32, u32)> {
     let (top_base, delta) = decompose_offset_v3(m, off_v);
     let BaseKey::Inst(bi) = top_base else {
@@ -2333,9 +2333,9 @@ fn handle_guaranteed_at_loop_entry(
     shape: &Shape,
     header: usize,
     hk: HeapKey,
-    skipped_blocks: &HashSet<usize>,
-    dead_insts: &HashSet<u32>,
-    diamonds: &HashMap<usize, CollapsedDiamondV3>,
+    skipped_blocks: &FxHashSet<usize>,
+    dead_insts: &FxHashSet<u32>,
+    diamonds: &FxHashMap<usize, CollapsedDiamondV3>,
 ) -> bool {
     for &b in &shape.order {
         if skipped_blocks.contains(&b) || !shape.dominates(b, header) {
@@ -2374,16 +2374,16 @@ fn discover_loop_hoists(
     m: &Module,
     shape: &Shape,
     pred_count: &[usize],
-    def_block: &HashMap<u32, usize>,
+    def_block: &FxHashMap<u32, usize>,
     is_fragment: bool,
-    skipped_blocks: &HashSet<usize>,
-    vrl_slow_blocks: &HashSet<usize>,
-    dead_insts: &HashSet<u32>,
-    diamonds: &HashMap<usize, CollapsedDiamondV3>,
+    skipped_blocks: &FxHashSet<usize>,
+    vrl_slow_blocks: &FxHashSet<usize>,
+    dead_insts: &FxHashSet<u32>,
+    diamonds: &FxHashMap<usize, CollapsedDiamondV3>,
     guards: &[GuardFact],
     scaled_guards: &[ScaledGuardFact],
-    loop_hoists: &mut HashMap<usize, Vec<LoopHoist>>,
-    hoisted_op: &mut HashMap<u32, (usize, usize)>,
+    loop_hoists: &mut FxHashMap<usize, Vec<LoopHoist>>,
+    hoisted_op: &mut FxHashMap<u32, (usize, usize)>,
 ) {
     let mut next_hoist_id = 0usize;
     // Process outermost loops first (`shape.order` visits outer headers before inner headers) so
@@ -2499,9 +2499,9 @@ fn discover_loop_hoists(
         // Group candidate raw heap ops in `loop_blocks`:
         // Key 1: invariant `(handle, base)` -> `(handle_v, max_end, members)`
         // Key 2: affine `(handle, base, iv_pos, stride)` -> `(handle_v, max_end, members)`
-        let mut inv_groups: Vec<(HeapKey, V, BaseKey, u32, HashSet<u32>)> = Vec::new();
-        let mut aff_groups: Vec<(HeapKey, V, BaseKey, usize, u32, u32, HashSet<u32>)> = Vec::new();
-        let mut guaranteed_hk: HashMap<HeapKey, bool> = HashMap::new();
+        let mut inv_groups: Vec<(HeapKey, V, BaseKey, u32, FxHashSet<u32>)> = Vec::new();
+        let mut aff_groups: Vec<(HeapKey, V, BaseKey, usize, u32, u32, FxHashSet<u32>)> = Vec::new();
+        let mut guaranteed_hk: FxHashMap<HeapKey, bool> = FxHashMap::default();
 
         for &b in &loop_blocks {
             if skipped_blocks.contains(&b) || vrl_slow_blocks.contains(&b) {
@@ -2564,7 +2564,7 @@ fn discover_loop_hoists(
                             g.3 = g.3.max(end_u32);
                             g.4.insert(inst);
                         } else {
-                            let mut set = HashSet::new();
+                            let mut set = FxHashSet::default();
                             set.insert(inst);
                             inv_groups.push((hk, handle_v, base, end_u32, set));
                         }
@@ -2586,7 +2586,7 @@ fn discover_loop_hoists(
                             g.5 = g.5.max(end_u32);
                             g.6.insert(inst);
                         } else {
-                            let mut set = HashSet::new();
+                            let mut set = FxHashSet::default();
                             set.insert(inst);
                             aff_groups.push((hk, handle_v, aff_base, iv_pos, stride, end_u32, set));
                         }
@@ -2664,7 +2664,7 @@ fn inspect_coalesce_op_v3(
     inst: u32,
     guards: &[GuardFact],
     scaled_guards: &[ScaledGuardFact],
-    hoisted_op: &HashMap<u32, (usize, usize)>,
+    hoisted_op: &FxHashMap<u32, (usize, usize)>,
 ) -> Option<HeapOpInfo> {
     if hoisted_op.contains_key(&inst) {
         return None;
@@ -2736,11 +2736,11 @@ fn find_coalesce_runs_v3(
     body: &[u32],
     guards: &[GuardFact],
     scaled_guards: &[ScaledGuardFact],
-    dead_insts: &HashSet<u32>,
-    hoisted_op: &HashMap<u32, (usize, usize)>,
-    def_block: &HashMap<u32, usize>,
+    dead_insts: &FxHashSet<u32>,
+    hoisted_op: &FxHashMap<u32, (usize, usize)>,
+    def_block: &FxHashMap<u32, usize>,
 ) -> Vec<CoalesceRun> {
-    let pos_in_block: HashMap<u32, usize> = body.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let pos_in_block: FxHashMap<u32, usize> = body.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let defined_before = |v: Option<u32>, start: usize| -> bool {
         let Some(inst) = v else { return true };
         if def_block.get(&inst) == Some(&block) {
@@ -2779,7 +2779,7 @@ fn find_coalesce_runs_v3(
 
         let mut last_pos = k;
         let mut max_end = first.end_byte as u32;
-        let mut members = HashSet::new();
+        let mut members = FxHashSet::default();
         members.insert(first.inst);
 
         let mut j = k + 1;

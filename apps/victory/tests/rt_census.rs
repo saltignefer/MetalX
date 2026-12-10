@@ -76,6 +76,14 @@ fn rt_census() {
     };
     emit::set_host_max_wave(32);
     emit::set_host_f64(false);
+    // The RT M2 levers, as `set_metal_shader_target` hands them over from the flag registry.
+    // (This crate does not depend on the registry; the names are the registered levers.)
+    const RT_M2: [&str; 2] = ["VICTORY_SHADER_RT_M2_PROVE_V2", "VICTORY_SHADER_RT_M2_FORCE"];
+    let [prove_v2, force] = RT_M2.map(|name| std::env::var(name).ok());
+    emit::set_rt_m2(prove_v2.as_deref(), force.as_deref());
+    const RT_FIRST_HIT: [&str; 1] = ["VICTORY_SHADER_RT_FIRST_HIT"];
+    let [first_hit] = RT_FIRST_HIT.map(|name| std::env::var(name).ok());
+    emit::set_rt_first_hit(first_hit.as_deref());
     // The Metal host's budget (`victory-gpu` `TRANSLATION_BUDGET_MS`): a program past it
     // is translated again with the optional passes off, as a run does.
     victory_shader::budget::set_translation_budget(Some(std::time::Duration::from_millis(15_000)));
@@ -86,6 +94,7 @@ fn rt_census() {
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut refused: BTreeMap<&str, usize> = BTreeMap::new();
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut first_hit_why: BTreeMap<&str, usize> = BTreeMap::new();
     let mut msl: BTreeMap<String, usize> = BTreeMap::new();
     for r in sgd5::records(&data) {
         let Some(bytes) = r.unpack() else { continue };
@@ -180,11 +189,19 @@ fn rt_census() {
         }
         for t in &report.traces {
             let kind = if t.dynamic {
-                "dynamic".to_owned()
+                format!(
+                    "dynamic mask={:#x}{} opaque_path={}",
+                    t.mask,
+                    if t.mask_dynamic { " (run-time)" } else { "" },
+                    t.shows
+                )
             } else if t.why.is_empty() || t.shows {
                 format!(
-                    "static flags={:#x} mask={:#x} opaque_path={}",
-                    t.ray_flags, t.mask, t.shows
+                    "static flags={:#x} mask={:#x}{} opaque_path={}",
+                    t.ray_flags,
+                    t.mask,
+                    if t.mask_dynamic { " (run-time)" } else { "" },
+                    t.shows
                 )
             } else {
                 "M1 (FORCE_NON_OPAQUE, mask 0xff)".to_owned()
@@ -195,6 +212,11 @@ fn rt_census() {
                 if t.shared { "shared" } else { "mixed" },
                 t.why
             );
+            // `VICTORY_SHADER_RT_FIRST_HIT`: why a trace with proven flags has no first hit.
+            if let Some(w) = t.first_hit_why {
+                println!("    first_hit_why: {w}");
+                *first_hit_why.entry(w).or_default() += 1;
+            }
             *kinds
                 .entry(format!(
                     "{} {kind}",
@@ -215,6 +237,9 @@ fn rt_census() {
     }
     for (k, n) in &why {
         println!("  why {n:4} {k}");
+    }
+    for (k, n) in &first_hit_why {
+        println!("  first_hit_why {n:4} {k}");
     }
     for (k, n) in &msl {
         println!("  kernel {n:4} {k}");

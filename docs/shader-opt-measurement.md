@@ -5,7 +5,7 @@ the stale-register fix), with `victory_shader::emit::translate` as the Metal
 backend calls it (`set_host_max_wave(32)`, `set_host_f64(false)`) and
 `VICTORY_SHADER_CENSUS=1`.
 The corpus is every SGD5 record and raw DXBC container in `shaders.rpf` of
-GTA6.Xbox.v1.0.2.1, 25,889 unique containers.
+Xbox Series X build v1.0.2.1, 25,889 unique containers.
 
 ## Translation
 

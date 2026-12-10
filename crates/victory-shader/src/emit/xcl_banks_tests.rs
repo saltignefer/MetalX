@@ -1,7 +1,7 @@
 //! `bitcode::xcl_banks`: the certificate on hand-made modules, and an interleaving oracle that
 //! runs the two halves of a console wave over the emitted instructions with arbitrary skew
 //! between meetings and checks every exchange read sees its own publication.
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::super::wave_xcl::{ExchangeSite, XclOutcome};
 use super::super::{Attr, Bin, Const, Module, Op, Term, V, pred};
@@ -360,7 +360,7 @@ fn interleave(m: &Module, b: usize, seed: u64) -> [Vec<i64>; 2] {
     let body = &m.blocks[b].body;
     let mut mem = vec![-1i64; 512];
     let mut pc = [0usize; 2];
-    let mut vals: [HashMap<u32, i64>; 2] = Default::default();
+    let mut vals: [FxHashMap<u32, i64>; 2] = Default::default();
     let mut loads: [Vec<i64>; 2] = Default::default();
     let mut waiting = [false; 2];
     let mut rng = seed | 1;
@@ -370,7 +370,7 @@ fn interleave(m: &Module, b: usize, seed: u64) -> [Vec<i64>; 2] {
         rng ^= rng << 17;
         rng
     };
-    let value = |vals: &HashMap<u32, i64>, v: V| match v {
+    let value = |vals: &FxHashMap<u32, i64>, v: V| match v {
         V::Const(c) => match m.consts[c as usize].1 {
             Const::Int(n) => n,
             _ => panic!("constant"),

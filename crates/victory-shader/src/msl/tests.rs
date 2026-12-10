@@ -3422,9 +3422,9 @@ fn parallel_copies_need_a_temporary_only_for_a_cycle() {
             .collect();
         let copies = (0..4).map(|k| copy(names[k], sources[k])).collect::<Vec<_>>();
         let (run, scoped) = sequential_copies(copies);
-        let mut env: std::collections::HashMap<String, u32> =
+        let mut env: crate::fxhash::FxHashMap<String, u32> =
             names.iter().enumerate().map(|(k, n)| (n.to_string(), 10 + k as u32)).collect();
-        let read = |env: &std::collections::HashMap<String, u32>, s: &str| -> u32 {
+        let read = |env: &crate::fxhash::FxHashMap<String, u32>, s: &str| -> u32 {
             if s == "0x63u" { 99 } else { env[s] }
         };
         let want: Vec<u32> = sources.iter().map(|s| read(&env, s)).collect();

@@ -12,7 +12,7 @@
 //! (or typed) back to the heap path, in a uniform branch beside the window's
 //! unconditional read. What the host binds is `backend/metal_const_window.rs`'s.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::super::const_window::{self as cw, Affine, MAX_BYTES, Mode};
 use super::super::shader::{SLOT_CONST_WINDOW_FAULTS, USER_CONST_WINDOW_HEAP, USER_CONST_WINDOW_ROWS};
@@ -169,7 +169,7 @@ impl<'a> Lower<'a> {
             return Ok(out);
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: FxHashMap<u32, V> = FxHashMap::default();
         let mut out = Vec::new();
         for k in 0..count {
             let x = match constant {
@@ -271,7 +271,7 @@ impl<'a> Lower<'a> {
         let h = self.s.root_cbv_handle(self.windows[k].slot);
         let rows = self.host_word(RootType::Other(USER_CONST_WINDOW_ROWS), k as u8, 0);
         let zero = self.s.m.i32(0);
-        let mut loaded: HashMap<u32, (V, V)> = HashMap::new();
+        let mut loaded: FxHashMap<u32, (V, V)> = FxHashMap::default();
         let mut out = Vec::new();
         for j in 0..count {
             let at = byte + 4 * j;
@@ -384,7 +384,7 @@ impl<'a> Lower<'a> {
     /// `count` dwords at `byte` of window `k`'s root CBV, read in block `c`.
     fn window_dwords(&mut self, k: usize, c: usize, byte: u32, count: u32) -> Vec<V> {
         let h = self.s.root_cbv_handle(self.windows[k].slot);
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: FxHashMap<u32, V> = FxHashMap::default();
         let mut out = Vec::new();
         for j in 0..count {
             let at = byte + 4 * j;

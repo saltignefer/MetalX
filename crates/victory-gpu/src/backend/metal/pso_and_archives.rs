@@ -22,7 +22,7 @@ impl MetalBackend {
         let key = compute_pso_key(&shader.hash);
         let outcome = self.compiler.compute.request_blocking(key, &self.pso_compiler, || {
             let shader = shader.clone();
-            Ok(self.compiler.prepare_compute(key, move || convert_compute(&shader)))
+            Ok(self.compiler.prepare_compute(key, None, false, move || convert_compute(&shader)))
         });
         match fast_mode {
             super::metal_plan_pso_depth_fast::Mode::Off => {}
@@ -49,9 +49,10 @@ impl MetalBackend {
         outcome
     }
 
+    /// The pipeline a dispatch of `p` recorded now runs (`VICTORY_AB`'s side, [`ab_shader`]).
     pub(crate) fn compute_pipeline(&self, p: &HostPipeline) -> Outcome<MetalCompute> {
         let stage = p.stages.first().filter(|_| p.compute).ok_or(Unavailable::Refused)?;
-        self.compute_pipeline_shader(&stage.shader)
+        self.compute_pipeline_side(&stage.shader, ab_shader::dispatch_side(&stage.shader))
     }
 
     pub(in crate::backend) fn request_archive_save(&self) {
@@ -189,9 +190,12 @@ pub(crate) fn prewarm_pipeline(key: usize, shaders: &[Arc<Shader>], graphics: Op
                 return false;
             }
             if !super::metal_shutdown::requested() {
+                let warmed = Arc::clone(&shader);
                 metal.compiler.compute.prewarm(key, &metal.pso_compiler, true, || {
-                    Ok(metal.compiler.prepare_compute(key, move || convert_compute(&shader)))
+                    Ok(metal.compiler.prepare_compute(key, None, false, move || convert_compute(&warmed)))
                 });
+                // `VICTORY_AB` shader lever: both sides' pipelines too
+                metal.prewarm_sides(&shader);
             }
             true
         };
@@ -226,7 +230,8 @@ fn convert_compute(shader: &Shader) -> Result<ConvertedCompute, String> {
     describe_job(|| format!("compute={}", shader.hash));
     let t = shader.translated().ok_or("compute shader did not translate")?;
     set_phase(Phase::Msc);
-    let converted = convert_cached(&t.host, Stage::Compute)?;
+    let compat = crate::msc_bounds::compat(t.msc_bounds);
+    let converted = convert_cached_compat(&t.host, Stage::Compute, compat)?;
     let uav_offsets = super::metal_render::uav_root_offsets(&t.host, &converted.top_level);
     // The program only for direct MSL (`VICTORY_SHADER_DIRECT_MSL=1`, or `rt_only` and a ray
     // query): otherwise a frontend whose facts came from disk (`frontend::fast_shader_hit`)
@@ -246,6 +251,7 @@ fn convert_compute(shader: &Shader) -> Result<ConvertedCompute, String> {
         uav_offsets,
         direct,
         direct_wanted,
+        compat,
     })
 }
 
@@ -397,9 +403,13 @@ impl PipelineCompiler {
         });
     }
 
-    fn prepare_compute(
+    /// `ab_side`: the `VICTORY_AB` side the pipeline serves ([`ab_shader`]), `None` for the
+    /// ordinary one. `ab_differ`: true when the paired sides produce differing code.
+    pub(super) fn prepare_compute(
         self: &Arc<Self>,
         key: PsoKey,
+        ab_side: Option<u8>,
+        ab_differ: bool,
         convert: impl FnOnce() -> Result<ConvertedCompute, String> + Send + 'static,
     ) -> Prepared<MetalCompute> {
         let compiler = self.clone();
@@ -410,7 +420,7 @@ impl PipelineCompiler {
                 // `compute_pso`'s archive phase does ([`archive_phase`]).
                 set_phase(Phase::Translate);
                 compiler.failures.compile(key, || {
-                    let ConvertedCompute { shader, image_stores, stores, uav_offsets: (uav_table_offsets, uav_root_offsets), direct, direct_wanted } = convert()?;
+                    let ConvertedCompute { shader, image_stores, stores, uav_offsets: (uav_table_offsets, uav_root_offsets), direct, direct_wanted, compat } = convert()?;
                     let _pool = victory_metal::Pool::new();
                     let capture = super::metal_shader_capture::enabled();
                     let mut candidate = None;
@@ -440,6 +450,9 @@ impl PipelineCompiler {
                         uav_root_offsets,
                         top_level: shader.top_level.clone(),
                         capture_pair,
+                        ab_side,
+                        ab_differ,
+                        msc_compat: compat.filter(|_| !used_direct),
                     })
                 })
             }),
@@ -908,6 +921,10 @@ impl FailedPsos {
         if victory_shader::emit::typed_buf_v2() {
             build.update(b"VICTORY_SHADER_TYPED_BUF_V2=1");
         }
+        // Register-index waterfalls as each lane's own index (default off): hashed only when on.
+        if let Some(own) = victory_shader::emit::own_index_waterfall::key() {
+            build.update(own.as_bytes());
+        }
         // And for W12-155's exact wave32 form with waterfalls (default off): hashed only when on.
         if let Some(proven) = victory_shader::emit::wave32_proven_key() {
             build.update(b"VICTORY_SHADER_WAVE32_PROVEN=");
@@ -921,6 +938,10 @@ impl FailedPsos {
         if victory_shader::emit::poison_exact() {
             build.update(b"VICTORY_SHADER_POISON_EXACT=1");
             build.update(&[u8::from(victory_shader::emit::host_shared_size_queries())]);
+        }
+        // And for the six-instruction `v_cvt_u32_f32` (`emit::cvt_lean`, default off).
+        if victory_shader::emit::cvt_lean() {
+            build.update(b"VICTORY_SHADER_CVT_LEAN=1");
         }
         // And for W12-183's v2 of W12-155's exact wave32 form (default off): hashed only when on.
         if let Some(v2) = victory_shader::emit::wave32_proven_v2_key() {
@@ -1374,14 +1395,17 @@ pub(crate) fn msc_cache_dir() -> Option<&'static Path> {
     }).as_deref()
 }
 
-/// The key hashes the DXIL, root signature and converter version.
-fn msc_cache_key(
+/// The key hashes the DXIL, root signature and converter version, with the compatibility
+/// flags `compat` of a `VICTORY_AB` side (`None`: the run's; a side with the run's flags
+/// keys as the run, `victory_metal::msc::converter_fingerprint_for`).
+pub(super) fn msc_cache_key(
     dxil: &[u8],
     params: &[RootParam],
     samplers: &[StaticSampler],
+    compat: Option<u32>,
 ) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
-    h.update(victory_metal::msc::converter_fingerprint().as_bytes());
+    h.update(victory_metal::msc::converter_fingerprint_for(compat).as_bytes());
     h.update(dxil);
     h.update(format!("{params:?}{samplers:?}").as_bytes());
     h.finalize()
@@ -1487,7 +1511,7 @@ impl Census {
                 _ => continue,
             };
             let Some(t) = s.translated() else { continue };
-            match convert_cached(&t.host, stage).and_then(|c| {
+            match convert_cached(t, stage).and_then(|c| {
                 m.compiler.library(&c.metallib).map(|l| (l, c.entry.clone())).map_err(|e| e.to_string())
             }) {
                 Ok(lib) => {
@@ -1571,13 +1595,22 @@ pub(crate) fn bind_static_samplers(c: &mut Converted, root_params: usize, sample
     false
 }
 
-/// Share decoded and freshly converted stages across PSO variants.
-pub(crate) fn convert_cached(host: &HostShader, stage: Stage) -> Result<Arc<Converted>, String> {
+/// Share decoded and freshly converted stages across PSO variants. A program
+/// `VICTORY_MSC_BOUNDS_SHADERS` lists converts with the bounds check ([`crate::msc_bounds`]).
+pub(crate) fn convert_cached(t: &crate::pipeline::Translated, stage: Stage) -> Result<Arc<Converted>, String> {
+    convert_cached_compat(&t.host, stage, crate::msc_bounds::compat(t.msc_bounds))
+}
+
+/// [`convert_cached`] with the compatibility flags `compat` (`None`: the run's).
+pub(super) fn convert_cached_compat(host: &HostShader, stage: Stage, compat: Option<u32>) -> Result<Arc<Converted>, String> {
     let params = root_params(host);
     let samplers = static_samplers(host);
-    let key = msc_cache_key(&host.dxil, &params, &samplers);
+    let key = msc_cache_key(&host.dxil, &params, &samplers, compat);
     super::metal_static_samplers::get_bound(&CONVERSIONS, (key, stage as u32), backend_made, || {
-        let mut converted = load_or_convert(&host.dxil, stage, &params, &samplers, key, false)?;
+        let mut converted = load_or_convert(&host.dxil, stage, &params, &samplers, key, false, compat)?;
+        if compat.is_some() {
+            crate::msc_bounds::note_converted(stage);
+        }
         let shader = &key.to_hex()[..32];
         let waiting = !bind_static_samplers(&mut converted, params.len(), &samplers, shader);
         let bytes = size_of::<Converted>()
@@ -1591,15 +1624,17 @@ pub(crate) fn convert_cached(host: &HostShader, stage: Stage) -> Result<Arc<Conv
     })
 }
 
+/// `compat`: the compatibility flags ([`convert_cached_compat`]; `None`: the run's).
 pub(super) fn convert_with_cache(
     host: &HostShader,
     stage: Stage,
     require_cache: bool,
+    compat: Option<u32>,
 ) -> Result<Converted, String> {
     let params = root_params(host);
     let samplers = static_samplers(host);
-    let key = msc_cache_key(&host.dxil, &params, &samplers);
-    load_or_convert(&host.dxil, stage, &params, &samplers, key, require_cache)
+    let key = msc_cache_key(&host.dxil, &params, &samplers, compat);
+    load_or_convert(&host.dxil, stage, &params, &samplers, key, require_cache, compat)
 }
 
 fn load_or_convert(
@@ -1609,6 +1644,7 @@ fn load_or_convert(
     samplers: &[StaticSampler],
     key: blake3::Hash,
     require_cache: bool,
+    compat: Option<u32>,
 ) -> Result<Converted, String> {
     let path = msc_cache_dir().map(|dir| {
         let suffix = if stage == Stage::Compute { "vmsc".into() } else { format!("{stage:?}.vmsc") };
@@ -1625,7 +1661,7 @@ fn load_or_convert(
         return Ok(c);
     }
     let start = Instant::now();
-    let result = victory_metal::msc::convert(dxil, stage, params, samplers);
+    let result = victory_metal::msc::convert_with_compat(dxil, stage, params, samplers, compat);
     CompileStats::time(&STATS.msc_us, start.elapsed());
     let c = result.map_err(|e| e.to_string())?;
     if let Some(path) = &path

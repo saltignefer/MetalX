@@ -45,7 +45,7 @@ mod pure_slots;
 mod buffer_pure_fast;
 mod prepare_ordinary;
 mod direct_pin;
-pub(crate) use pure_slots::{cbv_write_through, record_prep_close, write_ahead};
+pub(crate) use pure_slots::{cbv_write_through, pool_write_resolve, record_prep_close, write_ahead};
 mod tex_evict;
 mod heaps_lock;
 mod heap_wt;
@@ -64,6 +64,8 @@ mod residency_and_retire;
 mod heaps_and_pins;
 mod view_and_sampler_caches;
 mod pso_and_archives;
+mod ab_shader;
+pub(crate) use ab_shader::{AbPair, bounds_checked as ab_bounds_checked, dispatch_side as ab_dispatch_side};
 #[cfg(test)]
 mod tests;
 pub(crate) use descriptor_sync::*;
@@ -190,12 +192,10 @@ pub(crate) enum ProvisionalLevels {
 /// entry with what a hold would have kept wherever a held stamp skips a
 /// write: pending slots, refresh's own checks (any role) and the pure pass
 /// (`pend_stamp_*`, WARN on the first 8).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PendingStamps {
-    Off,
-    Shadow,
-    On,
-}
+pub(crate) use super::metal_pending_fast::{
+    PendingStampDecision, PendingStamps, decide_pending_stamp, pending_stamp_publish_allowed,
+    pending_stamps_for,
+};
 
 /// Where a pending stamp's hold was checked in shadow: the pending loop,
 /// `refresh_slots_locked` (any role), or the pure pass (`pure_pass`).
@@ -639,6 +639,15 @@ pub(crate) struct MetalCompute {
     /// Opt-in shader capture (W12-314, #5906 V5): the MSC and Direct MSL artifacts of the
     /// program, only when `metal_shader_capture::enabled()`; `None` in steady state.
     pub(crate) capture_pair: Option<super::metal_shader_capture::CapturePair>,
+    /// The `VICTORY_AB` side this pipeline serves ([`ab_shader`]); `None`: the ordinary one.
+    pub(crate) ab_side: Option<u8>,
+    /// Whether this `VICTORY_AB` paired program's A and B sides differ (`Pairing::Paired { differ: true }`).
+    /// Used by Part B per-hash GPU profiling to isolate only differing shaders.
+    pub(crate) ab_differ: bool,
+    /// The compatibility flags MSC converted its code with when not the run's (a
+    /// `VICTORY_MSC_COMPAT_FLAGS` side, a program `VICTORY_MSC_BOUNDS_SHADERS` lists); `None`
+    /// for the run's and for direct MSL ([`ab_bounds_checked`]).
+    pub(crate) msc_compat: Option<u32>,
 }
 
 /// One compute dispatch as recorded into a title list: everything resolved
@@ -700,6 +709,12 @@ pub(crate) struct MetalCmd {
     /// `VICTORY_RT_USE_HEAPS`: what this (lifted) dispatch's encoder makes
     /// resident, once; `None` with the switch off or for a dispatch not lifted.
     pub(crate) rt_uses: Option<Arc<crate::rt_use_heaps::UseSet>>,
+    /// `VICTORY_METAL_BARRIER_ACCESS_CENSUS`: `(list_handle, op_index)` of this
+    /// dispatch in its recording command list; `None` with the switch off.
+    pub(crate) barrier_access: Option<(Arc<super::metal_barrier_access::ListHandle>, u32)>,
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: unexact class (`T`/`B`/`W`) and resolved
+    /// named binding slots for unexact dispatches; `None` when off or exact.
+    pub(crate) census_info: Option<Box<super::metal_deps_census::CensusComputeInfo>>,
 }
 
 #[derive(Clone)]
@@ -1930,8 +1945,16 @@ use super::metal_archive_prefix::{
 };
 
 fn compute_pso_key(hash: &str) -> PsoKey {
-    // The archive and disk key, remembered with VICTORY_METAL_OP_PLAN_FAST.
-    super::metal_pso_worker::memo_pso_key(hash, |hash| *blake3::hash(hash.as_bytes()).as_bytes())
+    // The archive and disk key, remembered with VICTORY_METAL_OP_PLAN_FAST. A program converted
+    // with the bounds check on top of the run's flags (`VICTORY_MSC_BOUNDS_SHADERS`) keys apart;
+    // every other key is the one from before the list.
+    super::metal_pso_worker::memo_pso_key(hash, |hash| {
+        if crate::msc_bounds::raises(hash) {
+            *blake3::hash(format!("{hash} msc-bounds").as_bytes()).as_bytes()
+        } else {
+            *blake3::hash(hash.as_bytes()).as_bytes()
+        }
+    })
 }
 
 struct ConvertedCompute {
@@ -1944,6 +1967,8 @@ struct ConvertedCompute {
     /// Whether direct MSL asked for the program (`metal_direct_msl::wants`): with `direct`
     /// `None`, the printer refused it.
     direct_wanted: bool,
+    /// The compatibility flags `shader` was converted with (`None`: the run's).
+    compat: Option<u32>,
 }
 
 type ArchiveSlot = OnceLock<Option<Mutex<PipelineArchive>>>;

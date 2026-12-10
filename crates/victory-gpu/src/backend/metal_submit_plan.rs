@@ -1252,7 +1252,7 @@ pub(crate) struct LoggedBarrier {
 /// `COMMON` (0) is promoted to a shader resource on first use.
 const OUT_OF_SHADER_REACH: u32 = 0x4 | 0x10 | 0x20 | 0x400 | 0x800 | 0x1000 | 0x2000;
 
-fn out_of_reach(state: u32) -> bool {
+pub(crate) fn out_of_reach(state: u32) -> bool {
     state != 0 && state & !OUT_OF_SHADER_REACH == 0
 }
 
@@ -7176,9 +7176,27 @@ pub(crate) struct DeferredSlot {
 
 /// `VICTORY_METAL_DEFERRED_PLAN_FLAT=1`: deduplicate a boundary's slot
 /// references with per-heap dense stamp arrays instead of hashing each one.
+/// Unset (or empty) defaults on for Series S (`VICTORY_CONSOLE=series-s`)
+/// without native ray tracing (`VICTORY_RT != native`); explicit `0`/`off`
+/// keeps it off, and Series X or native RT keep it off by default.
+pub(super) fn deferred_plan_flat_for(
+    value: Option<&str>,
+    console: crate::console::Console,
+    rt: crate::rt::Mode,
+) -> bool {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty());
+    match trimmed {
+        Some(v) => v == "1",
+        None => super::metal_async_queue::series_default(None, console, rt),
+    }
+}
+
 pub(super) fn deferred_plan_flat() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_DEFERRED_PLAN_FLAT").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_METAL_DEFERRED_PLAN_FLAT").ok();
+        deferred_plan_flat_for(raw.as_deref(), crate::console::current(), crate::rt::mode())
+    })
 }
 
 /// Slots at or past this index go to the hashed overflow, so a stray index
@@ -7859,5 +7877,22 @@ mod op_plan_fast_tests {
             }
             assert_eq!(epoch_plan.position(79_365_376, 777_777), None);
         }
+    }
+
+    #[test]
+    fn deferred_plan_flat_defaults_on_for_series_s_non_native_only() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        use crate::rt::Mode::{Log, Native, Off};
+
+        assert!(deferred_plan_flat_for(None, SeriesS, Off));
+        assert!(deferred_plan_flat_for(None, SeriesS, Log));
+        assert!(deferred_plan_flat_for(Some("  "), SeriesS, Off));
+        assert!(!deferred_plan_flat_for(None, SeriesS, Native));
+        assert!(!deferred_plan_flat_for(None, SeriesX, Off));
+        assert!(!deferred_plan_flat_for(None, SeriesX, Native));
+        assert!(!deferred_plan_flat_for(Some("0"), SeriesS, Off));
+        assert!(!deferred_plan_flat_for(Some("off"), SeriesS, Off));
+        assert!(deferred_plan_flat_for(Some("1"), SeriesX, Native));
+        assert!(deferred_plan_flat_for(Some("1"), SeriesS, Native));
     }
 }

@@ -621,14 +621,24 @@ mod bridge {
             label: label.as_ref().map_or(0, |label| label.as_ptr() as u64),
         };
         let start = crate::frame_profile::enabled().then(std::time::Instant::now);
+        // With the GPU profile on, its encoders sample their GPU time
+        // (`Kind::Accel`) in the same pass, never as a ticket; otherwise,
+        // or when it cannot, the plain call.
+        let splits = ops.iter().filter(|op| op.op_type == OpType::Split as u16).count();
+        let profiled = crate::gpu_profile::encode_accel_live(
+            cb.gpu_profile_ref(),
+            u32::try_from(splits + 1).unwrap_or(u32::MAX),
+            &mut params,
+            |done| encoders_made(ops, done),
+        );
         // SAFETY: rt.h's signature; the buffer, ops, uses, fence and label
         // live through the call, and the caller's contract covers the
         // handles and geometries the ops name.
-        let done = unsafe {
+        let done = profiled.unwrap_or_else(|| unsafe {
             core::mem::transmute::<usize, unsafe extern "C" fn(*mut EncodeParams) -> u32>(f)(
                 &mut params,
             )
-        };
+        });
         if let Some(start) = start {
             let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             ENCODE_CROSS_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);

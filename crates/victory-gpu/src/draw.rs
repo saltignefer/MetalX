@@ -566,6 +566,7 @@ impl CommandPool {
                     cmd.grid = ComputeGrid::Direct([0; 3]);
                     cmd.ambient = None;
                     cmd.guest_roots.clear();
+                    cmd.barrier_access = None;
                 }),
                 _ => {}
             }
@@ -897,6 +898,22 @@ pub(crate) struct State {
     pub(crate) metal_drops: crate::backend::metal_direct_indirect::ListDrops,
     #[cfg(windows)]
     pub(crate) depth_write_scope: crate::backend::metal_depth_access::DepthWriteScope<crate::backend::metal_texture::MetalTexture>,
+    /// `VICTORY_METAL_STATE_CONTRACT`: this recording's transitions and exact texture accesses.
+    #[cfg(windows)]
+    pub(crate) state_contract: crate::backend::metal_state_contract::ListEvents,
+    /// `VICTORY_METAL_STATE_CONTRACT`: frozen snapshot and bound view heap from `Close()`,
+    /// replayed in execution order at `ExecuteCommandLists`.
+    #[cfg(windows)]
+    pub(crate) state_contract_frozen: Option<(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)>,
+    /// `VICTORY_METAL_DEPS_CENSUS`: this recording's barrier events and unexact-compute reasons.
+    #[cfg(windows)]
+    pub(crate) deps_census: crate::backend::metal_deps_census::ListBarriers,
+    /// `VICTORY_METAL_DEPS_CENSUS`: frozen snapshot from `Close()`, replayed at `ExecuteCommandLists`.
+    #[cfg(windows)]
+    pub(crate) deps_census_frozen: Option<std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>>,
+    /// `VICTORY_METAL_BARRIER_ACCESS_CENSUS`: this recording's enhanced barrier log.
+    #[cfg(windows)]
+    pub(crate) barrier_access: crate::backend::metal_barrier_access::ListRecorder,
     #[cfg(windows)]
     metal_bind: MetalBindCache,
     command_pool: CommandPool,
@@ -1335,6 +1352,163 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    /// `VICTORY_METAL_STATE_CONTRACT`: the exact texture accesses of one
+    /// recorded op (module docs of [`crate::backend::metal_state_contract`]):
+    /// color and depth attachments (`depth`: with its depth plane read-only),
+    /// and the texture views of exact view-heap slots and explicit image slots.
+    #[cfg(windows)]
+    fn note_state_contract(
+        &mut self,
+        shader: &str,
+        targets: &[Option<crate::backend::metal_render::MetalTargetRef>],
+        depth: Option<(&crate::backend::metal_render::MetalTargetRef, bool)>,
+        heap_slots: Option<&[u32]>,
+        images: &crate::backend::metal_depth_sync::DepthImageSlots,
+    ) {
+        use crate::backend::metal_state_contract::{
+            Access, Event, SubresourceRange, slot_texture, target_subresource_range, texture_identity,
+        };
+        let shader = shader.get(..16).and_then(|h| u64::from_str_radix(h, 16).ok()).unwrap_or(0);
+        let events = &mut self.state_contract;
+        let mut push = |resource: usize, texture: u64, access: Access, range: SubresourceRange| {
+            if texture != 0 {
+                events.push(Event::Access { texture, resource, access, shader, range });
+            }
+        };
+        for target in targets.iter().flatten() {
+            push(
+                target.resource,
+                texture_identity(target.resource),
+                Access::Color,
+                target_subresource_range(target.level, target.slice),
+            );
+        }
+        if let Some((target, read_only)) = depth {
+            push(
+                target.resource,
+                texture_identity(target.resource),
+                if read_only { Access::DepthReadOnly } else { Access::Depth },
+                target_subresource_range(target.level, target.slice),
+            );
+        }
+        let mut slots: Vec<u32> = heap_slots.into_iter().flatten()
+            .chain(images.reads.iter().flatten())
+            .chain(images.writes.iter().flatten())
+            .copied()
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut misses = 0;
+        for slot in slots {
+            match slot_texture(self.heaps[0], slot) {
+                Ok(Some((resource, texture, uav, range))) => {
+                    push(resource, texture, if uav { Access::Uav } else { Access::Srv }, range);
+                }
+                Ok(None) => {}
+                Err(()) => misses += 1,
+            }
+        }
+        for _ in 0..misses {
+            self.state_contract.slot_miss();
+        }
+    }
+
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: resolves the draw's view-heap and explicit image slots
+    /// into `(texture_identity, is_uav)` pairs plus an [`UnexactClass`] (`Exact`/`T`/`B`/`W`,
+    /// never called when off).
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_census_draw_textures(
+        &self,
+        heap_slots: Option<&[u32]>,
+        primary_exact: bool,
+        pixel_exact: bool,
+        primary_shader: &std::sync::Arc<crate::pipeline::Shader>,
+        primary_tr: &crate::pipeline::Translated,
+        pixel_shader: Option<&std::sync::Arc<crate::pipeline::Shader>>,
+        pixel_tr: Option<&crate::pipeline::Translated>,
+        images: &crate::backend::metal_depth_sync::DepthImageSlots,
+    ) -> crate::backend::metal_deps_census::DrawCensusTextures {
+        use crate::backend::metal_deps_census::{DrawCensusTextures, UnexactClass};
+        use crate::backend::metal_state_contract::slot_texture;
+        let mut class = UnexactClass::Exact;
+        let mut slots: Vec<u32> = Vec::new();
+        if let Some(hs) = heap_slots {
+            slots.extend_from_slice(hs);
+        } else {
+            if primary_exact {
+                slots.extend_from_slice(&self.metal_bind.stages[0].borrow().exact_slots);
+            } else {
+                let (_, c, bindings) = self.metal_stage_unexact_info(false, primary_shader, primary_tr);
+                class = class.max(c);
+                if c == UnexactClass::T {
+                    for (binding, _) in bindings {
+                        if let Some(slot) = self.metal_binding_slot_for(false, self.heaps[0], binding) {
+                            slots.push(slot);
+                        } else {
+                            class = class.max(UnexactClass::W);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let (Some(ps), Some(tr)) = (pixel_shader, pixel_tr) {
+                if pixel_exact {
+                    slots.extend_from_slice(&self.metal_bind.stages[1].borrow().exact_slots);
+                } else {
+                    let (_, c, bindings) = self.metal_stage_unexact_info(false, ps, tr);
+                    class = class.max(c);
+                    if c == UnexactClass::T {
+                        for (binding, _) in bindings {
+                            if let Some(slot) = self.metal_binding_slot_for(false, self.heaps[0], binding) {
+                                slots.push(slot);
+                            } else {
+                                class = class.max(UnexactClass::W);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if images.reads.is_none() || images.writes.is_none() {
+            class = class.max(UnexactClass::W);
+        }
+        slots.extend(images.reads.iter().flatten().copied());
+        slots.extend(images.writes.iter().flatten().copied());
+        slots.sort_unstable();
+        slots.dedup();
+        let mut textures = Vec::new();
+        for slot in slots {
+            match slot_texture(self.heaps[0], slot) {
+                Ok(Some((_resource, texture, uav, _range))) if texture != 0 => {
+                    textures.push((texture, uav));
+                }
+                Ok(_) => {}
+                Err(()) => class = class.max(UnexactClass::W),
+            }
+        }
+        textures.sort_unstable();
+        textures.dedup();
+        DrawCensusTextures { textures, class }
+    }
+
+    /// `VICTORY_METAL_STATE_CONTRACT`: freezes this recording's events at the list's
+    /// close so they can be applied in execution order at `ExecuteCommandLists`
+    /// (including repeated executions before `Reset`).
+    #[cfg(windows)]
+    pub(crate) fn freeze_state_contract(&mut self) {
+        let events = std::mem::take(&mut self.state_contract);
+        self.state_contract_frozen = (!events.is_empty()).then(|| (std::sync::Arc::new(events), self.heaps[0]));
+    }
+
+    /// `VICTORY_METAL_DEPS_CENSUS`: freezes this recording's barrier & unexact-compute log at `Close()`.
+    #[cfg(windows)]
+    pub(crate) fn freeze_deps_census(&mut self) {
+        let events = std::mem::take(&mut self.deps_census);
+        self.deps_census_frozen = (!events.is_empty()).then(|| std::sync::Arc::new(events));
+    }
+
     #[cfg(windows)]
     pub(crate) fn finish_metal_recording(&mut self) {
         self.metal_bind.clear_recording();
@@ -3210,6 +3384,8 @@ impl State {
         crate::backend::metal_plan_pso_depth_fast::pre_dedup_deferred_slots_gated(&mut deferred_slots);
         let rt_probe = crate::rt_gpu_probe::take(heap_buffer.as_ref());
         let rt_uses = crate::rt_use_heaps::at_push(&stage.shader, &t.host);
+        let barrier_access = crate::backend::metal_barrier_access::tracking_enabled()
+            .then(|| self.barrier_access.tag_op(self.metal.len() as u32));
         self.metal.push(crate::backend::metal_render::MetalOp::Compute(std::sync::Arc::new(
             crate::backend::metal::MetalCmd {
                 pso: mp,
@@ -3232,6 +3408,8 @@ impl State {
                 resolve_slots,
                 rt_probe,
                 rt_uses,
+                barrier_access,
+                census_info: None,
             },
         )));
         Ok(())
@@ -3675,6 +3853,70 @@ impl State {
         Some(())
     }
 
+    /// Classifies why [`Self::metal_heap_slots`] returned `None` for a shader stage
+    /// (`VICTORY_METAL_DEPS_CENSUS=1` only; never called when off or when `exact == true`).
+    /// Returns `(reason, class, bindings)` where `bindings` are populated when `class == T`.
+    #[cfg(windows)]
+    fn metal_stage_unexact_info(
+        &self,
+        compute: bool,
+        shader: &std::sync::Arc<crate::pipeline::Shader>,
+        t: &crate::pipeline::Translated,
+    ) -> (
+        crate::backend::metal_deps_census::UnexactReason,
+        crate::backend::metal_deps_census::UnexactClass,
+        Vec<(crate::backend::metal_ccs_summary::TableBinding, bool)>,
+    ) {
+        use crate::backend::metal_deps_census::{
+            UnexactClass, UnexactReason, UnexactShaderInfo, classify_unexact_analysis,
+        };
+        let Some(access) = metal_heap_access(shader) else {
+            let info = shader.cached_heap_unexact_info(|| {
+                let Ok(frontend) = shader.frontend().as_ref() else {
+                    return UnexactShaderInfo { reason: UnexactReason::NoFrontend, class: UnexactClass::W, bindings: Vec::new() };
+                };
+                let container = shader.container();
+                let Ok(program) = frontend.program(container) else {
+                    return UnexactShaderInfo { reason: UnexactReason::NoProgram, class: UnexactClass::W, bindings: Vec::new() };
+                };
+                let Some(analysis) = crate::backend::metal_heap_access::analyze(program, container) else {
+                    return UnexactShaderInfo { reason: UnexactReason::NoAnalysis, class: UnexactClass::W, bindings: Vec::new() };
+                };
+                let reason = if analysis.heap_access().is_none() {
+                    UnexactReason::HeapUnresolved
+                } else {
+                    UnexactReason::Other
+                };
+                let (class, bindings) = classify_unexact_analysis(&analysis);
+                UnexactShaderInfo { reason, class, bindings }
+            });
+            return (info.reason, info.class, info.bindings.clone());
+        };
+        if access.indexed != t.host.root_indexed_views {
+            return (UnexactReason::IndexedMismatch, UnexactClass::W, Vec::new());
+        }
+        let check = |root: u8| -> Result<(), UnexactReason> {
+            let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(root)) else {
+                return Err(UnexactReason::RootNotTable);
+            };
+            if self.heap_of(*table).is_none() {
+                return Err(UnexactReason::HeapMiss);
+            }
+            Ok(())
+        };
+        for &(root, _) in &access.tables {
+            if let Err(reason) = check(root) {
+                return (reason, UnexactClass::W, Vec::new());
+            }
+        }
+        for index in &access.indexed {
+            if let Err(reason) = check(index.table_slot) {
+                return (reason, UnexactClass::W, Vec::new());
+            }
+        }
+        (UnexactReason::Other, UnexactClass::W, Vec::new())
+    }
+
     fn metal_indirect_writes(
         &self,
         shader: &crate::pipeline::Shader,
@@ -3753,8 +3995,8 @@ impl State {
     /// it (the same arithmetic as [`Self::metal_heap_slots`]); `None` for a
     /// table not bound into the view heap `view_heap`.
     #[cfg(windows)]
-    fn metal_binding_slot(&self, view_heap: usize, binding: crate::backend::metal_ccs_summary::TableBinding) -> Option<u32> {
-        let Root::Table(base) = self.roots_ref(true).get(usize::from(binding.slot))? else { return None };
+    fn metal_binding_slot_for(&self, compute: bool, view_heap: usize, binding: crate::backend::metal_ccs_summary::TableBinding) -> Option<u32> {
+        let Root::Table(base) = self.roots_ref(compute).get(usize::from(binding.slot))? else { return None };
         let heap = self.heap_of(*base)?;
         if heap.samplers() || view_heap != std::ptr::from_ref(heap) as usize {
             return None;
@@ -3762,6 +4004,11 @@ impl State {
         let index = ((*base - heap.start) as u32).wrapping_add(binding.offset) / 32;
         let limit = victory_shader::emit::view_heap_limit();
         Some(if limit == 0 { index } else { index.min(limit) })
+    }
+
+    #[cfg(windows)]
+    fn metal_binding_slot(&self, view_heap: usize, binding: crate::backend::metal_ccs_summary::TableBinding) -> Option<u32> {
+        self.metal_binding_slot_for(true, view_heap, binding)
     }
 
     /// `VICTORY_METAL_RT_RESOLVE_EXACT`: the slots a ray-resolve dispatch with
@@ -4357,8 +4604,12 @@ impl State {
         let Some(cs) = spec.shaders.iter().find(|s| s.stage == "compute") else {
             return drop("no compute shader");
         };
-        let cached = self.metal_bind.compute.iter().position(|(shader, _, _)| std::sync::Arc::ptr_eq(shader, cs));
-        let mp = match cached.map_or_else(|| m.compute_pipeline_shader(cs), |i| Ok(self.metal_bind.compute[i].1.clone())) {
+        // `VICTORY_AB` shader lever: the side is fixed here, as the dispatch is recorded, and
+        // rides to the encoder in the command's pipeline.
+        let ab_side = crate::backend::metal::ab_dispatch_side(cs);
+        let cached = self.metal_bind.compute.iter()
+            .position(|(shader, mp, _)| std::sync::Arc::ptr_eq(shader, cs) && mp.ab_side == ab_side);
+        let mp = match cached.map_or_else(|| m.compute_pipeline_side(cs, ab_side), |i| Ok(self.metal_bind.compute[i].1.clone())) {
             Ok(pso) => pso,
             Err(error) => {
                 count(Drop::NoPipeline);
@@ -4439,8 +4690,48 @@ impl State {
         laps.lap(crate::free_run::threads::RecordLap::Meta);
         count(Drop::Ran);
         crate::backend::metal_plan_pso_depth_fast::pre_dedup_deferred_slots_gated(&mut heaps.deferred);
+        if crate::backend::metal_state_contract::enabled() {
+            if exact {
+                self.note_state_contract(&cs.hash, &[], None, Some(&heaps.slots), &depth_images);
+            } else {
+                self.state_contract.compute_unexact();
+            }
+        }
+        let census_info = if crate::backend::metal_deps_census::enabled() {
+            use crate::backend::metal_deps_census::{CensusComputeInfo, UnexactClass};
+            let head = crate::backend::metal_deps_census::head_u64(&cs.hash);
+            if exact {
+                self.deps_census.note_dispatch(head, None);
+                None
+            } else {
+                let (reason, mut class, bindings) = self.metal_stage_unexact_info(true, cs, tr);
+                let mut slots = Vec::new();
+                if class == UnexactClass::T {
+                    for (binding, is_write) in bindings {
+                        if let Some(slot) = self.metal_binding_slot_for(true, self.heaps[0], binding) {
+                            slots.push((slot, is_write));
+                        } else {
+                            class = UnexactClass::W;
+                            slots.clear();
+                            break;
+                        }
+                    }
+                    if class == UnexactClass::T {
+                        for &twin in &heaps.twins {
+                            slots.push((twin, false));
+                        }
+                    }
+                }
+                self.deps_census.note_dispatch(head, Some((reason, class)));
+                Some(Box::new(CensusComputeInfo { class, slots }))
+            }
+        } else {
+            None
+        };
         let rt_probe = crate::rt_gpu_probe::take(heaps.views.as_ref());
         let rt_uses = crate::rt_use_heaps::at_push(cs, &tr.host);
+        let barrier_access = crate::backend::metal_barrier_access::tracking_enabled()
+            .then(|| self.barrier_access.tag_op(self.metal.len() as u32));
         self.metal.push(MetalOp::Compute(store_command(recycled, crate::backend::metal::MetalCmd {
             pso: mp,
             heap: heaps.views,
@@ -4462,6 +4753,8 @@ impl State {
             resolve_slots,
             rt_probe,
             rt_uses,
+            barrier_access,
+            census_info,
         })));
         laps.lap(crate::free_run::threads::RecordLap::Push);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -4470,12 +4763,17 @@ impl State {
 
     /// Resolves graphics/mesh pipeline + attachments + root arguments and pushes a `MetalOp::Draw`.
     #[cfg(windows)]
-    fn metal_record_draw(&mut self, call: crate::backend::metal_render::MetalDrawCall, is_mesh: bool) -> bool {
+    fn metal_record_draw(
+        &mut self,
+        call: crate::backend::metal_render::MetalDrawCall,
+        is_mesh: bool,
+        index_start: Option<u32>,
+    ) -> bool {
         if crate::free_run::unrecorded() {
             crate::free_run::note_null(1, 0);
             return true;
         }
-        let Err(reason) = self.try_metal_record_draw(call, is_mesh) else { return true };
+        let Err(reason) = self.try_metal_record_draw(call, is_mesh, index_start) else { return true };
         use crate::backend::metal_telemetry::{self, DropKind};
         let (kind, stage) = if is_mesh { (DropKind::Mesh, "mesh") } else { (DropKind::Draw, "vertex") };
         let hash = crate::pipeline::metal_shader_hash(self.pipeline as This, stage);
@@ -4506,7 +4804,10 @@ impl State {
 
     #[cfg(windows)]
     fn try_metal_record_draw(
-        &mut self, call: crate::backend::metal_render::MetalDrawCall, is_mesh: bool,
+        &mut self,
+        call: crate::backend::metal_render::MetalDrawCall,
+        is_mesh: bool,
+        index_start: Option<u32>,
     ) -> Result<(), &'static str> {
         use crate::backend::metal::backend;
         use crate::backend::metal_render::{MetalDrawCmd, MetalOp};
@@ -4664,6 +4965,16 @@ impl State {
         self.bind_metal_heaps(m, &mut heaps.views, &mut heaps.samplers);
         laps.lap(crate::free_run::threads::RecordLap::Bind);
 
+        if crate::backend::metal_ui_draw_dump::active()
+            && crate::backend::metal_ui_draw_dump::wants_frame(crate::queue::current_title_frame())
+        {
+            self.capture_ui_draw_dump(&mp, &targets, &raster, &call, index_start);
+        }
+        let prompt_override = if crate::backend::metal_prompt_replace::active() {
+            self.try_prompt_replace(&mp, &targets, &raster, &call, index_start)
+        } else {
+            None
+        };
         // Resolve hardware vertex buffers directly from zero-copy title memory,
         // expanding `RECTANGLES` (topology == 17, 3 verts -> 6 verts = 2 tris) on CPU.
         let mut vertex_buffers = reuse_vec(previous.as_deref_mut().map(|cmd| &mut cmd.vertex_buffers));
@@ -4699,7 +5010,63 @@ impl State {
         };
         if !geometry && !is_mesh && mp.vertex_slots != 0 {
             let mut expanded_ok = false;
-            if expand_rects
+            if let Some(mut repl) = prompt_override
+                && let crate::backend::metal_render::MetalDrawCall::DrawIndexed {
+                    instance_count,
+                    base_instance,
+                    ..
+                } = call
+            {
+                for slot in 0..24u32 {
+                    if (mp.vertex_slots & (1u32 << slot)) == 0 {
+                        continue;
+                    }
+                    if slot == repl.vertex_slot {
+                        if staged_count == staged_vbs.len() {
+                            staged_vbs.push((0, Vec::new()));
+                        }
+                        let (binding, dst) = &mut staged_vbs[staged_count];
+                        *binding = msc::VERTEX_BUFFER_BIND_POINT + slot as u8;
+                        *dst = std::mem::take(&mut repl.vertices_bytes);
+                        staged_count += 1;
+                        continue;
+                    }
+                    let v = self.vertex[slot as usize];
+                    if v.address == 0 || v.size == 0 {
+                        continue;
+                    }
+                    if let Some((buf, off)) = crate::backend::metal_dual_name::at(
+                        crate::backend::metal_dual_name::Site::Vertex,
+                        false,
+                        || {
+                            self.metal_bind.window_hint(
+                                m,
+                                v.address,
+                                u64::from(v.size),
+                                Some(&self.metal_bind.vertex_windows[slot as usize]),
+                            )
+                        },
+                    ) {
+                        vertex_buffers.push((msc::VERTEX_BUFFER_BIND_POINT + slot as u8, buf, off));
+                    } else {
+                        crate::backend::metal_picture::count(
+                            crate::backend::metal_picture::Count::VertexBufferUnbound,
+                            1,
+                        );
+                    }
+                }
+                if staged_count != 0 {
+                    call = crate::backend::metal_render::MetalDrawCall::DrawGenerated {
+                        primitive_type: sys::WMTPrimitiveType::WMTPrimitiveTypeTriangle,
+                        indices: repl.indices,
+                        instance_count,
+                        base_vertex: 0,
+                        base_instance,
+                    };
+                    expanded_ok = true;
+                }
+            }
+            if !expanded_ok && expand_rects
                 && let crate::backend::metal_render::MetalDrawCall::Draw { vertex_start, vertex_count, instance_count, base_instance, .. } = call
             {
                 let rects = (vertex_count / 3) as usize;
@@ -4853,6 +5220,29 @@ impl State {
             if mp.pixel_shader.is_some() { heaps.slots.extend_from_slice(&self.metal_bind.stages[1].borrow().exact_slots); }
             heaps.slots
         });
+        if crate::backend::metal_state_contract::enabled() {
+            let shader = spec.shaders.iter().find(|s| s.stage == "pixel").or_else(|| spec.shaders.first()).map_or("", |s| s.hash.as_str());
+            // A pipeline that neither tests nor writes depth or stencil does not touch the bound
+            // attachment (`VICTORY_METAL_OMIT_UNUSED_DS` drops it); one that only tests reads it.
+            let (touched, writes) = mp.depth_stencil_touch();
+            if depth.is_some() && !touched {
+                self.state_contract.ds_untouched();
+            }
+            let depth_access = depth_view.filter(|_| touched).map(|view| view.read_only.depth || !writes);
+            self.note_state_contract(shader, &targets, depth.as_ref().zip(depth_access), heap_slots.as_deref(), &depth_images);
+        }
+        let census_textures = crate::backend::metal_deps_census::enabled().then(|| {
+            Box::new(self.collect_census_draw_textures(
+                heap_slots.as_deref(),
+                primary_exact,
+                pixel_exact,
+                &mp.primary_shader,
+                primary_tr,
+                mp.pixel_shader.as_ref(),
+                mp.pixel_translation.as_deref(),
+                &depth_images,
+            ))
+        });
         laps.lap(crate::free_run::threads::RecordLap::Meta);
         crate::backend::metal_plan_pso_depth_fast::pre_dedup_deferred_slots_gated(&mut heaps.deferred);
         self.metal.push(MetalOp::Draw(store_command(recycled, MetalDrawCmd {
@@ -4879,6 +5269,7 @@ impl State {
             depth_write_scope,
             cbv_write_queries,
             trace_uavs: heaps.trace_uavs,
+            census_textures,
             primary_guest_roots: primary.guest_roots,
             pixel_guest_roots: pixel.guest_roots,
             primary_windows: primary.windows,
@@ -4887,6 +5278,660 @@ impl State {
         laps.lap(crate::free_run::threads::RecordLap::Push);
         DRAWN.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// `VICTORY_METAL_UI_DRAW_DUMP` + `VICTORY_METAL_UI_DRAW_DUMP_FRAME`:
+    /// snapshot candidate Plane 1 UI draw metadata and guest buffers (VB, IB, CBV)
+    /// while the title memory is live; filtered to the exact Plane 1 on `PresentX`.
+    #[cfg(windows)]
+    fn capture_ui_draw_dump(
+        &self,
+        mp: &crate::backend::metal_render::MetalGraphics,
+        targets: &[Option<crate::backend::metal_render::MetalTargetRef>],
+        raster: &crate::backend::metal_render_map::RecordedRaster,
+        call: &crate::backend::metal_render::MetalDrawCall,
+        index_start: Option<u32>,
+    ) {
+        use crate::backend::metal_render::MetalDrawCall;
+        use crate::backend::metal_render_map::d3d12_input_class;
+        use crate::backend::metal_ui_draw_dump::{
+            self as dump, CbvDump, DEFAULT_ROOT_CBV_BYTES, DrawDump, IndexBufferDump,
+            IndirectInfo, MAX_CBV_DUMP_BYTES, MAX_INDEX_DUMP_BYTES, MAX_VERTEX_DUMP_BYTES,
+            ReadStatus, TargetInfo, VertexBufferDump,
+        };
+        use crate::descriptor::View;
+
+        let target_infos: Vec<TargetInfo> = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, t)| {
+                let t = t.as_ref()?;
+                let guest_address = crate::resource::texture_memory(t.resource as This)
+                    .map_or(0, |(addr, _)| addr as u64);
+                Some(TargetInfo {
+                    slot: slot as u32,
+                    resource_key: t.resource,
+                    guest_address,
+                    width: t.texture.desc.width,
+                    height: t.texture.desc.height,
+                    dxgi_format: t.texture.desc.format,
+                    level: t.level,
+                    slice: t.slice,
+                })
+            })
+            .collect();
+        if !dump::is_plane1_candidate(&target_infos) {
+            return;
+        }
+
+        // The title's first index: `Some` only for draws that read the bound index buffer.
+        let start_index = index_start.unwrap_or(0);
+        let mut budget = dump::remaining_budget();
+        let read_guest = |addr: u64, out: &mut [u8]| -> bool {
+            crate::bink_trace::read_memory(addr as usize, out)
+        };
+
+        let (
+            draw_kind,
+            vertex_count,
+            index_count,
+            instance_count,
+            start_vertex,
+            start_instance,
+            base_vertex,
+            mesh_grid,
+            indirect,
+            has_index_buf,
+        ) = match call {
+            MetalDrawCall::Draw {
+                vertex_start,
+                vertex_count,
+                instance_count,
+                base_instance,
+                ..
+            } => (
+                "draw",
+                *vertex_count,
+                0,
+                *instance_count,
+                *vertex_start,
+                *base_instance,
+                0,
+                None,
+                None,
+                false,
+            ),
+            MetalDrawCall::DrawIndexed {
+                index_count,
+                instance_count,
+                base_vertex,
+                base_instance,
+                ..
+            } => (
+                "draw_indexed",
+                0,
+                *index_count,
+                *instance_count,
+                0,
+                *base_instance,
+                *base_vertex,
+                None,
+                None,
+                true,
+            ),
+            MetalDrawCall::DrawGenerated {
+                indices,
+                instance_count,
+                base_vertex,
+                base_instance,
+                ..
+            } => {
+                // A non-indexed console draw (fan, line loop, quads) generates
+                // `first..first + count`: report that vertex range, not the
+                // index buffer a previous indexed draw left bound.
+                let (start_vertex, vertex_count) = match (index_start, indices.iter().min(), indices.iter().max()) {
+                    (None, Some(&lo), Some(&hi)) => (u64::from(lo), u64::from(hi - lo) + 1),
+                    _ => (0, 0),
+                };
+                (
+                    "draw_generated",
+                    vertex_count,
+                    indices.len() as u64,
+                    *instance_count,
+                    start_vertex,
+                    *base_instance,
+                    *base_vertex,
+                    None,
+                    None,
+                    index_start.is_some(),
+                )
+            }
+            MetalDrawCall::DrawIndirect { args, .. } => (
+                "draw_indirect",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some(IndirectInfo {
+                    stride: u64::from(args.stride),
+                    max_count: args.max_count,
+                }),
+                false,
+            ),
+            MetalDrawCall::DrawIndexedIndirect { args, .. } => (
+                "draw_indexed_indirect",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some(IndirectInfo {
+                    stride: u64::from(args.stride),
+                    max_count: args.max_count,
+                }),
+                true,
+            ),
+            MetalDrawCall::DrawExpandedIndirect { expanded, args } => (
+                "draw_expanded_indirect",
+                0,
+                expanded.indices.len() as u64,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some(IndirectInfo {
+                    stride: u64::from(args.stride),
+                    max_count: args.max_count,
+                }),
+                expanded.indexed,
+            ),
+            MetalDrawCall::DrawMesh { grid } => (
+                "draw_mesh",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Some(*grid),
+                None,
+                false,
+            ),
+            MetalDrawCall::DrawMeshIndirect { args } => (
+                "draw_mesh_indirect",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some(IndirectInfo {
+                    stride: u64::from(args.stride),
+                    max_count: args.max_count,
+                }),
+                false,
+            ),
+        };
+
+        // Index buffer (read first so oversized ring-buffer VBs can be sliced around min..=max).
+        let mut indexed_bounds = None;
+        let index_buffer = if has_index_buf {
+            let v = self.index;
+            let (format_name, element_bytes) = dump::index_format_info(v.format);
+            let dump_offset_bytes = u64::from(start_index).saturating_mul(u64::from(element_bytes));
+            let avail = u64::from(v.size).saturating_sub(dump_offset_bytes);
+            let requested = if matches!(call, MetalDrawCall::DrawIndexed { .. }) && index_count > 0 {
+                let drawn = index_count.saturating_mul(u64::from(element_bytes));
+                if v.size > 0 { drawn.min(avail) } else { drawn }
+            } else {
+                avail
+            }
+            .min(usize::MAX as u64) as usize;
+            let (data, status) = dump::read_bounded_bytes(
+                v.address.saturating_add(dump_offset_bytes),
+                requested,
+                MAX_INDEX_DUMP_BYTES,
+                budget,
+                read_guest,
+            );
+            budget = budget.saturating_sub(data.len());
+            indexed_bounds = dump::index_min_max(&data, element_bytes);
+            Some(IndexBufferDump {
+                guest_address: v.address,
+                size_bytes: v.size,
+                dxgi_format: v.format,
+                format_name,
+                element_bytes,
+                dump_offset_bytes,
+                requested_bytes: requested,
+                read_bytes: data.len(),
+                status,
+                file: None,
+                data,
+            })
+        } else {
+            None
+        };
+
+        // Vertex buffers: capture all slots referenced by PSO vertex_slots or input layout.
+        let mut slot_mask = mp.vertex_slots;
+        for elem in &mp.inputs {
+            if elem.input_slot < 24 {
+                slot_mask |= 1u32 << elem.input_slot;
+            }
+        }
+        let mut vertex_buffers = Vec::new();
+        for slot in 0..24u32 {
+            if slot_mask & (1u32 << slot) == 0 {
+                continue;
+            }
+            let v = self.vertex[slot as usize];
+            let elem = mp.inputs.iter().find(|e| e.input_slot == slot);
+            let slot_class = elem.map_or("unknown", |e| dump::slot_class_name(e.slot_class));
+            let is_instance =
+                elem.is_some_and(|e| e.slot_class == d3d12_input_class::PER_INSTANCE_DATA);
+            let step_rate = elem.map_or(0, |e| e.instance_step_rate);
+            let (dump_offset_bytes, requested_bytes) = dump::vertex_dump_range(
+                v.size,
+                v.stride,
+                is_instance,
+                step_rate,
+                start_vertex,
+                vertex_count,
+                start_instance,
+                instance_count,
+                base_vertex,
+                indexed_bounds,
+            );
+            let (data, status) = dump::read_bounded_bytes(
+                v.address.saturating_add(dump_offset_bytes),
+                requested_bytes,
+                MAX_VERTEX_DUMP_BYTES,
+                budget,
+                read_guest,
+            );
+            budget = budget.saturating_sub(data.len());
+            vertex_buffers.push(VertexBufferDump {
+                slot,
+                guest_address: v.address,
+                size_bytes: v.size,
+                stride_bytes: v.stride,
+                slot_class,
+                dump_offset_bytes,
+                requested_bytes,
+                read_bytes: data.len(),
+                status,
+                file: None,
+                data,
+            });
+        }
+
+        // Bound CBVs for primary (VS/MS) and pixel (PS) stages.
+        let roots = self.roots_ref(false);
+        let mut cbvs = Vec::new();
+        let stages: [(&'static str, Option<&[UsedResource]>); 2] = [
+            (
+                if mp.mesh { "mesh" } else { "vertex" },
+                Some(mp.primary_translation.used.as_slice()),
+            ),
+            (
+                "pixel",
+                mp.pixel_translation.as_deref().map(|t| t.used.as_slice()),
+            ),
+        ];
+        for (stage, used_opt) in stages {
+            let Some(used) = used_opt else { continue };
+            for u in used.iter().filter(|u| u.kind == ResourceType::Cbv) {
+                let root_arg = roots.get(usize::from(u.slot));
+                let (binding_kind, table_offset_dwords, guest_address, declared_size_bytes, requested_bytes, data, status) =
+                    match (u.root, root_arg) {
+                        (RootType::Descriptor, Some(&Root::View(va))) => {
+                            let (data, status) = dump::read_bounded_bytes(
+                                va,
+                                DEFAULT_ROOT_CBV_BYTES,
+                                MAX_CBV_DUMP_BYTES,
+                                budget,
+                                read_guest,
+                            );
+                            (
+                                "root_cbv",
+                                None,
+                                va,
+                                None,
+                                DEFAULT_ROOT_CBV_BYTES,
+                                data,
+                                status,
+                            )
+                        }
+                        (RootType::Constants, Some(Root::Constants(words))) => {
+                            let bytes: Vec<u8> =
+                                words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            let len = bytes.len();
+                            let (data, status) = if len == 0 {
+                                (Vec::new(), ReadStatus::Empty)
+                            } else if len > budget {
+                                let take = budget;
+                                (bytes[..take].to_vec(), ReadStatus::BudgetExceeded)
+                            } else {
+                                (bytes, ReadStatus::Ok)
+                            };
+                            (
+                                "root_constants",
+                                None,
+                                0,
+                                Some(len as u32),
+                                len,
+                                data,
+                                status,
+                            )
+                        }
+                        (RootType::Table, Some(&Root::Table(handle))) => {
+                            let view = crate::descriptor::view(
+                                handle + ((u64::from(u.table_offset_dwords) * 4) & !31),
+                            );
+                            match view {
+                                Some(View::Constant(va, sz)) => {
+                                    let req = sz as usize;
+                                    let (data, status) = dump::read_bounded_bytes(
+                                        va,
+                                        req,
+                                        MAX_CBV_DUMP_BYTES,
+                                        budget,
+                                        read_guest,
+                                    );
+                                    (
+                                        "table_cbv",
+                                        Some(u.table_offset_dwords),
+                                        va,
+                                        Some(sz),
+                                        req,
+                                        data,
+                                        status,
+                                    )
+                                }
+                                _ => (
+                                    "table_cbv",
+                                    Some(u.table_offset_dwords),
+                                    0,
+                                    None,
+                                    0,
+                                    Vec::new(),
+                                    ReadStatus::Unmapped,
+                                ),
+                            }
+                        }
+                        _ => (
+                            "unbound",
+                            None,
+                            0,
+                            None,
+                            0,
+                            Vec::new(),
+                            ReadStatus::Unmapped,
+                        ),
+                    };
+                budget = budget.saturating_sub(data.len());
+                cbvs.push(CbvDump {
+                    stage,
+                    binding_kind,
+                    root_slot: u16::from(u.slot),
+                    register_space: 0,
+                    register_index: u.lower_bound,
+                    table_offset_dwords,
+                    guest_address,
+                    declared_size_bytes,
+                    requested_bytes,
+                    read_bytes: data.len(),
+                    status,
+                    file: None,
+                    data,
+                });
+            }
+        }
+
+        dump::stage_draw(DrawDump {
+            vs_hash: mp.primary_shader.hash.clone(),
+            ps_hash: mp.pixel_shader.as_ref().map(|s| s.hash.clone()),
+            primary_stage: if mp.mesh { "mesh" } else { "vertex" },
+            d3d_topology: self.topology,
+            draw_kind,
+            vertex_count,
+            index_count,
+            instance_count,
+            start_vertex,
+            start_index,
+            start_instance,
+            base_vertex_location: base_vertex,
+            mesh_grid,
+            indirect,
+            viewport: raster.viewport,
+            scissor: raster.scissor,
+            targets: target_infos,
+            input_layout: mp.inputs.clone(),
+            vertex_buffers,
+            index_buffer,
+            cbvs,
+        });
+    }
+
+    /// E8 Stage 5b: recognize Plane 1 vector UI `(disc, ring, glyph)` triples,
+    /// emit deduplicated census logs when `VICTORY_INPUT_PROMPTS_CENSUS=1`, and
+    /// build non-mutating replacement VB/IB slices when PlayStation or KeyboardMouse
+    /// prompt replacement is active and a map entry matches.
+    #[cfg(windows)]
+    fn try_prompt_replace(
+        &self,
+        mp: &crate::backend::metal_render::MetalGraphics,
+        targets: &[Option<crate::backend::metal_render::MetalTargetRef>],
+        raster: &crate::backend::metal_render_map::RecordedRaster,
+        call: &crate::backend::metal_render::MetalDrawCall,
+        index_start: Option<u32>,
+    ) -> Option<crate::backend::metal_prompt_replace::PromptDrawOverride> {
+        use crate::backend::metal_prompt_replace::{
+            self as pr, D3D_TOPOLOGY_TRIANGLELIST, DXGI_FORMAT_R16_UINT, MAX_CBV_READ_BYTES,
+            SHAPE_ENTRY_BYTES, UI_VERTEX_STRIDE, UiVertex, ViewportRect,
+        };
+        use crate::backend::metal_render::MetalDrawCall;
+        use crate::backend::metal_ui_draw_dump::{
+            self as dump, MAX_INDEX_DUMP_BYTES, MAX_VERTEX_DUMP_BYTES, TargetInfo,
+        };
+        use crate::descriptor::View;
+
+        if mp.mesh
+            || mp.geometry.is_some()
+            || self.topology != D3D_TOPOLOGY_TRIANGLELIST
+            || self.index.format != DXGI_FORMAT_R16_UINT
+        {
+            return None;
+        }
+        let MetalDrawCall::DrawIndexed {
+            index_count,
+            instance_count: 1,
+            base_vertex,
+            ..
+        } = *call
+        else {
+            return None;
+        };
+        if index_count < 9 || index_count % 3 != 0 {
+            return None;
+        }
+
+        let strides: [u32; 24] = std::array::from_fn(|i| self.vertex[i].stride);
+        let vertex_slot = pr::find_ui_vector_vertex_slot(&mp.inputs, &strides)?;
+
+        let target_infos: Vec<TargetInfo> = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, t)| {
+                let t = t.as_ref()?;
+                let guest_address = crate::resource::texture_memory(t.resource as This)
+                    .map_or(0, |(addr, _)| addr as u64);
+                Some(TargetInfo {
+                    slot: slot as u32,
+                    resource_key: t.resource,
+                    guest_address,
+                    width: t.texture.desc.width,
+                    height: t.texture.desc.height,
+                    dxgi_format: t.texture.desc.format,
+                    level: t.level,
+                    slice: t.slice,
+                })
+            })
+            .collect();
+        if !pr::is_plane1_candidate(&target_infos) {
+            return None;
+        }
+
+        let viewport = match raster.viewport {
+            Some([x, y, w, h, _, _]) if w > 0.0 && h > 0.0 => ViewportRect {
+                x: x as f32,
+                y: y as f32,
+                width: w as f32,
+                height: h as f32,
+            },
+            _ => {
+                let t0 = target_infos.first()?;
+                if t0.width == 0 || t0.height == 0 {
+                    return None;
+                }
+                ViewportRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: t0.width as f32,
+                    height: t0.height as f32,
+                }
+            }
+        };
+
+        let read_guest = |addr: u64, out: &mut [u8]| -> bool {
+            crate::bink_trace::read_memory(addr as usize, out)
+        };
+
+        // Read vertex `b0` CBV holding 64-byte per-shape entries.
+        let roots = self.roots_ref(false);
+        let cbv_u = mp
+            .primary_translation
+            .used
+            .iter()
+            .find(|u| u.kind == ResourceType::Cbv && u.lower_bound == 0)?;
+        let cbv_b0 = match (cbv_u.root, roots.get(usize::from(cbv_u.slot))) {
+            (RootType::Descriptor, Some(&Root::View(va))) => {
+                dump::read_bounded_bytes(
+                    va,
+                    MAX_CBV_READ_BYTES,
+                    MAX_CBV_READ_BYTES,
+                    MAX_CBV_READ_BYTES,
+                    read_guest,
+                )
+                .0
+            }
+            (RootType::Table, Some(&Root::Table(handle))) => {
+                let view = crate::descriptor::view(
+                    handle + ((u64::from(cbv_u.table_offset_dwords) * 4) & !31),
+                );
+                match view {
+                    Some(View::Constant(va, sz)) => {
+                        let req = (sz as usize).min(MAX_CBV_READ_BYTES);
+                        dump::read_bounded_bytes(
+                            va,
+                            req,
+                            MAX_CBV_READ_BYTES,
+                            MAX_CBV_READ_BYTES,
+                            read_guest,
+                        )
+                        .0
+                    }
+                    _ => return None,
+                }
+            }
+            (RootType::Constants, Some(Root::Constants(words))) => {
+                words.iter().flat_map(|w| w.to_le_bytes()).collect()
+            }
+            _ => return None,
+        };
+        if cbv_b0.len() < SHAPE_ENTRY_BYTES * 3 {
+            return None;
+        }
+
+        // Read `R16_UINT` index buffer slice for this draw.
+        let start_index = index_start.unwrap_or(0);
+        let ib_view = self.index;
+        let ib_off = u64::from(start_index).saturating_mul(2);
+        let ib_bytes_needed = usize::try_from(index_count.saturating_mul(2)).ok()?;
+        if ib_bytes_needed == 0 || ib_bytes_needed > MAX_INDEX_DUMP_BYTES {
+            return None;
+        }
+        let (ib_data, _) = dump::read_bounded_bytes(
+            ib_view.address.saturating_add(ib_off),
+            ib_bytes_needed,
+            MAX_INDEX_DUMP_BYTES,
+            MAX_INDEX_DUMP_BYTES,
+            read_guest,
+        );
+        if ib_data.len() != ib_bytes_needed {
+            return None;
+        }
+        let mut raw_indices = Vec::with_capacity(index_count as usize);
+        let mut min_idx = u16::MAX;
+        let mut max_idx = 0u16;
+        for chunk in ib_data.chunks_exact(2) {
+            let idx = u16::from_le_bytes([chunk[0], chunk[1]]);
+            min_idx = min_idx.min(idx);
+            max_idx = max_idx.max(idx);
+            raw_indices.push(idx);
+        }
+
+        let first_vert_i64 = i64::from(min_idx) + i64::from(base_vertex);
+        if first_vert_i64 < 0 {
+            return None;
+        }
+        let first_vert = first_vert_i64 as u64;
+        let vert_count = usize::from(max_idx - min_idx) + 1;
+        let vb_bytes_needed = vert_count.checked_mul(UI_VERTEX_STRIDE as usize)?;
+        if vb_bytes_needed > MAX_VERTEX_DUMP_BYTES {
+            return None;
+        }
+        let vb_view = self.vertex[vertex_slot as usize];
+        let vb_off = first_vert.saturating_mul(u64::from(UI_VERTEX_STRIDE));
+        let (vb_data, _) = dump::read_bounded_bytes(
+            vb_view.address.saturating_add(vb_off),
+            vb_bytes_needed,
+            MAX_VERTEX_DUMP_BYTES,
+            MAX_VERTEX_DUMP_BYTES,
+            read_guest,
+        );
+        if vb_data.len() != vb_bytes_needed {
+            return None;
+        }
+
+        let mut vertices = Vec::with_capacity(vert_count);
+        for chunk in vb_data.chunks_exact(UI_VERTEX_STRIDE as usize) {
+            vertices.push(UiVertex::from_le_bytes(chunk)?);
+        }
+        for idx in &mut raw_indices {
+            *idx -= min_idx;
+        }
+
+        let triples = pr::recognize_prompt_triples(&vertices, &raw_indices, &cbv_b0, viewport);
+        if triples.is_empty() {
+            return None;
+        }
+
+        if pr::census_active() {
+            pr::record_census(&triples);
+        }
+
+        let family = pr::replacement_family()?;
+        let map = pr::prompt_map();
+        pr::build_replaced_draw_buffers(vertex_slot, &vertices, &raw_indices, &triples, family, map)
     }
 
     /// `VICTORY_METAL_BINK_TRACE=1`: for the first draws of the SDR Bink
@@ -5009,7 +6054,7 @@ impl State {
             instance_count: instances,
             base_instance: first_instance,
         };
-        if !self.metal_record_draw(call, false) {
+        if !self.metal_record_draw(call, false, None) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -5070,7 +6115,7 @@ impl State {
             base_vertex: base,
             base_instance: first_instance,
         };
-        if !self.metal_record_draw(call, false) {
+        if !self.metal_record_draw(call, false, Some(first)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -5114,7 +6159,7 @@ impl State {
             instance_count: instances,
             base_vertex: indexed_base.unwrap_or(0),
             base_instance: first_instance,
-        }, false)
+        }, false, indexed_base.map(|_| first))
     }
 
     #[cfg(windows)]
@@ -5124,7 +6169,7 @@ impl State {
             return;
         }
         let call = MetalDrawCall::DrawMesh { grid: [u64::from(x), u64::from(y), u64::from(z)] };
-        if !self.metal_record_draw(call, true) {
+        if !self.metal_record_draw(call, true, None) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -5136,6 +6181,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
         round: u64,
+        args_memory: crate::resource::BufferMemoryKind,
+        count_memory: crate::resource::BufferMemoryKind,
     ) -> bool {
         use crate::backend::metal::{ComputeGrid, backend};
         use crate::backend::metal_render::{MetalDrawCall, MetalIndirectArgs, map_primitive_type};
@@ -5166,11 +6213,21 @@ impl State {
             } else {
                 None
             };
-            MetalIndirectArgs { buffer, offset, stride, max_count, count, stale: false, round }
+            MetalIndirectArgs {
+                buffer,
+                offset,
+                stride,
+                max_count,
+                count,
+                stale: false,
+                round,
+                args_memory,
+                count_memory,
+            }
         };
         match command {
             IndirectCommand::Dispatch => return self.metal_record_dispatch(ComputeGrid::Indirect(args), 0),
-            IndirectCommand::Mesh => return self.metal_record_draw(MetalDrawCall::DrawMeshIndirect { args }, true),
+            IndirectCommand::Mesh => return self.metal_record_draw(MetalDrawCall::DrawMeshIndirect { args }, true, None),
             IndirectCommand::Draw | IndirectCommand::DrawIndexed => {}
         }
         if !self.metal_draw_topology_supported() {
@@ -5219,7 +6276,7 @@ impl State {
                 },
                 None => MetalDrawCall::DrawIndirect { primitive_type, args },
             };
-            any |= self.metal_record_draw(call, false);
+            any |= self.metal_record_draw(call, false, None);
         }
         any
     }
@@ -5259,7 +6316,7 @@ impl State {
             None => expansion.emit(list.source, |i| i, |i| indices.push(i)),
         }
         let expanded = ExpandedIndirect { indices, strip: expansion == ListExpansion::QuadStrip, indexed };
-        Some(self.metal_record_draw(MetalDrawCall::DrawExpandedIndirect { expanded, args: args.clone() }, false))
+        Some(self.metal_record_draw(MetalDrawCall::DrawExpandedIndirect { expanded, args: args.clone() }, false, None))
     }
 
     #[cfg(feature = "diagnostics")]

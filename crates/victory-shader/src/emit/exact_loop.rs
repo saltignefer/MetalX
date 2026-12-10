@@ -90,7 +90,8 @@
 //! (scalars set there are check 7's); lanes of one wave do not communicate through memory
 //! without a barrier.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::gfx10::{Fields, NULL, Operand, Valu};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
@@ -600,7 +601,7 @@ fn is_vector(inst: &Inst) -> bool {
 fn loop_ops(p: &Program, body: &[bool], mem: Memory, fall: &[bool]) -> Result<(), Refusal> {
     // `VICTORY_SHADER_WAVE32_PROVEN`: the first-lane reads opening a register-index waterfall
     // ([`super::lower::first_lane::index_waterfalls_of`]) are each lane's own (see [`proven`]).
-    let waterfalls = if proven() { super::lower::first_lane::index_waterfalls_of(p) } else { HashSet::new() };
+    let waterfalls = if proven() { super::lower::first_lane::index_waterfalls_of(p) } else { FxHashSet::default() };
     const SCALAR: [&str; 15] = [
         "s_barrier", "s_sendmsg", "s_store", "s_scratch_store", "s_buffer_store", "s_atomic",
         "s_buffer_atomic", "s_dcache", "s_setreg", "s_getreg", "s_trap", "s_memtime",
@@ -713,8 +714,8 @@ pub(super) fn read_only_view(mem: Memory, src: &Source) -> bool {
 
 /// Values derived from lane masks: EXEC, SGPRs a vector instruction writes (compare and carry
 /// results), and what scalar instructions and phis make of them.
-pub(super) fn mask_values(p: &Program) -> HashSet<Value> {
-    let mut masks: HashSet<Value> = p
+pub(super) fn mask_values(p: &Program) -> FxHashSet<Value> {
+    let mut masks: FxHashSet<Value> = p
         .inputs
         .iter()
         .filter(|(r, _)| matches!(r, Reg::S(c) if *c == EXEC || *c == EXEC + 1))
@@ -765,7 +766,7 @@ fn mask_operand(name: &str) -> Option<usize> {
 /// `masks`) only as masks: EXEC implicitly, the mask operand, `v_div_fmas`'s VCC. Every explicit
 /// data operand is checked by position, so `v_cndmask_b32 v9, vcc_hi, v9, vcc` or EXEC as a
 /// source is data even though the same register is also read as a mask.
-fn vector_masks_ok(inst: &Inst, srcs: &[(usize, &Operand)], mask_at: Option<usize>, read: &[Reg], masks: &HashSet<Value>) -> bool {
+fn vector_masks_ok(inst: &Inst, srcs: &[(usize, &Operand)], mask_at: Option<usize>, read: &[Reg], masks: &FxHashSet<Value>) -> bool {
     let is_mask = |c: u8| {
         c == EXEC || c == EXEC + 1 || inst.read(Reg::S(c)).is_some_and(|v| masks.contains(&v))
     };
@@ -871,20 +872,20 @@ fn mask_select_data(p: &Program, body: &[bool]) -> Result<(), Refusal> {
 /// `Err(what)` if a value of a register `scalar` picks, defined in the blocks of `body`, is
 /// read outside them, directly or through a phi that is read.
 fn escapes(p: &Program, body: &[bool], scalar: impl Fn(Reg) -> bool, what: &'static str) -> Result<(), Refusal> {
-    escapes_but(p, body, scalar, &HashSet::new(), &HashMap::new(), what)
+    escapes_but(p, body, scalar, &FxHashSet::default(), &FxHashMap::default(), what)
 }
 
 /// [`escapes`] for the values not in `exempt`, and for no phi whose arguments are all copies
 /// ([`copies`]) of one value from outside `body`: whichever way the wave went, it reads that.
 /// Values read by any instruction, directly or through a chain of phis.
-fn read_values(p: &Program) -> HashSet<Value> {
-    let mut phi_by_val: HashMap<Value, &[Value]> = HashMap::new();
+fn read_values(p: &Program) -> FxHashSet<Value> {
+    let mut phi_by_val: FxHashMap<Value, &[Value]> = FxHashMap::default();
     for block in &p.blocks {
         for phi in &block.phis {
             phi_by_val.insert(phi.value, &phi.args);
         }
     }
-    let mut read: HashSet<Value> = HashSet::new();
+    let mut read: FxHashSet<Value> = FxHashSet::default();
     let mut work: Vec<Value> = Vec::new();
     for block in &p.blocks {
         for inst in &block.insts {
@@ -911,8 +912,8 @@ fn escapes_but(
     p: &Program,
     body: &[bool],
     scalar: impl Fn(Reg) -> bool,
-    exempt: &HashSet<Value>,
-    copies: &HashMap<Value, Value>,
+    exempt: &FxHashSet<Value>,
+    copies: &FxHashMap<Value, Value>,
     what: &'static str,
 ) -> Result<(), Refusal> {
     let read = read_values(p);
@@ -923,12 +924,12 @@ fn escapes_but_with_read(
     p: &Program,
     body: &[bool],
     scalar: impl Fn(Reg) -> bool,
-    exempt: &HashSet<Value>,
-    copies: &HashMap<Value, Value>,
-    read: &HashSet<Value>,
+    exempt: &FxHashSet<Value>,
+    copies: &FxHashMap<Value, Value>,
+    read: &FxHashSet<Value>,
     what: &'static str,
 ) -> Result<(), Refusal> {
-    let mut inside: HashSet<Value> = HashSet::new();
+    let mut inside: FxHashSet<Value> = FxHashSet::default();
     for (_, block) in p.blocks.iter().enumerate().filter(|&(q, _)| body[q]) {
         inside.extend(block.phis.iter().filter(|phi| scalar(phi.reg)).map(|phi| phi.value));
         for inst in &block.insts {
@@ -1004,7 +1005,7 @@ fn masked_scalars(
             out
         })
         .collect();
-    guarded_scalars(p, st, &succ, scope, &HashSet::new(), fall)
+    guarded_scalars(p, st, &succ, scope, &FxHashSet::default(), fall)
 }
 
 /// Check 7 for the branches outside every wave-wide exit loop's scope (before the loops and
@@ -1033,7 +1034,7 @@ fn masked_scalars_outside(p: &Program, st: &Structured, scopes: &[Vec<bool>], fa
     let outside: Vec<bool> = (0..n).map(|q| reached[q] && !scopes.iter().any(|s| s[q])).collect();
     // (a scalar of a loop's scope read past it is check 6's)
     let in_scopes: Vec<bool> = (0..n).map(|q| scopes.iter().any(|s| s[q])).collect();
-    let scoped: HashSet<Value> = p
+    let scoped: FxHashSet<Value> = p
         .blocks
         .iter()
         .enumerate()
@@ -1050,7 +1051,7 @@ fn guarded_scalars(
     st: &Structured,
     succ: &[Vec<usize>],
     branches: &[bool],
-    exempt: &HashSet<Value>,
+    exempt: &FxHashSet<Value>,
     fall: &[bool],
 ) -> Result<(), Refusal> {
     let n = p.blocks.len();
@@ -1068,7 +1069,7 @@ fn guarded_scalars(
     let waterfalls = waterfall_blocks(p);
     // (`VICTORY_SHADER_WAVE32_PROVEN_V3` S2: branches every half decides as the console's wave;
     // S1: the dominators that keep a shared tail out of a cycle through its branch)
-    let (def, idom) = if v3::on() { (v3::definitions(p), v3::idoms(p)) } else { (HashMap::new(), Vec::new()) };
+    let (def, idom) = if v3::on() { (v3::definitions(p), v3::idoms(p)) } else { (FxHashMap::default(), Vec::new()) };
     let not_exec = |r: Reg| match r {
         Reg::S(c) => c != EXEC && c != EXEC + 1,
         Reg::Scc => true,
@@ -1166,8 +1167,8 @@ pub(super) fn loop_blocks(p: &Program, header: usize, latch: impl Fn(usize) -> b
 
 /// Each scalar value a chain of `s_mov_b32`/`s_mov_b64` copies (a parked scalar's save and
 /// restore among them) makes, and the value it copies.
-fn copies(p: &Program) -> HashMap<Value, Value> {
-    let mut of: HashMap<Value, Value> = HashMap::new();
+fn copies(p: &Program) -> FxHashMap<Value, Value> {
+    let mut of: FxHashMap<Value, Value> = FxHashMap::default();
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
         let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &inst.fields else { continue };
         let (dwords, Some(&Operand::Scalar { code: s, .. })) = (
@@ -1218,9 +1219,9 @@ fn defined_in(p: &Program, body: &[bool], v: Value) -> bool {
 /// another register `d` it is not: a skip leaves `d` as it was, not `m`. Nor after EXEC is
 /// widened in the blocks (a saved EXEC restored): the wave would clear the bits of lanes the
 /// branch had left out, which a skip keeps.
-fn lane_local(p: &Program, region: &[bool]) -> HashSet<Value> {
+fn lane_local(p: &Program, region: &[bool]) -> FxHashSet<Value> {
     // each value the blocks define, with the instruction that does (none for a phi)
-    let def: HashMap<Value, Option<&Inst>> = p
+    let def: FxHashMap<Value, Option<&Inst>> = p
         .blocks
         .iter()
         .enumerate()
@@ -1229,8 +1230,8 @@ fn lane_local(p: &Program, region: &[bool]) -> HashSet<Value> {
             b.phis.iter().map(|phi| (phi.value, None)).chain(b.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, Some(i)))))
         })
         .collect();
-    let defined: HashSet<Value> = def.keys().copied().collect();
-    let mut local: HashSet<Value> = HashSet::new();
+    let defined: FxHashSet<Value> = def.keys().copied().collect();
+    let mut local: FxHashSet<Value> = FxHashSet::default();
     loop {
         let before = local.len();
         for (_, block) in p.blocks.iter().enumerate().filter(|&(q, _)| region[q]) {
@@ -1263,7 +1264,7 @@ fn lane_local(p: &Program, region: &[bool]) -> HashSet<Value> {
 /// entry to the blocks whose definitions `def` holds: it is from before them, or set in them
 /// only by instructions that narrow EXEC (`v_cmpx_*`, `s_and_saveexec_b64`,
 /// `s_and_b64`/`s_andn2_b64 exec, exec, x`). A copy, a restore or a phi may widen it.
-fn exec_narrowed(def: &HashMap<Value, Option<&Inst>>, mut v: Value, half: u8) -> bool {
+fn exec_narrowed(def: &FxHashMap<Value, Option<&Inst>>, mut v: Value, half: u8) -> bool {
     for _ in 0..=def.len() {
         let inst = match def.get(&v) {
             None => return true,
@@ -1506,7 +1507,7 @@ pub(super) fn descriptor_waterfalls(p: &Program, res: &Resources) -> Vec<bool> {
     if res.waterfall.reads.is_empty() {
         return out;
     }
-    let mut readers: HashMap<Value, HashSet<usize>> = HashMap::new();
+    let mut readers: FxHashMap<Value, FxHashSet<usize>> = FxHashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             for &a in &phi.args {
@@ -1546,7 +1547,7 @@ pub(super) fn descriptor_waterfalls(p: &Program, res: &Resources) -> Vec<bool> {
         }
         // the scalars one round hands the next: the block's scalar phis but EXEC, and what
         // the block's scalar instructions make of them
-        let mut carried: HashSet<Value> =
+        let mut carried: FxHashSet<Value> =
             block.phis.iter().filter(|phi| !matches!(phi.reg, Reg::V(_)) && !exec(phi.reg)).map(|phi| phi.value).collect();
         for inst in insts.iter().filter(|i| !is_vector(i)) {
             if inst.reads.iter().any(|(r, v)| !exec(*r) && carried.contains(v)) {

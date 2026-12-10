@@ -3,7 +3,7 @@
 //! that runs all 64 lanes of a console wave as two host waves of 32 (each in step, the two
 //! with arbitrary skew between meetings) and compares every load with the module's before
 //! the banks.
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::super::super::wave_xcl::{ExchangeSite, XclOutcome};
 use super::super::super::{Attr, Bin, Const, Module, Op, Term, V, pred};
@@ -143,7 +143,7 @@ fn run(m: &Module, b: usize, seed: u64) -> (Vec<Vec<i64>>, Vec<i64>) {
     let body = &m.blocks[b].body;
     let mut mem = vec![-1i64; (BASE + 4 * OWN) as usize];
     let mut pc = [0usize; 2];
-    let mut vals: Vec<HashMap<u32, i64>> = vec![HashMap::new(); 64];
+    let mut vals: Vec<FxHashMap<u32, i64>> = vec![FxHashMap::default(); 64];
     let mut loads: Vec<Vec<i64>> = vec![Vec::new(); 64];
     let mut waiting = [false; 2];
     let mut rng = seed | 1;
@@ -153,7 +153,7 @@ fn run(m: &Module, b: usize, seed: u64) -> (Vec<Vec<i64>>, Vec<i64>) {
         rng ^= rng << 17;
         rng
     };
-    let value = |vals: &HashMap<u32, i64>, v: V| match v {
+    let value = |vals: &FxHashMap<u32, i64>, v: V| match v {
         V::Const(c) => match m.consts[c as usize].1 {
             Const::Int(n) => n,
             _ => panic!("constant"),

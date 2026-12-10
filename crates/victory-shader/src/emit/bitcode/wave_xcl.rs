@@ -1,5 +1,6 @@
 //! Optional optimisations of the scheduled split-wave64 form before dispatch.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::{Const, Module, Op, TypeDef, V, successors};
 
@@ -63,7 +64,7 @@ enum Access {
 /// last's completion).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct XclOutcome {
-    pub dead: HashSet<usize>,
+    pub dead: FxHashSet<usize>,
     pub batches: Vec<Vec<usize>>,
 }
 
@@ -92,7 +93,7 @@ impl Module {
         if sites.is_empty() {
             return;
         }
-        let sites: HashMap<_, _> = sites.iter().map(|s| (s.id, s.read)).collect();
+        let sites: FxHashMap<_, _> = sites.iter().map(|s| (s.id, s.read)).collect();
         let reached = self.reached();
         let barrier = self.func_ids.get("dx.op.barrier").copied();
         let walk = |b: usize, mut state: Access, mut remove: Option<&mut Vec<u32>>| {
@@ -153,7 +154,7 @@ impl Module {
                 walk(b, state, Some(&mut removed));
             }
         }
-        let removed: HashSet<_> = removed.into_iter().collect();
+        let removed: FxHashSet<_> = removed.into_iter().collect();
         for block in &mut self.blocks {
             block.body.retain(|id| !removed.contains(id));
         }
@@ -183,7 +184,7 @@ pub(crate) struct ExchangeSite {
 
 struct Batch<'a> {
     members: Vec<&'a ExchangeSite>,
-    hoist: HashSet<u32>,
+    hoist: FxHashSet<u32>,
 }
 
 impl Module {
@@ -191,13 +192,13 @@ impl Module {
         self.insts.len() as u32
     }
 
-    pub(crate) fn elide_dead_exchanges(&mut self, sites: &[ExchangeSite]) -> HashSet<usize> {
+    pub(crate) fn elide_dead_exchanges(&mut self, sites: &[ExchangeSite]) -> FxHashSet<usize> {
         use super::opt::Effect;
         if sites.is_empty() {
-            return HashSet::new();
+            return FxHashSet::default();
         }
-        let stores: HashSet<_> = sites.iter().map(|s| s.store).collect();
-        let sources: HashMap<_, _> = sites.iter()
+        let stores: FxHashSet<_> = sites.iter().map(|s| s.store).collect();
+        let sources: FxHashMap<_, _> = sites.iter()
             .flat_map(|s| [(s.lo, s.mine), (s.hi, s.mine)])
             .collect();
         let effects = self.effects();
@@ -237,10 +238,10 @@ impl Module {
             }
         }
         let is_live = |v| matches!(v, V::Inst(id) if live[id as usize]);
-        let dead: HashSet<usize> = (0..sites.len())
+        let dead: FxHashSet<usize> = (0..sites.len())
             .filter(|&n| !is_live(sites[n].lo) && !is_live(sites[n].hi))
             .collect();
-        let remove: HashSet<_> = dead.iter()
+        let remove: FxHashSet<_> = dead.iter()
             .flat_map(|&n| [sites[n].store, sites[n].publish, sites[n].read_done])
             .collect();
         for block in &mut self.blocks {
@@ -273,7 +274,7 @@ impl Module {
         }
         let v2 = crate::emit::wave64_opt_v2();
         let barrier = self.func_ids.get("dx.op.barrier").copied();
-        let index: HashMap<u32, usize> = sites.iter().enumerate().map(|(n, s)| (s.store, n)).collect();
+        let index: FxHashMap<u32, usize> = sites.iter().enumerate().map(|(n, s)| (s.store, n)).collect();
         let mut by_block = vec![Vec::new(); self.blocks.len()];
         for site in sites {
             by_block[site.at].push(site);
@@ -291,7 +292,7 @@ impl Module {
             ),
             _ => false,
         };
-        let mut aggregate_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut aggregate_users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         for block in &self.blocks {
             for &id in block.phis.iter().chain(&block.body) {
                 super::for_each_operand(&self.insts[id as usize].op, |v| {
@@ -311,7 +312,7 @@ impl Module {
                 continue;
             }
             let body = &self.blocks[b].body;
-            let pos: HashMap<_, _> = body.iter().enumerate().map(|(p, &id)| (id, p)).collect();
+            let pos: FxHashMap<_, _> = body.iter().enumerate().map(|(p, &id)| (id, p)).collect();
             let mut sites: Vec<_> = sites.into_iter().filter(|s| pos.contains_key(&s.store)).collect();
             sites.sort_by_key(|s| pos[&s.store]);
             let first = |s: &ExchangeSite| (s.start..s.end).filter_map(|id| pos.get(&id).copied()).min().unwrap();
@@ -338,7 +339,7 @@ impl Module {
                     // thread-private `alloca` load under `wave64_opt_v2`) or another exchange.
                     let start = pos[&batch.members[0].store];
                     let mut work = vec![site.mine];
-                    let mut cone = HashSet::new();
+                    let mut cone = FxHashSet::default();
                     while let Some(V::Inst(id)) = work.pop() {
                         if !pos.get(&id).is_some_and(|&p| p >= start) || !cone.insert(id) {
                             continue;
@@ -414,8 +415,8 @@ impl Module {
                 continue;
             }
             let body = std::mem::take(&mut self.blocks[b].body);
-            let mut insert = HashMap::new();
-            let mut remove = HashSet::new();
+            let mut insert = FxHashMap::default();
+            let mut remove = FxHashSet::default();
             for batch in batches {
                 formed.push(batch.members.iter().map(|s| index[&s.store]).collect());
                 let first = batch.members[0];

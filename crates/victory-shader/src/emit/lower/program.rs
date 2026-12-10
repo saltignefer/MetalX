@@ -6,14 +6,14 @@ impl<'a> Lower<'a> {
     /// A lowering of `x` that asks `lanes` (made over `x.st`) for its lane facts.
     pub(super) fn with_lanes(
         x: &'a Parts<'a>,
-        bad: &'a HashMap<Value, Why>,
+        bad: &'a FxHashMap<Value, Why>,
         mode: LowerMode,
         lanes: Lanes<'a>,
     ) -> Self {
         let scheduled = matches!(mode, LowerMode::Scheduled);
         let packed = matches!(mode, LowerMode::Packed(_));
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let mut phi_at = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -52,13 +52,13 @@ impl<'a> Lower<'a> {
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
-        let mut loop_atomics = HashSet::new();
+        let mut loop_atomics = FxHashSet::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let mut ticket = None;
-        let mut first_alone = HashSet::new();
+        let mut first_alone = FxHashSet::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -264,7 +264,7 @@ impl<'a> Lower<'a> {
         // do not run, and all of them when a latch has only back edges
         // (a lane still in the loop at the iteration limit leaves through
         // `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+        let fence_only: FxHashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -295,11 +295,11 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         } else {
-            HashSet::new()
+            FxHashSet::default()
         };
-        let mut no_barrier = HashSet::new();
+        let mut no_barrier = FxHashSet::default();
         let mut mesh_exchange = None;
-        let mut mesh_same = HashSet::new();
+        let mut mesh_same = FxHashSet::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -368,17 +368,17 @@ impl<'a> Lower<'a> {
             x,
             lanes,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
-            partial_halves: HashMap::new(),
+            lane_fail: FxHashMap::default(),
+            vals: FxHashMap::default(),
+            floats: FxHashMap::default(),
+            partial_halves: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
-            lane_bits: HashMap::new(),
+            bools: FxHashMap::default(),
+            lane_bits: FxHashMap::default(),
             dispatched: None,
             phi_at,
-            mask_phis: HashMap::new(),
+            mask_phis: FxHashMap::default(),
             page_there: None,
             // Every way to `memory`: scalar and global accesses by
             // address, and the ray-tracing node test.
@@ -388,8 +388,8 @@ impl<'a> Lower<'a> {
             idom: None,
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
-            read_phis: HashSet::new(),
-            packed_phis: HashSet::new(),
+            read_phis: FxHashSet::default(),
+            packed_phis: FxHashSet::default(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -409,7 +409,7 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                let mut m: FxHashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
                 // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
@@ -425,23 +425,24 @@ impl<'a> Lower<'a> {
                 }
                 m
             },
-            handles: HashMap::new(),
-            strides: HashMap::new(),
+            handles: FxHashMap::default(),
+            strides: FxHashMap::default(),
             view_words: Vec::new(),
             image_tiers: None,
-            edges: HashMap::new(),
+            edges: FxHashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             live_in: std::cell::OnceCell::new(),
             done_at: std::cell::OnceCell::new(),
-            readers: std::cell::OnceCell::new(),
+            users: std::cell::OnceCell::new(),
+            descriptor_uses: std::cell::OnceCell::new(),
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             src0: None,
             console_lanes,
             split_lds,
             lds_started: false,
-            scheduled: scheduled.then(HashSet::new),
+            scheduled: scheduled.then(FxHashSet::default),
             xcl_lds: Vec::new(),
             xcl_exchanges: Vec::new(),
             packed: None,
@@ -456,6 +457,7 @@ impl<'a> Lower<'a> {
                 _ => mesh_same,
             },
             first_alone,
+            own_index: super::super::own_index_waterfall::reads(p),
             own_bits: match &exchange {
                 Some(e) if !e.small && !scheduled && !LOCAL_WAVES.get() && own_bits_on() => {
                     super::super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -480,8 +482,8 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
-            ballots: HashMap::new(),
-            balloting: HashSet::new(),
+            ballots: FxHashMap::default(),
+            balloting: FxHashSet::default(),
             def_block: p
                 .blocks
                 .iter()
@@ -495,7 +497,7 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             def_index: {
-                let mut at = HashMap::new();
+                let mut at = FxHashMap::default();
                 for block in &p.blocks {
                     for (index, inst) in block.insts.iter().enumerate() {
                         for &(_, value) in &inst.writes {
@@ -506,8 +508,8 @@ impl<'a> Lower<'a> {
                 at
             },
             cur_ir: 0,
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
+            sections: FxHashMap::default(),
+            section_out: FxHashSet::default(),
             mode16: round16::Mode::Default,
             native_f16: native_f16_on() && !p.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
                 match (inst.name(), &inst.fields) {
@@ -520,8 +522,8 @@ impl<'a> Lower<'a> {
                 }
             }),
             code_table: None,
-            loop_headers: HashSet::new(),
-            counters: HashMap::new(),
+            loop_headers: FxHashSet::default(),
+            counters: FxHashMap::default(),
             back_edge_budget: None,
             pops,
             float_facts: None,
@@ -704,7 +706,7 @@ impl<'a> Lower<'a> {
             let reachable: Vec<bool> = self.block.iter().map(Option::is_some).collect();
             loop_bound::proven_bounded_headers(p, self.x.st, &self.rpo, &reachable, &headers, effective_limit)
         } else {
-            HashSet::new()
+            FxHashSet::default()
         };
         for &b in &headers {
             if !elided.contains(&b) {
@@ -901,7 +903,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn inputs(&mut self) -> Result<(), Stop> {
-        let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
+        let io_inputs: FxHashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
         // Pixel hardware SGPRs follow the eight ABI slots and the user data.
         let ps_user = self.x.native.layout.iter()
             .map(|r| u32::from(r.user_data) + r.sgprs)

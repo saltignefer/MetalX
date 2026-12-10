@@ -2487,15 +2487,16 @@ pub(crate) fn make_waiting() {
     }
 }
 
-fn record(handle: u64, view: View) {
+fn record(handle: u64, view: View) -> Option<[u32; 2]> {
     if handle == 0 {
-        return;
+        return None;
     }
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
     mirror(handle);
+    Some([i, generation])
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2925,6 +2926,12 @@ pub(crate) fn record_is_constant([_, generation]: [u32; 2]) -> bool {
     generation >> KIND_SHIFT == CONSTANT
 }
 
+/// Whether record words name a placed view inline (`PLACED` or `PLACED_WIDE`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn record_is_placed([_, generation]: [u32; 2]) -> bool {
+    matches!(generation >> KIND_SHIFT, PLACED | PLACED_WIDE)
+}
+
 /// Pure lock-free decode of an inline view record (`CONSTANT`, `PLACED`, or
 /// `PLACED_WIDE` whose shape is already published in [`SHAPES`]).
 /// Never acquires `VIEWS`; returns `None` for table records or unpublished
@@ -3008,7 +3015,18 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
         crate::backend::metal_direct_msl_fast_bounds::note_ragged_cbv(size);
     }
     let address = u64::from(lo) | u64::from(hi) << 32;
-    record(handle, View::Constant(address, size));
+    let view = View::Constant(address, size);
+    #[cfg(windows)]
+    if crate::backend::metal_pool_write_resolve::resolves() {
+        let key = record(handle, view.clone());
+        if let Some(key) = key
+            && record_is_constant(key)
+        {
+            crate::backend::metal::pool_write_resolve(key, &view);
+        }
+        return;
+    }
+    record(handle, view);
 }
 
 /// Device method.
@@ -3067,6 +3085,18 @@ pub(crate) extern "system" fn create_placed_srv(
             let first = crate::backend::metal_texture_view::srv_most_detailed_mip(&d[..10]).unwrap_or(0);
             crate::resource::note_placed_srv_first_mip(address, res, first);
         }
+        #[cfg(windows)]
+        if crate::backend::metal_pool_write_resolve::resolves()
+            && matches!(&view, View::Placed(_, _, d) if !crate::backend::metal_views::placed_texture(d))
+        {
+            let key = record(handle, view.clone());
+            if let Some(key) = key
+                && record_is_placed(key)
+            {
+                crate::backend::metal::pool_write_resolve(key, &view);
+            }
+            return;
+        }
         record(handle, view);
     }
 }
@@ -3081,6 +3111,18 @@ pub(crate) extern "system" fn create_placed_uav(
     if let Some(view) = placed_view(true, resource, desc) {
         #[cfg(windows)]
         crate::backend::metal_depth_uav_scope::note_uav_view(&view);
+        #[cfg(windows)]
+        if crate::backend::metal_pool_write_resolve::resolves()
+            && matches!(&view, View::Placed(_, _, d) if !crate::backend::metal_views::placed_texture(d))
+        {
+            let key = record(handle, view.clone());
+            if let Some(key) = key
+                && record_is_placed(key)
+            {
+                crate::backend::metal::pool_write_resolve(key, &view);
+            }
+            return;
+        }
         record(handle, view);
     }
 }

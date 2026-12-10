@@ -490,7 +490,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::fxhash::FxHashMap;
 
     use super::super::super::{Attr, Bin, Cast, Const, Module, Op, Term, V, pred};
     use super::super::{DEAD, FOLD, INT_OPT, mask};
@@ -521,7 +521,7 @@ mod tests {
 
     /// One lane's value of `v` for the inputs `inputs` (by axis). A shift by the width or more
     /// (poison) fails the test.
-    fn eval(m: &Module, v: V, inputs: &[u64; 3], memo: &mut HashMap<u32, u64>) -> u64 {
+    fn eval(m: &Module, v: V, inputs: &[u64; 3], memo: &mut FxHashMap<u32, u64>) -> u64 {
         let i = match v {
             V::Const(c) => {
                 let (ty, k) = &m.consts[c as usize];
@@ -646,7 +646,7 @@ mod tests {
         for &x in &EDGES {
             for &y in &EDGES {
                 for z in [0, 5, 0xFFFF_FFFF] {
-                    let mut memo = HashMap::new();
+                    let mut memo = FxHashMap::default();
                     rows.push(outs.iter().map(|&o| eval(m, o, &[x, y, z], &mut memo)).collect());
                 }
             }

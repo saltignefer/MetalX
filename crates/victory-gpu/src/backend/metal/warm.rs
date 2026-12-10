@@ -206,7 +206,9 @@ impl MetalWarmer<'_> {
             let triangle_attributes = translation.triangle_attributes;
             let host = crate::pipeline::warm_host(container, &frontend, translation)
                 .map_err(|(step, error)| BuildError::new("translation", step, error))?;
-            let shader = convert_with_cache(&host, stage, true)
+            // (a program `VICTORY_MSC_BOUNDS_SHADERS` lists converts as at run time)
+            let compat = crate::msc_bounds::compat(crate::msc_bounds::listed(short));
+            let shader = convert_with_cache(&host, stage, true, compat)
                 .map_err(|error| BuildError::new("msc", "shader_conversion", error))?;
             // With `VICTORY_SHADER_DIRECT_MSL=1`, the `.vmsl` entry the runtime reads (the
             // same call, the same key); `None` with the switch off.

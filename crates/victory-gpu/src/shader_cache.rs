@@ -203,6 +203,40 @@ pub(crate) const TRANSLATION_SWITCHES: &[&str] = &[
     // state (emit/rayquery.rs, rays/flags.rs; `1` only, off by default), hashed as its
     // effective value (`effective_value`), so unset, empty and `0` share entries.
     "VICTORY_SHADER_RT_DYNAMIC_FLAGS",
+    // d3e5 cluster: `v_cvt_u32_f32` in six instructions (emit/lower/cvt_lean.rs; `1`/`on`, off by
+    // default; read by `dxil_warm::set_metal_shader_target`, which hands it to the translator),
+    // hashed as its effective value (`effective_value`), so unset, empty and `0` share entries.
+    "VICTORY_SHADER_CVT_LEAN",
+    // 0a5ecfee: lane bounds for EXEC-SSA's poison analysis (bitcode/opt/poison_bounds.rs; `1`
+    // only, off by default; read by `dxil_warm::set_metal_shader_target`, which hands it to the
+    // translator), hashed as its effective value (`effective_value`), so unset, empty and `0`
+    // share entries. `shader_opt()` carries its pass bit too.
+    "VICTORY_SHADER_POISON_BOUNDS",
+    // 0a4e-9523: proven float minimum and maximum zero fixups left out
+    // (bitcode/opt/zero_sign.rs; `1`/`on`, off by default; read by
+    // `dxil_warm::set_metal_shader_target`, which hands it to the translator), hashed as its
+    // effective value (`effective_value`), so unset, empty and `0` share entries.
+    // `shader_opt()` carries its pass bit too.
+    "VICTORY_SHADER_ZERO_SIGN",
+    // 11eeb27c: a register-index waterfall runs once, each lane with its own index
+    // (emit/own_index_waterfall.rs; `1`/`on`, off by default; read by
+    // `dxil_warm::set_metal_shader_target`, which hands it to the translator), hashed as its
+    // effective value (`effective_value`), so unset, empty and `0` share entries. `build`
+    // hashes `own_index_waterfall::key()` too.
+    "VICTORY_SHADER_OWN_INDEX_WATERFALL",
+    // RT M2 (t3/rt-flags-m2): the ray flag analysis proves the instance's flags dword by the
+    // title's node kind test, follows the 32-bit traversal's scalar loads and takes run-time or
+    // compared instance masks (rays/flags/prove_v2.rs; `1` only, off by default), hashed as its
+    // effective value (`effective_value`), so unset, empty and `0` share entries.
+    "VICTORY_SHADER_RT_M2_PROVE_V2",
+    // RT M2 ceiling diagnostic: lifted traces whose flags are not proven take the opaque path
+    // anyway (rays/flags.rs `forced`; `opaque` only, off by default; not a correct
+    // translation), hashed as its effective value (`effective_value`).
+    "VICTORY_SHADER_RT_M2_FORCE",
+    // RT first hit: a lifted trace whose title has no end state test ends its search at the
+    // first accepted hit where the lane walk proves it (rays/flags/first_hit.rs; `1` only, off
+    // by default), hashed as its effective value (`effective_value`).
+    "VICTORY_SHADER_RT_FIRST_HIT",
     // Wave 12 W12-35: a screen-texel 64-bit max that returns nothing as the host's native texture
     // atomic, not raster-ordered (emit/lower/image.rs `native_umax64`; `1` only, off by
     // default, and only with `VICTORY_MSC_GPU_FAMILY` apple9/apple10 and
@@ -290,6 +324,32 @@ const MSC_COMPAT_FLAGS: &str = "VICTORY_MSC_COMPAT_FLAGS";
 const F16_NEAREST_NATIVE: &str = "VICTORY_SHADER_F16_NEAREST_NATIVE";
 /// Hashed as whether run-time ray flags are on ([`victory_shader::emit::rt_dynamic_flags_for`]).
 const RT_DYNAMIC_FLAGS: &str = "VICTORY_SHADER_RT_DYNAMIC_FLAGS";
+/// The lean conversion switch (a `victory_flags` lever the host hands to the translator).
+const CVT_LEAN_SWITCH: [&str; 1] = ["VICTORY_SHADER_CVT_LEAN"];
+/// Hashed as whether the lean conversion is on ([`victory_shader::emit::cvt_lean_for`]).
+const CVT_LEAN: &str = CVT_LEAN_SWITCH[0];
+/// The lane bounds switch (a `victory_flags` lever the host hands to the translator).
+const POISON_BOUNDS_SWITCH: [&str; 1] = ["VICTORY_SHADER_POISON_BOUNDS"];
+/// Hashed as whether lane bounds are on ([`victory_shader::emit::poison_bounds_for`]).
+const POISON_BOUNDS: &str = POISON_BOUNDS_SWITCH[0];
+/// The zero fixup switch (a `victory_flags` lever the host hands to the translator).
+const ZERO_SIGN_SWITCH: [&str; 1] = ["VICTORY_SHADER_ZERO_SIGN"];
+/// Hashed as whether the fixups are left out ([`victory_shader::emit::zero_sign_for`]).
+const ZERO_SIGN: &str = ZERO_SIGN_SWITCH[0];
+/// The own-index waterfall switch (a `victory_flags` lever the host hands to the translator).
+const OWN_INDEX_WATERFALL_SWITCH: [&str; 1] = ["VICTORY_SHADER_OWN_INDEX_WATERFALL"];
+/// Hashed as whether it is on ([`victory_shader::emit::own_index_waterfall::on_for`]).
+const OWN_INDEX_WATERFALL: &str = OWN_INDEX_WATERFALL_SWITCH[0];
+/// The RT M2 switches (`victory_flags` levers): the V2 ray flag proofs, the forced opaque path.
+const RT_M2_SWITCHES: [&str; 2] = ["VICTORY_SHADER_RT_M2_PROVE_V2", "VICTORY_SHADER_RT_M2_FORCE"];
+/// Hashed as whether the V2 ray flag proofs are on ([`victory_shader::emit::rt_m2_prove_v2_for`]).
+const RT_M2_PROVE_V2: &str = RT_M2_SWITCHES[0];
+/// Hashed as whether the opaque path is forced ([`victory_shader::emit::rt_m2_force_for`]).
+const RT_M2_FORCE: &str = RT_M2_SWITCHES[1];
+/// Hashed as whether the first hit proof is on ([`victory_shader::emit::rt_first_hit_for`]).
+const RT_FIRST_HIT: &str = RT_FIRST_HIT_SWITCH[0];
+/// The RT first-hit switch (a `victory_flags` lever).
+const RT_FIRST_HIT_SWITCH: [&str; 1] = ["VICTORY_SHADER_RT_FIRST_HIT"];
 /// Hashed as whether native 64-bit texture maxima are in effect
 /// ([`victory_shader::emit::apple9_atomic64_effective`]): asked for, with an Apple9 or later
 /// [`MSC_GPU_FAMILY`] and a macOS 15 or later [`MSC_DEPLOY_TARGET`].
@@ -307,7 +367,9 @@ const CONST_WINDOW: &str = "VICTORY_SHADER_CONST_WINDOW";
 
 /// What a normalized switch ([`REMAT_CAP`], [`SLOT_DIET`], [`SPILL_SHRINK`],
 /// [`PURE_SLOT_STRIDES`], [`LOCAL_REMAT`], [`CHAINS_FREQ`], [`EXEC_SSA_V3`], [`PAIRED_NO_LOOP_SPILL`],
-/// [`LEGACY_MUL_OPT`], [`NATIVE_FCMP`], [`NAN_LATTICE`], [`F16_NEAREST_NATIVE`], [`RT_DYNAMIC_FLAGS`]) hashes as:
+/// [`LEGACY_MUL_OPT`], [`NATIVE_FCMP`], [`NAN_LATTICE`], [`F16_NEAREST_NATIVE`], [`RT_DYNAMIC_FLAGS`],
+/// [`CVT_LEAN`], [`POISON_BOUNDS`], [`ZERO_SIGN`], [`OWN_INDEX_WATERFALL`], [`RT_M2_PROVE_V2`],
+/// [`RT_M2_FORCE`], [`RT_FIRST_HIT`]) hashes as:
 /// its effective value, or
 /// `None` for any other switch. A value that is not UTF-8 reads as unset, as `std::env::var`
 /// gives it to the emitter; `msc_compat` is the [`MSC_COMPAT_FLAGS`] value [`NATIVE_FCMP`]
@@ -371,6 +433,34 @@ fn effective_value(name: &str, value: Option<&std::ffi::OsStr>, msc_compat: Opti
         }
         RT_DYNAMIC_FLAGS => {
             let on = victory_shader::emit::rt_dynamic_flags_for(value);
+            Some(if on { "1" } else { "0" }.to_owned())
+        }
+        CVT_LEAN => {
+            let on = victory_shader::emit::cvt_lean_for(value);
+            Some(if on { "1" } else { "0" }.to_owned())
+        }
+        POISON_BOUNDS => {
+            let on = victory_shader::emit::poison_bounds_for(value);
+            Some(if on { "1" } else { "0" }.to_owned())
+        }
+        ZERO_SIGN => {
+            let on = victory_shader::emit::zero_sign_for(value);
+            Some(if on { "1" } else { "0" }.to_owned())
+        }
+        OWN_INDEX_WATERFALL => {
+            let on = victory_shader::emit::own_index_waterfall::on_for(value);
+            Some(if on { "1" } else { "0" }.to_owned())
+        }
+        RT_M2_PROVE_V2 => {
+            let on = victory_shader::emit::rt_m2_prove_v2_for(value);
+            Some(if on { "1" } else { "0" }.to_owned())
+        }
+        RT_M2_FORCE => {
+            let on = victory_shader::emit::rt_m2_force_for(value);
+            Some(if on { "opaque" } else { "0" }.to_owned())
+        }
+        RT_FIRST_HIT => {
+            let on = victory_shader::emit::rt_first_hit_for(value);
             Some(if on { "1" } else { "0" }.to_owned())
         }
         _ => None,
@@ -497,7 +587,13 @@ pub(crate) fn translator_sources<'a>(sources: impl Iterator<Item = &'a str>) -> 
 /// file (the entries' encoding) and of the translation settings it runs
 /// with (the loop limit, which a diagnostics build can change at run time,
 /// and what the host's device said; offline warming sets the Metal host's).
+///
+/// A translation under `victory_shader::emit::overrides` (a `VICTORY_AB` shader side) keys by
+/// the overridden values ([`override_build`]).
 fn build() -> &'static [u8; 32] {
+    if victory_shader::emit::overrides::active() {
+        return override_build();
+    }
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
         let fcmp_asked = std::env::var("VICTORY_SHADER_NATIVE_FCMP").ok();
@@ -516,6 +612,38 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        build_now()
+    })
+}
+
+/// [`build`] under the overrides in force on this thread, made once per set of them.
+fn override_build() -> &'static [u8; 32] {
+    type Builds = std::sync::Mutex<Vec<(Vec<(victory_shader::emit::overrides::Switch, Option<String>)>, &'static [u8; 32])>>;
+    static BUILDS: Builds = std::sync::Mutex::new(Vec::new());
+    let set = victory_shader::emit::overrides::current();
+    let mut builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, build)) = builds.iter().find(|(s, _)| *s == set) {
+        return build;
+    }
+    // (one or two sets a run: `VICTORY_AB`'s sides)
+    let build: &'static [u8; 32] = Box::leak(Box::new(build_now()));
+    builds.push((set, build));
+    build
+}
+
+/// A switch's value as the translation on this thread reads it: its override
+/// (`victory_shader::emit::overrides`), else the environment's.
+fn switch_value(name: &str) -> Option<std::ffi::OsString> {
+    match victory_shader::emit::overrides::get_by_name(name) {
+        Some(value) => value.map(Into::into),
+        None => std::env::var_os(name),
+    }
+}
+
+/// What [`build`] hashes, read now.
+fn build_now() -> [u8; 32] {
+    {
+        let limit = victory_shader::emit::loop_limit();
         #[cfg(windows)]
         crate::descriptor::host::probe_view_limit();
         let mut hash = translator_sources(victory_shader::dxil_sources());
@@ -535,7 +663,7 @@ fn build() -> &'static [u8; 32] {
         ] {
             hash.update(&n.to_le_bytes());
         }
-        hash_switches(&mut hash, TRANSLATION_SWITCHES, |name| std::env::var_os(name));
+        hash_switches(&mut hash, TRANSLATION_SWITCHES, switch_value);
         // Wave 12 spill diet v2 (bitcode/opt.rs SPILL_DIET_V2; `1` only, off by default): its
         // pass bit is in `shader_opt()` above; its name is hashed only when on, so with it off
         // nothing here differs from before the switch. Its size-query reuse is the Metal host's
@@ -570,6 +698,11 @@ fn build() -> &'static [u8; 32] {
         if victory_shader::emit::poison_exact() {
             hash.update(b"VICTORY_SHADER_POISON_EXACT=1\0");
             hash.update(&[u8::from(victory_shader::emit::host_shared_size_queries())]);
+        }
+        // The six-instruction `v_cvt_u32_f32` (emit/lower/cvt_lean.rs; `1`/`on`, off by
+        // default, set by `dxil_warm::set_metal_shader_target`): hashed only when on.
+        if victory_shader::emit::cvt_lean() {
+            hash.update(b"VICTORY_SHADER_CVT_LEAN=1\0");
         }
         // Wave 12 W12-183: its v2 (descriptor waterfalls, groups of several console waves);
         // hashed only when on, as W12-155's above.
@@ -610,11 +743,16 @@ fn build() -> &'static [u8; 32] {
         if victory_shader::emit::ps_opt_v1() {
             hash.update(b"VICTORY_SHADER_PS_OPT_V1=1\0");
         }
+        // Register-index waterfalls as each lane's own index (`1`/`on`, default off): hashed only
+        // when on, so off keeps every DXIL cache key byte-identical.
+        if let Some(own) = victory_shader::emit::own_index_waterfall::key() {
+            hash.update(own.as_bytes());
+        }
         hash_agx_spill_uniform(&mut hash, victory_shader::emit::agx_spill_uniform_dxil_key());
         hash_agx_exchange_slim(&mut hash, victory_shader::agx_exchange_slim::mode().key());
         hash_agx_fp16_sat(&mut hash, victory_shader::emit::agx_fp16_sat_opt_key());
         *hash.finalize().as_bytes()
-    })
+    }
 }
 
 /// W12-241 REMAT v2 (bitcode/opt/remat.rs; `wide` or `cbuf`, off by default): hashed as its
@@ -1220,6 +1358,30 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 mod tests {
     use super::*;
 
+    /// `VICTORY_AB` translates a side under `emit::overrides`: its DXIL key follows the
+    /// overridden value, so two sides share a key exactly when their values read alike.
+    #[test]
+    fn override_build_keys_by_the_effective_value() {
+        use victory_shader::emit::overrides::{Switch, with_overrides};
+        if Switch::ALL.iter().any(|s| std::env::var_os(s.name()).is_some()) || std::env::var_os(REMAT_PASS).is_some() {
+            return; // (the comparison with the run's own key assumes them unset)
+        }
+        let under = |switch: Switch, value: Option<&str>| with_overrides(&[(switch, value)], || *build());
+        let own = *build();
+        const V3: Switch = Switch::RematV3;
+        const PS: Switch = Switch::PsOptV1;
+        assert_eq!(under(V3, None), own, "a side with the run's value keys as the run");
+        assert_eq!(under(V3, Some("0")), own, "an off spelling keys as unset");
+        assert_ne!(under(V3, Some("remat")), own);
+        assert_eq!(under(V3, Some("remat")), under(V3, Some("remat")));
+        assert_ne!(under(V3, Some("remat")), under(V3, Some("on")));
+        assert_eq!(under(V3, Some("fold")), own, "fold only changes no DXIL");
+        assert_eq!(under(PS, Some("0")), own);
+        assert_ne!(under(PS, Some("1")), own);
+        assert_eq!(under(PS, Some("1")), under(PS, Some("on")), "spellings of one value share a key");
+        assert_eq!(*build(), own, "the run's own key is untouched");
+    }
+
     #[test]
     fn the_entry_float_mode_keys_pieces_only_with_f16_packed() {
         use victory_shader::pieces;
@@ -1310,7 +1472,8 @@ mod tests {
                 // its `all`, REMAT_CAP's `1` a budget of 1): `0` turns each one off
                 let default = SWITCH_DEFAULTS.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
                 let on = matches!(default, Some("1" | "all")) || (*name == NATIVE_F16 && host);
-                let value = if on { "0" } else { "1" };
+                // RT_M2_FORCE has one mode, `opaque`.
+                let value = if on { "0" } else if *name == RT_M2_FORCE { "opaque" } else { "1" };
                 assert_ne!(fingerprint(Some((name, value))), unset, "{name}={value} host={host}");
             }
         }
@@ -1983,6 +2146,34 @@ mod tests {
             assert_eq!(fingerprint(Some(same)), off, "{same:?}");
         }
         assert_ne!(fingerprint(Some("1")), off);
+    }
+
+    /// The RT M2 switches are hashed, each off but for its one value (`1`, `opaque`): unset,
+    /// empty and every other value share the entries of a translator without them, and the two
+    /// key apart.
+    #[test]
+    fn rt_m2_switches_key_their_own_translations() {
+        let fingerprint = |name: &str, value: Option<&str>| {
+            let mut hash = blake3::Hasher::new();
+            hash_switches(&mut hash, TRANSLATION_SWITCHES, |n| if n == name { value.map(Into::into) } else { None });
+            hash.finalize()
+        };
+        let off = fingerprint(RT_M2_PROVE_V2, None);
+        for (name, on, same) in [
+            (RT_M2_PROVE_V2, "1", &["", "0", " 1 ", "on", "true", "opaque"][..]),
+            (RT_M2_FORCE, "opaque", &["", "0", "1", "Opaque", " opaque"][..]),
+            (RT_FIRST_HIT, "1", &["", "0", " 1 ", "on", "true", "opaque"][..]),
+        ] {
+            assert!(TRANSLATION_SWITCHES.contains(&name), "{name}");
+            assert!(SWITCH_DEFAULTS.iter().all(|(n, _)| *n != name), "{name} off by default");
+            assert_eq!(fingerprint(name, None), off, "{name}");
+            for v in same {
+                assert_eq!(fingerprint(name, Some(v)), off, "{name}={v:?}");
+            }
+            assert_ne!(fingerprint(name, Some(on)), off, "{name}={on}");
+        }
+        assert_ne!(fingerprint(RT_M2_PROVE_V2, Some("1")), fingerprint(RT_M2_FORCE, Some("opaque")));
+        assert_ne!(fingerprint(RT_M2_PROVE_V2, Some("1")), fingerprint(RT_FIRST_HIT, Some("1")));
     }
 
     #[test]

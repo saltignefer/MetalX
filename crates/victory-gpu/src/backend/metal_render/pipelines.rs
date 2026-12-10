@@ -419,11 +419,11 @@ impl MetalBackend {
                         } else {
                             stage
                         };
-                        convert_cached(&t.host, stage).is_ok()
+                        convert_cached(&t, stage).is_ok()
                     } else {
                         shader
                             .translated()
-                            .is_some_and(|t| convert_cached(&t.host, stage).is_ok())
+                            .is_some_and(|t| convert_cached(t, stage).is_ok())
                     }
                 });
             match ticket {
@@ -978,7 +978,7 @@ impl GraphicsWarmJob {
             } else {
                 (Stage::Vertex, "vertex")
             };
-            let _ = convert_cached(&cpu.primary_tr.host, stage)
+            let _ = convert_cached(&cpu.primary_tr, stage)
                 .map_err(|error| BuildError::new("msc", reason, error))?;
         }
         Ok(cpu.direct_fragment.is_some())
@@ -1181,7 +1181,7 @@ fn prepare_graphics_cpu(
             } else {
                 "fragment"
             };
-            let ps_conv = convert_cached(&ps_tr.host, stage)
+            let ps_conv = convert_cached(ps_tr, stage)
                 .map_err(|error| BuildError::new("msc", reason, error))?;
             Some((ps_conv, stage == Stage::FragmentDualSource))
         }
@@ -1437,7 +1437,7 @@ impl PipelineCompiler {
             )?;
             (pso, Arc::new(vertex), Some(config), slots)
         } else if is_mesh {
-            let mut primary_conv = convert_cached(&primary_tr.host, Stage::Mesh)
+            let mut primary_conv = convert_cached(&primary_tr, Stage::Mesh)
                 .map_err(|error| BuildError::new("msc", "mesh", error))?;
             let primary_lib = self.library(&primary_conv.metallib)
                 .map_err(|error| BuildError::new("library", "mesh", error))?;
@@ -1501,10 +1501,10 @@ impl PipelineCompiler {
                     let fragment_tr = pixel.compacted_translation(fragment)
                         .map_err(|error| BuildError::new("translation", "compacted_fragment_dxil", error))?;
                     set_phase(Phase::Msc);
-                    let mesh = convert_cached(&mesh_tr.host, Stage::Mesh)
+                    let mesh = convert_cached(&mesh_tr, Stage::Mesh)
                         .map_err(|error| BuildError::new("msc", "compacted_mesh", error))?;
                     let stage = if dual_source { Stage::FragmentDualSource } else { Stage::Fragment };
-                    let fragment = convert_cached(&fragment_tr.host, stage)
+                    let fragment = convert_cached(&fragment_tr, stage)
                         .map_err(|error| BuildError::new("msc", "compacted_fragment", error))?;
                     let mesh_lib = self.library(&mesh.metallib)
                         .map_err(|error| BuildError::new("library", "compacted_mesh", error))?;
@@ -1522,7 +1522,7 @@ impl PipelineCompiler {
             };
             (pso, primary_conv, None, 0)
         } else {
-            let primary_conv = convert_cached(&primary_tr.host, Stage::Vertex)
+            let primary_conv = convert_cached(&primary_tr, Stage::Vertex)
                 .map_err(|error| BuildError::new("msc", "vertex", error))?;
             let primary_lib = self.library(&primary_conv.metallib)
                 .map_err(|error| BuildError::new("library", "vertex", error))?;

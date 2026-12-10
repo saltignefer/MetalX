@@ -332,6 +332,9 @@ pub(crate) fn log_present(frame: u64) {
         super::metal_cbv_wt::log_present(frame);
         super::metal_hs_pending_fast::log_present(frame);
     }
+    if super::metal_pool_write_resolve::mode() != super::metal_pool_write_resolve::Mode::Off {
+        super::metal_pool_write_resolve::log_present(frame);
+    }
     super::metal_hs_pending_v2::log_present(frame);
     super::metal_pending_offlock_v2::log_present(frame);
 }

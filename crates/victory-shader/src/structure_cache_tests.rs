@@ -152,7 +152,7 @@ fn support_past_its_cap_of_kept_atoms_answers_as_the_walk_does() {
         vars.sort_unstable();
         vars.into_iter().map(|v| b.atoms[v as usize]).collect()
     };
-    let distinct: std::collections::HashSet<Bool> = f.iter().copied().collect();
+    let distinct: crate::fxhash::FxHashSet<Bool> = f.iter().copied().collect();
     let all: usize = distinct.iter().map(|&x| exact(&b, x).len().max(1)).sum();
     let cap = all / 4;
     assert!(cap > 0);

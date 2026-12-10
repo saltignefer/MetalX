@@ -393,6 +393,10 @@ pub(crate) enum Counter {
     IndirectIntervalSites,
     IndirectIntervalOverlap,
     IndirectIntervalUnknown,
+    /// `VICTORY_METAL_INDIRECT_ACCESS_HOIST=1` (E12 Part B): indirect dispatches
+    /// whose argument translations were hoisted to the start of the interval
+    /// under enhanced buffer-barrier write protection.
+    IndirectAccessHoisted,
     /// `VICTORY_METAL_XLATE_ROLLING_SITES`: translations kept in place that
     /// opened a site (`1`), the later ones that joined such a site (`1`),
     /// and with `shadow` what `1` would save: joined translations, and their
@@ -527,10 +531,12 @@ pub(crate) enum Counter {
     /// the slot stays in the schema.
     HsProvStaged,
     /// `VICTORY_METAL_PENDING_STAMPS`: stamps published after pending title
-    /// slot writes, and the writes left without one (scope global, or not
-    /// cacheable as refresh judges it).
+    /// slot writes, and the writes left without one (`Global` in `on`/`shadow`,
+    /// non-`Texture`/`Static` scope in `narrow` as `RefusedRange`, or not
+    /// cacheable — plus provisional/evicted slots in `narrow` — as `RefusedUnfit`).
     PendStampPublished,
     PendStampRefusedGlobal,
+    PendStampRefusedRange,
     PendStampRefusedUnfit,
     /// Shadow: pending slots whose shadow stamp would hold, made again
     /// anyway; entries that came out different where any site checked the
@@ -555,6 +561,17 @@ pub(crate) enum Counter {
     /// it was: what `pend_stamp_refused_pure` gives up.
     HsPendPure,
     HsPendPureSame,
+    /// Of the pending writes of class 0 (`hs_pend_invalidated`), breakdown by
+    /// the stamp scope kind (`resource_slot_scope` / buffer window / pool),
+    /// each with the ones whose entry came out as it was.
+    HsPendInvTex,
+    HsPendInvTexSame,
+    HsPendInvStatic,
+    HsPendInvStaticSame,
+    HsPendInvRange,
+    HsPendInvRangeSame,
+    HsPendInvPool,
+    HsPendInvPoolSame,
     /// The work the indirect records of completed command buffers launch, read on the GPU
     /// after their bounds (`victory_metal::IndirectCounts`): what the title's GPU culling
     /// decided to draw. Live mesh records with work and their mesh groups, the groups of
@@ -578,6 +595,48 @@ pub(crate) enum Counter {
     /// the records whose grid the translation bounded.
     RtResolveGroups,
     RtResolveClamped,
+    /// Bottom levels built or updated with a Float3 geometry whose used
+    /// vertices hold a NaN, infinite or huge position (counted while the
+    /// RT probe or `VICTORY_RT_GUARD_BAD_VF6` scans).
+    RtBlasBadRefs,
+    /// `VICTORY_RT_GPU_SANITIZE_VF6`: bad triangles (and the geometries
+    /// holding one) the GPU pass found right before a bottom-level build or
+    /// refit, by the frame that read the pass's records back (a frame or
+    /// more after the build).
+    RtGpuBadTris,
+    RtGpuBadGeoms,
+    /// Native RT, by the frame whose run planned them
+    /// (`metal_rt_exec::AsOps`): bottom-level builds and refits and their
+    /// triangles, top-level builds and refits and the refit ones'
+    /// instances; bottom-level updates given as builds, by why (no
+    /// source, a source without `Refit`, another shape,
+    /// `VICTORY_RT_REFIT_AS_REBUILD`); updates whose source's last build
+    /// was flat or kept poisoned vertices (RT probe) or came before the
+    /// first 3D frame; under the probe, refits past 4x their build's box
+    /// and the largest box ratio (x100, max); the longest refit chain
+    /// (max) and the refits whose chain is 64 or more.
+    RtBlasBuilds,
+    RtBlasBuildTris,
+    /// Of those, builds without `ALLOW_UPDATE` (static geometry) and their
+    /// triangles.
+    RtBlasStaticBuilds,
+    RtBlasStaticBuildTris,
+    RtBlasRefits,
+    RtBlasRefitTris,
+    RtTlasBuilds,
+    RtTlasRefits,
+    RtTlasRefitInst,
+    RtUpdBuiltNosrc,
+    RtUpdBuiltNorefit,
+    RtUpdBuiltShape,
+    RtUpdBuiltPolicy,
+    RtRefitSrcFlat,
+    RtRefitSrcPoison,
+    RtRefitSrcPre3d,
+    RtRefitBlown,
+    RtRefitRatioMax,
+    RtRefitChainMax,
+    RtRefitChainGe64,
     /// CPU writes and copies attached to a flight for the completion worker
     /// (`metal_render::write_after`), counted under the frame profile, by
     /// kind with their bytes: timestamps, value writes into CPU-only title
@@ -944,8 +1003,23 @@ pub(crate) enum Counter {
     SubmitHeapsWaitsOtherOther,
     SubmitHeapsWaitsOtherInIntent,
     SubmitHeapsWaitsOtherAfterIntent,
+    /// E1, from the same indirect translations as `IndirectMeshRecords`:
+    /// live mesh records the title wrote as `(x, 0, 0)` with `x > 0` (y or
+    /// z zero; Metal launches no group unless `VICTORY_METAL_MESH_ZERO_AXIS`)
+    /// and with y or z past 1; for live draw records (not rectangles), the
+    /// most instances one asked for and the most vertices times instances
+    /// (maxima), and the records past 2^20 instances or 2^26 vertices
+    /// times instances that draw nothing. Then the indirect draws Metal
+    /// reads untranslated from the title's buffer, which none of the above
+    /// sees (counted on the CPU as encoded). At the end of the line.
+    IndirectMeshZeroAxis,
+    IndirectMesh3d,
+    IndirectInstMax,
+    IndirectVertsInstMax,
+    IndirectInstDropped,
+    IndirectDrawUntranslated,
 }
-const COUNTERS: usize = 416;
+const COUNTERS: usize = 455;
 
 /// O1: metal-submit's own `heaps` call site for a wait outside the
 /// boundary and `sync_heap` (`heaps_lock::HeapsSite` without those two).
@@ -1069,6 +1143,7 @@ impl Counter {
         Self::IndirectIntervalSites,
         Self::IndirectIntervalOverlap,
         Self::IndirectIntervalUnknown,
+        Self::IndirectAccessHoisted,
         Self::XlateRollingSites,
         Self::XlateRollingJoined,
         Self::XlateRollingSavedSites,
@@ -1144,6 +1219,7 @@ impl Counter {
         Self::HsProvStaged,
         Self::PendStampPublished,
         Self::PendStampRefusedGlobal,
+        Self::PendStampRefusedRange,
         Self::PendStampRefusedUnfit,
         Self::PendStampShadowHolds,
         Self::PendStampMismatchTexture,
@@ -1157,6 +1233,14 @@ impl Counter {
         Self::PendStampPureMismatch,
         Self::HsPendPure,
         Self::HsPendPureSame,
+        Self::HsPendInvTex,
+        Self::HsPendInvTexSame,
+        Self::HsPendInvStatic,
+        Self::HsPendInvStaticSame,
+        Self::HsPendInvRange,
+        Self::HsPendInvRangeSame,
+        Self::HsPendInvPool,
+        Self::HsPendInvPoolSame,
         Self::IndirectMeshRecords,
         Self::IndirectMeshGroups,
         Self::IndirectDispatchGroups,
@@ -1168,6 +1252,29 @@ impl Counter {
         Self::RtResolveEmpty,
         Self::RtResolveGroups,
         Self::RtResolveClamped,
+        Self::RtBlasBadRefs,
+        Self::RtGpuBadTris,
+        Self::RtGpuBadGeoms,
+        Self::RtBlasBuilds,
+        Self::RtBlasBuildTris,
+        Self::RtBlasStaticBuilds,
+        Self::RtBlasStaticBuildTris,
+        Self::RtBlasRefits,
+        Self::RtBlasRefitTris,
+        Self::RtTlasBuilds,
+        Self::RtTlasRefits,
+        Self::RtTlasRefitInst,
+        Self::RtUpdBuiltNosrc,
+        Self::RtUpdBuiltNorefit,
+        Self::RtUpdBuiltShape,
+        Self::RtUpdBuiltPolicy,
+        Self::RtRefitSrcFlat,
+        Self::RtRefitSrcPoison,
+        Self::RtRefitSrcPre3d,
+        Self::RtRefitBlown,
+        Self::RtRefitRatioMax,
+        Self::RtRefitChainMax,
+        Self::RtRefitChainGe64,
         Self::CwAttachTimestamp,
         Self::CwAttachTimestampBytes,
         Self::CwAttachHostValue,
@@ -1396,6 +1503,12 @@ impl Counter {
         Self::SubmitHeapsWaitsOtherOther,
         Self::SubmitHeapsWaitsOtherInIntent,
         Self::SubmitHeapsWaitsOtherAfterIntent,
+        Self::IndirectMeshZeroAxis,
+        Self::IndirectMesh3d,
+        Self::IndirectInstMax,
+        Self::IndirectVertsInstMax,
+        Self::IndirectInstDropped,
+        Self::IndirectDrawUntranslated,
     ];
 
     /// A maximum over the frame (kept with `fetch_max`), not a sum.
@@ -1432,11 +1545,21 @@ impl Counter {
     /// Written after `record_max_thread_ms`, at the end of the line, so
     /// every older column keeps its place.
     fn is_tail(self) -> bool {
-        (Self::DepthUavPlanesMade as usize..=Self::SubmitHeapsWaitsOtherAfterIntent as usize).contains(&(self as usize))
+        (Self::DepthUavPlanesMade as usize..=Self::IndirectDrawUntranslated as usize).contains(&(self as usize))
     }
 
     fn is_max(self) -> bool {
-        matches!(self, Self::CbEncodersMax | Self::SubmitHeapsWaitMaxUs | Self::TitleHeapsHoldMaxUs | Self::AheadHeapsHoldMaxUs)
+        matches!(
+            self,
+            Self::CbEncodersMax
+                | Self::SubmitHeapsWaitMaxUs
+                | Self::TitleHeapsHoldMaxUs
+                | Self::AheadHeapsHoldMaxUs
+                | Self::RtRefitRatioMax
+                | Self::RtRefitChainMax
+                | Self::IndirectInstMax
+                | Self::IndirectVertsInstMax
+        )
     }
 
     fn key(self) -> &'static str {
@@ -1530,6 +1653,7 @@ impl Counter {
             Self::IndirectIntervalSites => "indirect_interval_sites",
             Self::IndirectIntervalOverlap => "indirect_interval_overlap",
             Self::IndirectIntervalUnknown => "indirect_interval_unknown",
+            Self::IndirectAccessHoisted => "indirect_access_hoisted",
             Self::XlateRollingSites => "xlate_rolling_sites",
             Self::XlateRollingJoined => "xlate_rolling_joined",
             Self::XlateRollingSavedSites => "xlate_rolling_saved_sites",
@@ -1605,6 +1729,7 @@ impl Counter {
             Self::HsProvStaged => "hs_prov_staged",
             Self::PendStampPublished => "pend_stamp_published",
             Self::PendStampRefusedGlobal => "pend_stamp_refused_global",
+            Self::PendStampRefusedRange => "pend_stamp_refused_range",
             Self::PendStampRefusedUnfit => "pend_stamp_refused_unfit",
             Self::PendStampShadowHolds => "pend_stamp_shadow_holds",
             Self::PendStampMismatchTexture => "pend_stamp_mismatch_texture",
@@ -1618,6 +1743,14 @@ impl Counter {
             Self::PendStampPureMismatch => "pend_stamp_pure_mismatch",
             Self::HsPendPure => "hs_pend_pure",
             Self::HsPendPureSame => "hs_pend_pure_same",
+            Self::HsPendInvTex => "hs_pend_inv_tex",
+            Self::HsPendInvTexSame => "hs_pend_inv_tex_same",
+            Self::HsPendInvStatic => "hs_pend_inv_static",
+            Self::HsPendInvStaticSame => "hs_pend_inv_static_same",
+            Self::HsPendInvRange => "hs_pend_inv_range",
+            Self::HsPendInvRangeSame => "hs_pend_inv_range_same",
+            Self::HsPendInvPool => "hs_pend_inv_pool",
+            Self::HsPendInvPoolSame => "hs_pend_inv_pool_same",
             Self::IndirectMeshRecords => "indirect_mesh_records",
             Self::IndirectMeshGroups => "indirect_mesh_groups",
             Self::IndirectDispatchGroups => "indirect_dispatch_groups",
@@ -1629,6 +1762,29 @@ impl Counter {
             Self::RtResolveEmpty => "rt_resolve_empty",
             Self::RtResolveGroups => "rt_resolve_groups",
             Self::RtResolveClamped => "rt_resolve_clamped",
+            Self::RtBlasBadRefs => "rt_blas_bad_refs",
+            Self::RtGpuBadTris => "rt_gpu_bad_tris",
+            Self::RtGpuBadGeoms => "rt_gpu_bad_geoms",
+            Self::RtBlasBuilds => "rt_blas_builds",
+            Self::RtBlasBuildTris => "rt_blas_build_tris",
+            Self::RtBlasStaticBuilds => "rt_blas_static_builds",
+            Self::RtBlasStaticBuildTris => "rt_blas_static_build_tris",
+            Self::RtBlasRefits => "rt_blas_refits",
+            Self::RtBlasRefitTris => "rt_blas_refit_tris",
+            Self::RtTlasBuilds => "rt_tlas_builds",
+            Self::RtTlasRefits => "rt_tlas_refits",
+            Self::RtTlasRefitInst => "rt_tlas_refit_inst",
+            Self::RtUpdBuiltNosrc => "rt_upd_built_nosrc",
+            Self::RtUpdBuiltNorefit => "rt_upd_built_norefit",
+            Self::RtUpdBuiltShape => "rt_upd_built_shape",
+            Self::RtUpdBuiltPolicy => "rt_upd_built_policy",
+            Self::RtRefitSrcFlat => "rt_refit_src_flat",
+            Self::RtRefitSrcPoison => "rt_refit_src_poison",
+            Self::RtRefitSrcPre3d => "rt_refit_src_pre3d",
+            Self::RtRefitBlown => "rt_refit_blown",
+            Self::RtRefitRatioMax => "rt_refit_ratio_max",
+            Self::RtRefitChainMax => "rt_refit_chain_max",
+            Self::RtRefitChainGe64 => "rt_refit_chain_ge64",
             Self::CwAttachTimestamp => "cw_attach_timestamp",
             Self::CwAttachTimestampBytes => "cw_attach_timestamp_bytes",
             Self::CwAttachHostValue => "cw_attach_host_value",
@@ -1857,6 +2013,12 @@ impl Counter {
             Self::SubmitHeapsWaitsOtherOther => "submit_heaps_waits_other_other",
             Self::SubmitHeapsWaitsOtherInIntent => "submit_heaps_waits_other_in_intent",
             Self::SubmitHeapsWaitsOtherAfterIntent => "submit_heaps_waits_other_after_intent",
+            Self::IndirectMeshZeroAxis => "indirect_mesh_zero_axis",
+            Self::IndirectMesh3d => "indirect_mesh_3d",
+            Self::IndirectInstMax => "indirect_inst_max",
+            Self::IndirectVertsInstMax => "indirect_verts_inst_max",
+            Self::IndirectInstDropped => "indirect_inst_dropped",
+            Self::IndirectDrawUntranslated => "indirect_draw_untranslated",
         }
     }
 }
@@ -3105,6 +3267,8 @@ mod live {
             super::super::metal_tbdr_plane_census::log_present(self.frame);
             // VICTORY_METAL_VIEW_CONST_FAST (lever C4): its view-read counts, only while it is on.
             crate::descriptor::log_view_reads(self.frame);
+            // E11 (`VICTORY_METAL_PURE_FIXED_LAPS=1`): pure_pass fixed-part laps, independent of frame profile and clock diet.
+            super::super::metal_pure_fixed_laps::log_present(self.frame);
             let Some(stage) = self.stage.take() else {
                 return;
             };
@@ -3207,8 +3371,9 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
-    /// The O1 split of `submit_heaps_wait_us_other` with nothing charged: the end of every line.
-    const O1_ZEROS: &str = " submit_heaps_wait_us_other_record_heap=0 submit_heaps_wait_us_other_view_tables=0 submit_heaps_wait_us_other_half_twin=0 submit_heaps_wait_us_other_memory_run=0 submit_heaps_wait_us_other_refresh_slots=0 submit_heaps_wait_us_other_retire_backing=0 submit_heaps_wait_us_other_other=0 submit_heaps_wait_us_other_in_intent=0 submit_heaps_wait_us_other_after_intent=0 submit_heaps_waits_other_record_heap=0 submit_heaps_waits_other_view_tables=0 submit_heaps_waits_other_half_twin=0 submit_heaps_waits_other_memory_run=0 submit_heaps_waits_other_refresh_slots=0 submit_heaps_waits_other_retire_backing=0 submit_heaps_waits_other_other=0 submit_heaps_waits_other_in_intent=0 submit_heaps_waits_other_after_intent=0";
+    /// The O1 split of `submit_heaps_wait_us_other` and E1's indirect columns with nothing
+    /// charged: the end of every line.
+    const O1_ZEROS: &str = " submit_heaps_wait_us_other_record_heap=0 submit_heaps_wait_us_other_view_tables=0 submit_heaps_wait_us_other_half_twin=0 submit_heaps_wait_us_other_memory_run=0 submit_heaps_wait_us_other_refresh_slots=0 submit_heaps_wait_us_other_retire_backing=0 submit_heaps_wait_us_other_other=0 submit_heaps_wait_us_other_in_intent=0 submit_heaps_wait_us_other_after_intent=0 submit_heaps_waits_other_record_heap=0 submit_heaps_waits_other_view_tables=0 submit_heaps_waits_other_half_twin=0 submit_heaps_waits_other_memory_run=0 submit_heaps_waits_other_refresh_slots=0 submit_heaps_waits_other_retire_backing=0 submit_heaps_waits_other_other=0 submit_heaps_waits_other_in_intent=0 submit_heaps_waits_other_after_intent=0 indirect_mesh_zero_axis=0 indirect_mesh_3d=0 indirect_inst_max=0 indirect_verts_inst_max=0 indirect_inst_dropped=0 indirect_draw_untranslated=0";
 
     fn at(base: Instant, us: u64) -> Instant {
         base + Duration::from_micros(us)
@@ -3760,7 +3925,7 @@ mod tests {
                 "indirect_batched_calls=0 indirect_break_dispatch=0 indirect_break_chunk=0 ",
                 "indirect_break_table=0 indirect_break_address=0 ",
                 "indirect_interval_hoisted=0 indirect_interval_sites=0 indirect_interval_overlap=0 ",
-                "indirect_interval_unknown=0 ",
+                "indirect_interval_unknown=0 indirect_access_hoisted=0 ",
                 "xlate_rolling_sites=0 xlate_rolling_joined=0 xlate_rolling_saved_sites=0 xlate_rolling_saved_barriers=0 ",
                 "xlate_passes=0 xlate_barriers=0 xlate_batches=0 xlate_batch_calls=0 xlate_would_merge=0 ",
                 "xlate_split_boundary=0 xlate_split_unknown=0 xlate_split_writer=0 xlate_shadow_conflicts=0 ",
@@ -3778,13 +3943,22 @@ mod tests {
                 "hs_pend_invalidated=0 hs_pend_invalidated_same=0 hs_pend_other_key=0 hs_pend_other_key_same=0 ",
                 "hs_pend_global=0 hs_pend_global_same=0 hs_pend_scoped=0 hs_pend_scoped_same=0 hs_epoch_moves=0 ",
                 "hs_prov_tokens=0 hs_prov_skip=0 hs_prov_mismatch=0 hs_prov_skip_null=0 hs_prov_staged=0 ",
-                "pend_stamp_published=0 pend_stamp_refused_global=0 pend_stamp_refused_unfit=0 pend_stamp_shadow_holds=0 ",
+                "pend_stamp_published=0 pend_stamp_refused_global=0 pend_stamp_refused_range=0 pend_stamp_refused_unfit=0 pend_stamp_shadow_holds=0 ",
                 "pend_stamp_mismatch_texture=0 pend_stamp_mismatch_static=0 pend_stamp_mismatch_range=0 ",
                 "pend_stamp_mismatch_pool=0 pend_stamp_refresh_holds=0 pend_stamp_refresh_mismatch=0 ",
                 "pend_stamp_refused_pure=0 pend_stamp_pure_holds=0 pend_stamp_pure_mismatch=0 hs_pend_pure=0 hs_pend_pure_same=0 ",
+                "hs_pend_inv_tex=0 hs_pend_inv_tex_same=0 hs_pend_inv_static=0 hs_pend_inv_static_same=0 ",
+                "hs_pend_inv_range=0 hs_pend_inv_range_same=0 hs_pend_inv_pool=0 hs_pend_inv_pool_same=0 ",
                 "indirect_mesh_records=0 indirect_mesh_groups=0 indirect_dispatch_groups=0 indirect_draw_records=0 ",
                 "indirect_draw_instances=0 indirect_dispatch_records=0 indirect_dispatch_empty=0 ",
-                "rt_resolve_records=0 rt_resolve_empty=0 rt_resolve_groups=0 rt_resolve_clamped=0 ",
+                "rt_resolve_records=0 rt_resolve_empty=0 rt_resolve_groups=0 rt_resolve_clamped=0 rt_blas_bad_refs=0 ",
+                "rt_gpu_bad_tris=0 rt_gpu_bad_geoms=0 ",
+                "rt_blas_builds=0 rt_blas_build_tris=0 rt_blas_static_builds=0 rt_blas_static_build_tris=0 ",
+                "rt_blas_refits=0 rt_blas_refit_tris=0 rt_tlas_builds=0 ",
+                "rt_tlas_refits=0 rt_tlas_refit_inst=0 rt_upd_built_nosrc=0 rt_upd_built_norefit=0 ",
+                "rt_upd_built_shape=0 rt_upd_built_policy=0 rt_refit_src_flat=0 rt_refit_src_poison=0 ",
+                "rt_refit_src_pre3d=0 rt_refit_blown=0 rt_refit_ratio_max=0 rt_refit_chain_max=0 ",
+                "rt_refit_chain_ge64=0 ",
                 "cw_attach_timestamp=0 cw_attach_timestamp_bytes=0 cw_attach_host_value=0 cw_attach_host_value_bytes=0 ",
                 "cw_attach_value=0 cw_attach_value_bytes=0 cw_attach_copy=0 cw_attach_copy_bytes=0 cw_target_host=0 ",
                 "cw_target_direct=0 cw_target_alias=0 cw_target_guest=0 cw_target_remappable=0 cw_wait_host_only=0 ",
@@ -3860,7 +4034,7 @@ mod tests {
                 "gpu_exec_ms=9.000 gpu_exec_max_ms=6.000 gpu_span_ms=12.000 gpu_queue_delay_ms=0.300 ",
                 "encode_native_cpu_ms=1.250 encode_native_wall_ms=1.500 encode_cross_ms=2.000 ",
                 "bg_writeback_ms=2.000 record_max_thread_ms=0.000 depth_uav_planes_made=0 depth_uav_planes_dropped=0 depth_uav_reuse_blocked=0 ",
-                "submit_heaps_wait_us_other_record_heap=0 submit_heaps_wait_us_other_view_tables=0 submit_heaps_wait_us_other_half_twin=0 submit_heaps_wait_us_other_memory_run=0 submit_heaps_wait_us_other_refresh_slots=0 submit_heaps_wait_us_other_retire_backing=0 submit_heaps_wait_us_other_other=0 submit_heaps_wait_us_other_in_intent=0 submit_heaps_wait_us_other_after_intent=0 submit_heaps_waits_other_record_heap=0 submit_heaps_waits_other_view_tables=0 submit_heaps_waits_other_half_twin=0 submit_heaps_waits_other_memory_run=0 submit_heaps_waits_other_refresh_slots=0 submit_heaps_waits_other_retire_backing=0 submit_heaps_waits_other_other=0 submit_heaps_waits_other_in_intent=0 submit_heaps_waits_other_after_intent=0",
+                "submit_heaps_wait_us_other_record_heap=0 submit_heaps_wait_us_other_view_tables=0 submit_heaps_wait_us_other_half_twin=0 submit_heaps_wait_us_other_memory_run=0 submit_heaps_wait_us_other_refresh_slots=0 submit_heaps_wait_us_other_retire_backing=0 submit_heaps_wait_us_other_other=0 submit_heaps_wait_us_other_in_intent=0 submit_heaps_wait_us_other_after_intent=0 submit_heaps_waits_other_record_heap=0 submit_heaps_waits_other_view_tables=0 submit_heaps_waits_other_half_twin=0 submit_heaps_waits_other_memory_run=0 submit_heaps_waits_other_refresh_slots=0 submit_heaps_waits_other_retire_backing=0 submit_heaps_waits_other_other=0 submit_heaps_waits_other_in_intent=0 submit_heaps_waits_other_after_intent=0 indirect_mesh_zero_axis=0 indirect_mesh_3d=0 indirect_inst_max=0 indirect_verts_inst_max=0 indirect_inst_dropped=0 indirect_draw_untranslated=0",
             )
         );
         let off = window.line(77);
@@ -4043,6 +4217,29 @@ mod tests {
     /// Depth UAV plane churn (macbox delta §3): made, dropped and reuse
     /// refusals are per window, reset at its end, and close the line after
     /// `record_max_thread_ms`, every older column in its place.
+    /// E1: the instance columns are maxima over the window's command
+    /// buffers, the rest sums, all at the very end of the line.
+    #[test]
+    fn indirect_e1_columns_close_the_line_with_maxima_and_sums() {
+        let profile = Profile::new();
+        let t = Instant::now();
+        profile.finish(|| t, 1, || None);
+        for (zero, three, inst, drawn, dropped) in [(3, 0, 180, 7_000, 0), (1, 2, 1 << 20, 900, 1)] {
+            profile.count(Counter::IndirectMeshZeroAxis, zero);
+            profile.count(Counter::IndirectMesh3d, three);
+            profile.count(Counter::IndirectInstMax, inst);
+            profile.count(Counter::IndirectVertsInstMax, drawn);
+            profile.count(Counter::IndirectInstDropped, dropped);
+        }
+        profile.count(Counter::IndirectDrawUntranslated, 1);
+        profile.count(Counter::IndirectDrawUntranslated, 1);
+        let line = profile.finish(|| at(t, 1000), 1, || None).unwrap().line(3);
+        assert!(line.ends_with(" submit_heaps_waits_other_after_intent=0 indirect_mesh_zero_axis=4 indirect_mesh_3d=2 \
+            indirect_inst_max=1048576 indirect_verts_inst_max=7000 indirect_inst_dropped=1 indirect_draw_untranslated=2"), "{line}");
+        let next = profile.finish(|| at(t, 2000), 1, || None).unwrap();
+        assert_eq!(next.counters[Counter::IndirectInstMax as usize], 0, "a new window starts at zero");
+    }
+
     #[test]
     fn depth_uav_plane_counts_are_per_window_and_close_the_line() {
         let profile = Profile::new();
@@ -4117,7 +4314,7 @@ mod tests {
              submit_heaps_wait_us_other_after_intent={after_us} submit_heaps_waits_other_record_heap=2 submit_heaps_waits_other_view_tables=2 \
              submit_heaps_waits_other_half_twin=2 submit_heaps_waits_other_memory_run=2 submit_heaps_waits_other_refresh_slots=2 \
              submit_heaps_waits_other_retire_backing=2 submit_heaps_waits_other_other=2 submit_heaps_waits_other_in_intent=7 \
-             submit_heaps_waits_other_after_intent=7"
+             submit_heaps_waits_other_after_intent=7 indirect_mesh_zero_axis=0 indirect_mesh_3d=0 indirect_inst_max=0 indirect_verts_inst_max=0 indirect_inst_dropped=0 indirect_draw_untranslated=0"
         );
         assert!(line.ends_with(&tail), "{line}");
         assert!(line.contains(&format!(" submit_heaps_wait_us_other={other} ")), "the old column keeps its value and place: {line}");

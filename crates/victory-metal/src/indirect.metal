@@ -28,6 +28,21 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
     if (id < live) {
         device const uint *args = src + ulong(id) * opts.stride;
         for (uint i = 0; i < opts.words; ++i) result.args[i] = args[i];
+        // A mesh record as the title wrote it: `(x, 0, 0)` with x > 0 in
+        // `clamps[18]` (Metal launches no group for it, a direct DispatchMeshX
+        // draws `(x, 1, 1)`), y or z past 1 in `clamps[19]`. Bit 4 of count_work
+        // (`VICTORY_METAL_MESH_ZERO_AXIS`) runs a zero y or z as 1, keeping the other.
+        if (opts.kind == 3u) {
+            bool zero_axis = result.args[0] > 0u && (result.args[1] == 0u || result.args[2] == 0u);
+            if ((opts.count_work & 1u) != 0u) {
+                if (zero_axis) atomic_fetch_add_explicit(clamps + 18, 1u, memory_order_relaxed);
+                if (result.args[1] > 1u || result.args[2] > 1u) atomic_fetch_add_explicit(clamps + 19, 1u, memory_order_relaxed);
+            }
+            if (zero_axis && (opts.count_work & 16u) != 0u) {
+                result.args[1] = max(result.args[1], 1u);
+                result.args[2] = max(result.args[2], 1u);
+            }
+        }
         if (opts.max_groups != 0) {
             uint3 original = uint3(result.args[0], result.args[1], result.args[2]);
             uint3 grid = min(original, uint3(opts.max_axis));
@@ -82,6 +97,24 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
         uint first = result.args[2];
         result.args[0] = first < opts.index_capacity ? min(result.args[0], opts.index_capacity - first) : 0;
     }
+    // A plain draw record past 2^20 instances or 2^26 vertices times instances
+    // draws nothing (counted as clamped): garbage that would hang the GPU.
+    // `clamps[16..=17]` keep the largest instances and product (after the
+    // index-capacity trim and quad expansion above),
+    // `clamps[20]` the records dropped.
+    if (opts.object_stride == 0u && opts.kind != 2u && opts.kind != 3u && id < live) {
+        ulong drawn = ulong(result.args[0]) * result.args[1];
+        if ((opts.count_work & 1u) != 0u) {
+            atomic_fetch_max_explicit(clamps + 16, result.args[1], memory_order_relaxed);
+            atomic_fetch_max_explicit(clamps + 17, uint(min(drawn, 0xfffffffful)), memory_order_relaxed);
+        }
+        if (result.args[1] > (1u << 20) || drawn > (1ul << 26)) {
+            result.args[0] = 0u;
+            result.args[1] = 0u;
+            atomic_fetch_add_explicit(clamps, 1u, memory_order_relaxed);
+            if ((opts.count_work & 1u) != 0u) atomic_fetch_add_explicit(clamps + 20, 1u, memory_order_relaxed);
+        }
+    }
     if (opts.object_stride != 0) {
         uint n = (result.args[0] / 3u) * 3u;
         uint instances = result.args[1];
@@ -133,6 +166,13 @@ kernel void translate_indirect(device const uint *src [[buffer(0)]],
         if ((opts.count_work & 4u) != 0u) {
             atomic_fetch_add_explicit(clamps + (empty ? 11u : 10u), 1u, memory_order_relaxed);
             if (!empty) atomic_fetch_add_explicit(clamps + 12, result.args[0] * result.args[1] * result.args[2], memory_order_relaxed);
+        }
+        // Bits 16..23 tag a 1-based per-submission head slot (`tag_empty_head`,
+        // `VICTORY_METAL_BARRIER_ACCESS_CENSUS=1`): empty records count in
+        // `clamps[21..149]`. Zero when off (no atomic executed).
+        uint head_slot = (opts.count_work >> 16u) & 0xffu;
+        if (empty && head_slot != 0u && head_slot <= 128u) {
+            atomic_fetch_add_explicit(clamps + 20u + head_slot, 1u, memory_order_relaxed);
         }
     }
     dst[id] = result;

@@ -146,6 +146,9 @@ mod lockfree;
 pub(super) use lockfree::{Locked, Miss, Source};
 pub(super) use split::{SplitReads, split_reads_records};
 
+// `VICTORY_METAL_CCS_MEMBERS`: every program of a planned encoder by head (`[vm-ccs-members]`).
+#[path = "metal_ccs_members.rs"]
+pub(super) mod members;
 #[path = "metal_ccs_const_window.rs"]
 mod const_window;
 pub(super) use const_window::const_window_records;
@@ -273,6 +276,26 @@ impl PartialEq for Access {
 impl Eq for Access {}
 
 impl Access {
+    #[inline]
+    pub(super) fn title_range(&self) -> (u64, u64) {
+        (self.title.start, self.title.end)
+    }
+
+    #[inline]
+    pub(super) fn gpu_range(&self) -> (u64, u64) {
+        (self.gpu.start, self.gpu.end)
+    }
+
+    #[inline]
+    pub(super) fn is_indirect(&self) -> bool {
+        self.indirect
+    }
+
+    #[inline]
+    pub(super) fn is_write(&self) -> bool {
+        !matches!(self.kind, Kind::Read)
+    }
+
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         self.gpu.overlaps(other.gpu)
             || self.title.overlaps(other.title)
@@ -2561,6 +2584,11 @@ impl DispatchAccess {
         self.unknown
     }
 
+    /// The [`Unknown`] reasons, one bit each (diagnostic only).
+    pub(super) fn why(&self) -> u32 {
+        self.why
+    }
+
     /// Serializes every field of this `DispatchAccess` deterministically into `out`
     /// for 100% byte-for-byte verification in `encode_parallel_bench`.
     pub(super) fn serialize_packet(&self, out: &mut Vec<u8>) {
@@ -2932,6 +2960,12 @@ impl DispatchAccess {
     #[inline]
     pub(super) fn accesses_slice(&self) -> &[Access] {
         &self.accesses
+    }
+
+    /// Named textures and write flags for E13 (`VICTORY_METAL_DEPS_CENSUS=1`, observation only).
+    #[inline]
+    pub(super) fn census_textures(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.textures.iter().map(|t| (t.extent.resource, t.write))
     }
 
     #[inline]
@@ -3391,6 +3425,12 @@ pub(super) enum WaveDecision {
 }
 
 impl HazardWave {
+    /// Named textures of the active wave for E13 (`VICTORY_METAL_DEPS_CENSUS=1`, observation only).
+    #[inline]
+    pub(super) fn census_wave_textures(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.accesses.census_textures()
+    }
+
     /// The wave of an encoder headed by `head`: it takes every pair behind
     /// its barriers when [`conflict_all_enabled`] and `head` is
     /// [`PARTICLE_HEAD`]. The decisions are the same either way.
@@ -4984,11 +5024,122 @@ mod bindings {
         }
         Ok((bindings, rescue))
     }
+
+    /// `VICTORY_METAL_DEPS_CENSUS=1`: resolves the named root buffers and named table-binding
+    /// slots of a class-`T` compute dispatch (where `planned.unknown()` only because
+    /// `cmd.heap_slots.is_none()` and optional CCS rescue rules are off).
+    /// Returns `None` if any root or binding slot cannot be resolved cleanly (caller downgrades
+    /// the pass class conservatively to `W`).
+    pub(in crate::backend) fn collect_census_class_t(
+        backend: &MetalBackend,
+        cmd: &MetalCmd,
+        slots: &[(u32, bool)],
+        out: &mut crate::backend::metal_deps_census::PassAccess,
+    ) -> bool {
+        use crate::backend::metal_deps_census::BufRange;
+        use crate::backend::metal_state_contract::texture_identity;
+
+        let Some(shader) = cmd.shader.translated() else { return false };
+        let layout = root_layout(&shader.host);
+        if layout.contains(&RootSlot::Srv(victory_shader::emit::SLOT_MEMORY)) {
+            return false;
+        }
+        for (index, &root) in layout.iter().enumerate() {
+            let write = match root {
+                RootSlot::Constants(_) => continue,
+                RootSlot::Cbv(slot) if shader.host.constant_windows.iter().any(|w| w.slot == slot) => continue,
+                RootSlot::Srv(slot) | RootSlot::Uav(slot) => {
+                    if backend_root(matches!(root, RootSlot::Uav(_)), slot, false).is_some() {
+                        return false;
+                    }
+                    continue;
+                }
+                RootSlot::Cbv(_) | RootSlot::TableSrv(_) => false,
+                RootSlot::TableUav(_) => true,
+            };
+            let Some(at) = cmd.pso.top_level.offset_of(index) else { return false };
+            let Some(bound) = cmd.guest_roots.iter().find(|r| r.trace_binding().2 == at) else { return false };
+            let (va, extent, _, table, buffer) = bound.trace_binding();
+            let range = if table {
+                let Some((_, entry)) = cmd.tables.iter().find(|(offset, _)| *offset == at) else { return false };
+                let bytes = entry.metadata & 0xffff_ffff;
+                if entry.gpu_va != 0 && bytes != 0 {
+                    BufRange::new(entry.gpu_va, bytes)
+                } else if va != 0 && extent != 0 {
+                    BufRange::new(va, extent)
+                } else {
+                    None
+                }
+            } else if let Some((_, _, offset)) = buffer.guest_window {
+                BufRange::new(buffer.gpu_address.saturating_add(offset), extent)
+            } else {
+                return false;
+            };
+            if let Some(br) = range {
+                if write {
+                    out.buf_writes.push(br);
+                } else {
+                    out.buf_reads.push(br);
+                }
+            }
+        }
+        if slots.is_empty() {
+            return true;
+        }
+        let probe = backend.slot_probe();
+        let Some(heap) = probe.view_heap(cmd.heap.as_deref()) else { return false };
+        for &(slot, is_write) in slots {
+            let Some((entry, view_opt)) = probe.view_slot(heap, slot, |view| {
+                let tex = match *view {
+                    View::Shader(res, _) | View::Unordered(res, _, _) if res != 0 => texture_identity(res),
+                    _ => 0,
+                };
+                let facts = if tex == 0 { Some(view_facts(view)) } else { None };
+                (tex, facts)
+            }) else {
+                return false;
+            };
+            if entry == victory_metal::ir::DescriptorEntry::NULL {
+                continue;
+            }
+            let Some((tex, facts)) = view_opt else { return false };
+            if tex != 0 {
+                if is_write {
+                    out.tex_writes.push(tex);
+                } else {
+                    out.tex_reads.push(tex);
+                }
+            } else if let Some(facts) = facts {
+                match facts.class {
+                    ViewClass::Sampler => {}
+                    ViewClass::Texture => return false,
+                    ViewClass::Buffer | ViewClass::NoResource => {
+                        let bytes = entry.metadata & 0xffff_ffff;
+                        let range = if entry.gpu_va != 0 && bytes != 0 {
+                            BufRange::new(entry.gpu_va, bytes)
+                        } else if let TitleRange::Range(start, bytes) = facts.title {
+                            BufRange::new(start, bytes)
+                        } else {
+                            None
+                        };
+                        if let Some(br) = range {
+                            if is_write {
+                                out.buf_writes.push(br);
+                            } else {
+                                out.buf_reads.push(br);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(windows)]
 pub(super) use bindings::{
-    backing_unproven, collect_planned, collect_planned_heap_resolve, collect_planned_heap_resolve_v2, collect_planned_with_probe, collect_writes,
+    backing_unproven, collect_census_class_t, collect_planned, collect_planned_heap_resolve, collect_planned_heap_resolve_v2, collect_planned_with_probe, collect_writes,
     e5_fast_rules_clear, e5_v2_rules_supported, finish_planned_on_submit, finish_planned_on_submit_v2, indirect_reads,
     try_collect_planned_lockfree, try_collect_planned_lockfree_v2_into, view_facts,
 };

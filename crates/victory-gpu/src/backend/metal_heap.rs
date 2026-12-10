@@ -59,6 +59,20 @@ impl Clamps {
         if self.past > 0 { count(Count::BufferViewPast, u64::from(self.past)); }
         if self.cut > 0 { count(Count::BufferViewCut, u64::from(self.cut)); }
     }
+
+    /// Encodes whether `past` and/or `cut` occurred (bit 0 = past, bit 1 = cut).
+    #[inline]
+    pub(crate) fn to_bits(self) -> u8 {
+        u8::from(self.past > 0) | (u8::from(self.cut > 0) << 1)
+    }
+
+    /// Adds clamps encoded by [`Self::to_bits`] to the picture counts.
+    #[inline]
+    pub(crate) fn count_bits(bits: u8) {
+        use super::metal_picture::{Count, count};
+        if bits & 1 != 0 { count(Count::BufferViewPast, 1); }
+        if bits & 2 != 0 { count(Count::BufferViewCut, 1); }
+    }
 }
 
 thread_local! {

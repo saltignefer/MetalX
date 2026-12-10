@@ -49,6 +49,16 @@ enum vm_gpu_profile_op {
   VM_GPU_PROFILE_RESOLVE = 4,
   /* object: the device; out: struct vm_gpu_profile_calibration. */
   VM_GPU_PROFILE_CALIBRATE = 5,
+  /* Only when CAPS answers VM_GPU_PROFILE_FEATURE_ACCEL. pass: a
+   * struct vm_rt_encode_params * (rt.h); object: the sample buffer; base,
+   * count: its sample range. The pass is encoded exactly as
+   * VM_EncodeAccelerationStructurePass does (pass->done set), only encoder
+   * k (the first, then one per VM_RT_OP_SPLIT) samples its start and end at
+   * base + 2k and base + 2k + 1 while 2k + 2 <= count (k < 64), through an
+   * MTLAccelerationStructurePassDescriptor. ret: bit k set when encoder k
+   * samples. A side without the op leaves pass->done as it was: the PE side
+   * presets it to ~0u and then encodes the plain pass itself. */
+  VM_GPU_PROFILE_ENCODE_ACCEL = 6,
 };
 
 /* struct vm_gpu_profile_caps.sampling bits: supportsCounterSampling: */
@@ -59,6 +69,10 @@ enum vm_gpu_profile_op {
 #define VM_GPU_PROFILE_AT_BLIT 0x10
 /* The device lists MTLCommonCounterSetTimestamp in counterSets. */
 #define VM_GPU_PROFILE_TIMESTAMP_SET 0x100
+
+/* struct vm_gpu_profile_caps.features bits (0 from a side that predates
+ * them): VM_GPU_PROFILE_ENCODE_ACCEL is there (macOS 13+). */
+#define VM_GPU_PROFILE_FEATURE_ACCEL 0x1
 
 struct vm_gpu_profile_params {
   uint32_t op;
@@ -82,7 +96,7 @@ struct vm_gpu_profile_caps {
   uint32_t abi_version; /* VM_GPU_PROFILE_ABI */
   uint32_t sampling;    /* VM_GPU_PROFILE_AT_* | VM_GPU_PROFILE_TIMESTAMP_SET */
   uint32_t counter_sets; /* [device counterSets].count */
-  uint32_t reserved;
+  uint32_t features;     /* VM_GPU_PROFILE_FEATURE_*; was reserved (0) */
 };
 
 _Static_assert(sizeof(struct vm_gpu_profile_caps) == 16, "gpu profile caps layout");

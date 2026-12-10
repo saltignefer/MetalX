@@ -54,7 +54,7 @@ EMIT_MOD_RS = REPO / "crates/victory-shader/src/emit/mod.rs"
 
 PINS = [
     (WAVE_SPILLS_RS, "enum ColorClass"),
-    (WAVE_SPILLS_RS, "let mut seen = HashSet::new();"),
+    (WAVE_SPILLS_RS, "let mut seen = FxHashSet::default();"),
     (WAVE_SPILLS_RS, "loop_blocks.extend(seen);"),
     (WAVE_SPILLS_RS, "if classes[i] == classes[j] && conflicts[i].insert(j)"),
     (WAVE_SPILLS_RS, "let cast_id = self.append_inst(Inst {"),
@@ -341,7 +341,7 @@ REAL_MUTANTS = [
     (
         "m06_nested_loop_shared_seen_bug",
         "crates/victory-shader/src/emit/bitcode/wave_spills.rs",
-        "let mut seen = HashSet::new();\n        seen.insert(header);\n        if seen.insert(latch) {",
+        "let mut seen = FxHashSet::default();\n        seen.insert(header);\n        if seen.insert(latch) {",
         "let seen = &mut loop_blocks;\n        seen.insert(header);\n        if seen.insert(latch) {",
         ["wave_spills"],
     ),

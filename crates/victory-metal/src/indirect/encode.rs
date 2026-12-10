@@ -1,6 +1,6 @@
 use super::arena::Allocation;
 use super::batch::{self, BATCH_KERNEL, Call, Job, Run, SiteStats};
-use super::{IndirectKind, IndirectSubmission, Layout, OPTIONS_BYTES, RECORD_BYTES, SOURCE, THREADS, WIDE_X, groups, mesh_groups, record_offsets, tag_direct, tag_particle, tag_ray_resolve};
+use super::{EMPTY_HEAD_SLOTS, IndirectKind, IndirectSubmission, Layout, OPTIONS_BYTES, RECORD_BYTES, SOURCE, THREADS, WIDE_X, groups, mesh_groups, record_offsets, tag_direct, tag_empty_head, tag_mesh_zero_axis, tag_particle, tag_ray_resolve};
 use crate::{Buffer, Compute, ComputePipeline, Device, Error, Object, Result, sys};
 use std::{ops::Range, ptr::NonNull, sync::Arc};
 
@@ -44,14 +44,33 @@ pub struct IndirectCounts {
     /// the records whose grid was bounded.
     pub resolve_groups: u32,
     pub resolve_clamped: u32,
+    /// Live draw records (not rectangles, meshes or dispatches): the most
+    /// instances one asked for, and the most vertices (or indices) times
+    /// instances, saturated at `u32::MAX`. Maxima, not sums.
+    pub draw_instances_max: u32,
+    pub draw_drawn_max: u32,
+    /// Live mesh records as the title wrote them: `(x, 0, 0)` with `x > 0`
+    /// (y or z zero), and y or z past 1.
+    pub mesh_zero_axis: u32,
+    pub mesh_3d: u32,
+    /// Live draw records past 2^20 instances or 2^26 vertices times
+    /// instances, which draw nothing (also in `clamped`).
+    pub draw_dropped: u32,
 }
 
-/// The words of [`IndirectCounts`] in the counter buffer.
-const COUNT_WORDS: usize = 16;
+/// The words of [`IndirectCounts`] in the counter buffer (`0..21`), followed by
+/// [`EMPTY_HEAD_SLOTS`] per-submission head-empty counters (`21..149`) used only
+/// when `VICTORY_METAL_BARRIER_ACCESS_CENSUS=1`.
+const COUNT_WORDS: usize = 21;
+const TOTAL_COUNT_WORDS: usize = COUNT_WORDS + EMPTY_HEAD_SLOTS;
 
 pub struct ClampCounter {
     buffer: Buffer,
     mapped: NonNull<u32>,
+    /// Per-submission shader head hashes (`16 hex` as `u64`) interned into
+    /// slots `0..EMPTY_HEAD_SLOTS` when `VICTORY_METAL_BARRIER_ACCESS_CENSUS=1`.
+    /// Empty (no allocation) when off.
+    head_hashes: Vec<u64>,
 }
 
 // The pointer refers to storage owned by the retained Metal buffer. The
@@ -61,7 +80,7 @@ unsafe impl Send for ClampCounter {}
 impl ClampCounter {
     pub fn new(device: &Device) -> Result<Self> {
         let mut info = sys::WMTBufferInfo {
-            length: 4 * COUNT_WORDS as u64,
+            length: 4 * TOTAL_COUNT_WORDS as u64,
             options: sys::WMTResourceOptions::WMTResourceStorageModeShared,
             memory: sys::WMTMemoryPointer { ptr: std::ptr::null_mut() },
             gpu_address: 0,
@@ -71,9 +90,46 @@ impl ClampCounter {
             .ok_or(Error("Metal indirect clamp counter allocation failed".into()))?;
         let mapped = NonNull::new(info.memory.ptr.cast::<u32>())
             .ok_or(Error("Metal indirect clamp counter is not mapped".into()))?;
-        // SAFETY: the new buffer is unsubmitted and holds COUNT_WORDS u32s.
-        unsafe { std::ptr::write_bytes(mapped.as_ptr(), 0, COUNT_WORDS) };
-        Ok(Self { buffer: Buffer { object, gpu_address: info.gpu_address, len: info.length, cpu_address: None, guest: false, guest_window: None, span_live: None, options: info.options, pool: false }, mapped })
+        // SAFETY: the new buffer is unsubmitted and holds TOTAL_COUNT_WORDS u32s.
+        unsafe { std::ptr::write_bytes(mapped.as_ptr(), 0, TOTAL_COUNT_WORDS) };
+        Ok(Self {
+            buffer: Buffer { object, gpu_address: info.gpu_address, len: info.length, cpu_address: None, guest: false, guest_window: None, span_live: None, options: info.options, pool: false },
+            mapped,
+            head_hashes: Vec::new(),
+        })
+    }
+
+    /// Interns `head_hash` into a per-submission empty-dispatch counter slot
+    /// (`0..EMPTY_HEAD_SLOTS`). Returns `None` once all slots are full.
+    pub fn intern_empty_head(&mut self, head_hash: u64) -> Option<u8> {
+        if let Some(pos) = self.head_hashes.iter().position(|&h| h == head_hash) {
+            return Some(pos as u8);
+        }
+        if self.head_hashes.len() >= EMPTY_HEAD_SLOTS {
+            return None;
+        }
+        let slot = self.head_hashes.len() as u8;
+        self.head_hashes.push(head_hash);
+        Some(slot)
+    }
+
+    /// Reads and resets the per-head empty-dispatch counters interned for this
+    /// command buffer, appending `(head_hash, empty_count)` for non-zero entries.
+    /// Does nothing when no heads were interned.
+    ///
+    /// # Safety
+    /// Every command using this buffer must have finished before calling this.
+    pub unsafe fn take_head_empty(&mut self, out: &mut Vec<(u64, u32)>) {
+        if self.head_hashes.is_empty() {
+            return;
+        }
+        for (idx, head_hash) in self.head_hashes.drain(..).enumerate() {
+            // SAFETY: `idx < EMPTY_HEAD_SLOTS`, so `COUNT_WORDS + idx < TOTAL_COUNT_WORDS`.
+            let count = unsafe { self.mapped.as_ptr().add(COUNT_WORDS + idx).replace(0) };
+            if count != 0 {
+                out.push((head_hash, count));
+            }
+        }
     }
 
     /// Resets the counters and returns what they counted.
@@ -101,6 +157,11 @@ impl ClampCounter {
             direct_bounded: w[13],
             resolve_groups: w[14],
             resolve_clamped: w[15],
+            draw_instances_max: w[16],
+            draw_drawn_max: w[17],
+            mesh_zero_axis: w[18],
+            mesh_3d: w[19],
+            draw_dropped: w[20],
         }
     }
 }
@@ -109,6 +170,8 @@ pub struct IndirectTranslator {
     pipeline: ComputePipeline,
     max_mesh_groups: u32,
     wide_x: u32,
+    /// `VICTORY_METAL_MESH_ZERO_AXIS` ([`IndirectTranslator::mesh_zero_axis`]).
+    mesh_zero_axis: bool,
     /// `translate_indirect_batch`.
     batch: Option<ComputePipeline>,
 }
@@ -145,7 +208,14 @@ impl IndirectTranslator {
             .inspect(|_| tracing::info!("Metal indirect batch translation on"))
             .inspect_err(|error| tracing::warn!(%error, "Metal indirect batch translation unavailable"))
             .ok();
-        Ok(Self { pipeline, max_mesh_groups: mesh_groups(family), wide_x: WIDE_X, batch })
+        Ok(Self { pipeline, max_mesh_groups: mesh_groups(family), wide_x: WIDE_X, mesh_zero_axis: false, batch })
+    }
+
+    /// Runs a mesh record `(x, 0, 0)` with `x > 0` as `(x, 1, 1)`, as a
+    /// direct `DispatchMeshX` draws, instead of launching no group.
+    pub fn mesh_zero_axis(mut self, on: bool) -> Self {
+        self.mesh_zero_axis = on;
+        self
     }
 
     pub fn prepare<'a>(
@@ -174,7 +244,10 @@ impl IndirectTranslator {
         {
             return Err(Error("invalid indirect argument window or stride".into()));
         }
-        let options = layout.options(source.stride, source.max_count, source.count.is_some(), self.max_mesh_groups, self.wide_x, count_work);
+        let mut options = layout.options(source.stride, source.max_count, source.count.is_some(), self.max_mesh_groups, self.wide_x, count_work);
+        if self.mesh_zero_axis {
+            tag_mesh_zero_axis(&mut options);
+        }
         // The render planner translates these adjacent sources at the same
         // point in the GPU stream. Share immutable results for matching
         // uncounted rectangles. Compute dispatches read at their own position.
@@ -361,6 +434,12 @@ impl IndirectBatch<'_> {
     /// encoded.
     pub fn tag_direct(&mut self) {
         tag_direct(&mut self.options);
+    }
+
+    /// Tags this dispatch's empty records for `VICTORY_METAL_BARRIER_ACCESS_CENSUS=1`
+    /// (`clamps[21 + slot]`). Before its translation is encoded.
+    pub fn tag_empty_head(&mut self, slot: u8) {
+        tag_empty_head(&mut self.options, slot);
     }
 
     /// Inactive records have a zero workload so the CPU can encode the maximum count.

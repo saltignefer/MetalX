@@ -43,7 +43,7 @@ use victory_shader::resource::{Resources, Role, Source};
 use victory_shader::{HwStage, NativeProgram, ir, pieces, resource, structure};
 
 use super::metal_depth_sync::DepthImageSlots;
-use super::metal_depth_uav_scope::{CbvProvenance, heap_slot};
+use super::metal_depth_uav_scope::{CbvProvenance, TAINT_SOURCE_KEYS, TaintSource, heap_slot};
 
 /// Runtime mode for `VICTORY_METAL_TBDR_EXACT_DRAW_SLOTS`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2233,6 +2233,7 @@ static DEPTH_CONFLICTS_AVOIDED: AtomicU64 = AtomicU64::new(0);
 static SHADOW_READBACK_CHECKED: AtomicU64 = AtomicU64::new(0);
 static SHADOW_READBACK_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static WHY_TOTALS: [AtomicU64; WHY_COUNT] = [const { AtomicU64::new(0) }; WHY_COUNT];
+static TAINT_TOTALS: [AtomicU64; TAINT_SOURCE_KEYS.len()] = [const { AtomicU64::new(0) }; TAINT_SOURCE_KEYS.len()];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TelemetrySnapshot {
@@ -2248,6 +2249,8 @@ pub(crate) struct TelemetrySnapshot {
     pub(crate) shadow_readback_checked: u64,
     pub(crate) shadow_readback_skipped: u64,
     pub(crate) unknown_why: [u64; WHY_COUNT],
+    /// `cbv_gpu_tainted` draws by the tracker bucket and clause that fired.
+    pub(crate) cbv_taint: [u64; TAINT_SOURCE_KEYS.len()],
 }
 
 impl TelemetrySnapshot {
@@ -2261,12 +2264,20 @@ impl TelemetrySnapshot {
             .collect::<Vec<_>>()
             .join(",");
         let why_str = if why.is_empty() { "none" } else { &why };
+        let taint: String = TAINT_SOURCE_KEYS
+            .iter()
+            .zip(self.cbv_taint)
+            .filter(|&(_, n)| n != 0)
+            .map(|(k, n)| format!("{k}:{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let taint_str = if taint.is_empty() { "none" } else { &taint };
         format!(
             "[vm-tbdr-exact-draw] mode={} tbdr_exact_merges={} tbdr_exact_mb_saved={:.2} \
              tbdr_exact_blocked_real_hazard={} tbdr_exact_hazard_mismatches={} \
              draws_checked={} draws_resolved={} draws_disproved_dwr={} draws_kept_unknown={} \
              depth_conflicts_avoided={} shadow_readback_checked={} shadow_readback_skipped={} \
-             unknown_why={why_str}",
+             unknown_why={why_str} cbv_taint={taint_str}",
             active_mode.label(),
             self.tbdr_exact_merges,
             mb_saved,
@@ -2297,6 +2308,7 @@ pub(crate) fn telemetry_snapshot() -> TelemetrySnapshot {
         shadow_readback_checked: SHADOW_READBACK_CHECKED.load(Ordering::Relaxed),
         shadow_readback_skipped: SHADOW_READBACK_SKIPPED.load(Ordering::Relaxed),
         unknown_why: WHY_TOTALS.each_ref().map(|c| c.load(Ordering::Relaxed)),
+        cbv_taint: TAINT_TOTALS.each_ref().map(|c| c.load(Ordering::Relaxed)),
     }
 }
 
@@ -2306,6 +2318,12 @@ fn should_log(before: u64, after: u64) -> bool {
 
 pub(crate) fn note_unknown_why(why: UnresolvedWhy) {
     WHY_TOTALS[why as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts a `cbv_gpu_tainted` draw under the tracker bucket and clause that tainted it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_cbv_taint(source: TaintSource) {
+    TAINT_TOTALS[source as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Records a `known ⊆ resolved` cross-check mismatch detected during

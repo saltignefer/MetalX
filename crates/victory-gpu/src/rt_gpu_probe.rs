@@ -117,11 +117,11 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
-/// An instance node's world origin: its world-to-object 3x4 (+64,
-/// `rt::instance_node`) inverted, then [`translation`].
+/// An instance node's world origin: its world-to-object 3x4
+/// ([`crate::rt::node_w2o`], the console's layout) inverted, then
+/// [`translation`].
 pub(crate) fn node_translation(node: &[u8]) -> [f32; 3] {
-    let w2o: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| f32::from_bits(word(node, 64 + 16 * r + 4 * c))));
-    translation(&crate::rt::inverse_3x4(&w2o))
+    translation(&crate::rt::inverse_3x4(&crate::rt::node_w2o(node)))
 }
 
 /// An instance node's title mask (+48 high byte) and bottom level (+60: base >> 8).
@@ -193,6 +193,19 @@ pub(crate) struct BlasSummary {
     /// Bottom levels named with a [`mark`] (most instances first, at most
     /// [`SUSPECTS`]): (address, flags).
     pub(crate) suspects: Vec<(u64, u8)>,
+    /// The refit history of `top`'s and `suspects`' bottom levels, each
+    /// once, in that order ([`BlasSummary::with_history`]).
+    pub(crate) history: Vec<(u64, History)>,
+}
+
+/// A bottom level's refits since its last full build, its last refit's
+/// box ratio (×100, 0: none measured) and that build's plan frame
+/// (`rt::BuildNote`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct History {
+    pub(crate) chain: u32,
+    pub(crate) ratio: u32,
+    pub(crate) build_frame: u64,
 }
 
 /// The [`BlasSummary`] of instance `nodes` of the top level at `dest`:
@@ -238,6 +251,20 @@ pub(crate) fn summarize(dest: u64, nodes: &[u8], is_bottom: impl Fn(u64) -> bool
 }
 
 impl BlasSummary {
+    /// Fills [`Self::history`] for the bottom levels named in `top` and
+    /// `suspects` that `history` knows.
+    pub(crate) fn with_history(mut self, history: impl Fn(u64) -> Option<History>) -> Self {
+        let named = self.top.iter().map(|&(va, _)| va).chain(self.suspects.iter().map(|&(va, _)| va));
+        for va in named {
+            if !self.history.iter().any(|&(seen, _)| seen == va)
+                && let Some(h) = history(va)
+            {
+                self.history.push((va, h));
+            }
+        }
+        self
+    }
+
     /// The summary line (after the tag).
     pub(crate) fn line(&self, frame: u64, slot: u8, dest: u64, elements: u32) -> String {
         let top = if self.top.is_empty() {
@@ -246,8 +273,14 @@ impl BlasSummary {
             self.top.iter().map(|(va, n)| format!("{va:#x}:{n}")).collect::<Vec<_>>().join(",")
         };
         let suspects = self.suspects.iter().map(|&(va, f)| format!("{va:#x}:{}", suspect_name(f))).collect::<Vec<_>>().join(",");
+        let history = self
+            .history
+            .iter()
+            .map(|(va, h)| format!("{va:#x}:chain={}/ratio={}/build_frame={}", h.chain, h.ratio, h.build_frame))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "frame={frame} slot={slot} dest={dest:#x} elements={elements} nodes={} unique_blas={} missing_bottom={} mask0={} mask_or={:#x} mask_and={:#x} windows={} blas_lo={:#x} blas_hi={:#x} top_blas={top} emptied_inst={} suspects=[{suspects}]",
+            "frame={frame} slot={slot} dest={dest:#x} elements={elements} nodes={} unique_blas={} missing_bottom={} mask0={} mask_or={:#x} mask_and={:#x} windows={} blas_lo={:#x} blas_hi={:#x} top_blas={top} emptied_inst={} suspects=[{suspects}] history=[{history}]",
             self.instances, self.unique_blas, self.missing_bottom, self.mask0, self.mask_or, self.mask_and, self.windows, self.lo, self.hi, self.emptied_inst
         )
     }
@@ -283,6 +316,7 @@ pub(crate) fn sample_slot(
     is_bottom: impl Fn(u64) -> bool,
     geometry: impl Fn(u64) -> Option<crate::rt_ray_flags::Geometry>,
     marks: impl Fn(u64) -> u8,
+    history: impl Fn(u64) -> Option<History>,
 ) -> SlotSample {
     let nodes = nodes.unwrap_or(&[]);
     let stride = crate::rt::INSTANCE_STRIDE;
@@ -310,7 +344,7 @@ pub(crate) fn sample_slot(
         registry_rid,
         samples,
         live: live.len() as u32,
-        blas: summarize(dest, nodes, &is_bottom, marks),
+        blas: summarize(dest, nodes, &is_bottom, marks).with_history(history),
         opacity: crate::rt_ray_flags::opacity(nodes, geometry),
     }
 }
@@ -954,6 +988,12 @@ mod tests {
                 assert!((got[c] - t[c]).abs() <= 1e-3 * t[c].abs().max(1.0), "{t:?} -> {got:?}");
             }
         }
+        // The node as the title reads it: T at +64..+76, so with R⁻¹ = (1/2)·Rz(−90°)
+        // the origin is −R·T; a node in the old row layout would not give it back.
+        let raw = node(&desc([3.0, 4.0, 5.0], 0xff, 0x1000), 0x1000);
+        let f = |at: usize| f32::from_bits(word(&raw, at));
+        assert_eq!([f(64), f(68), f(72)], [-2.0, 1.5, -2.5], "T = −R⁻¹t");
+        assert_eq!([f(76), f(80), f(84)], [0.0, 0.5, 0.0], "R⁻¹ row 0");
         // A singular transform has no inverse: the origin reads 0.
         let mut flat = desc([5.0, 6.0, 7.0], 0xff, 0x1000);
         flat.transform[2] = [0.0, 0.0, 0.0, 7.0];
@@ -988,15 +1028,16 @@ mod tests {
                 top: vec![(a, 2), (b, 1), (c, 1)],
                 emptied_inst: 0,
                 suspects: vec![],
+                history: vec![],
             }
         );
         assert_eq!(
             s.line(120, 1, DEST, 5259),
-            "frame=120 slot=1 dest=0x700000000 elements=5259 nodes=6 unique_blas=3 missing_bottom=2 mask0=1 mask_or=0xff mask_and=0x0 windows=2 blas_lo=0xe401500000 blas_hi=0xe500000000 top_blas=0xe401500000:2,0xe401500100:1,0xe500000000:1 emptied_inst=0 suspects=[]"
+            "frame=120 slot=1 dest=0x700000000 elements=5259 nodes=6 unique_blas=3 missing_bottom=2 mask0=1 mask_or=0xff mask_and=0x0 windows=2 blas_lo=0xe401500000 blas_hi=0xe500000000 top_blas=0xe401500000:2,0xe401500100:1,0xe500000000:1 emptied_inst=0 suspects=[] history=[]"
         );
         let empty = summarize(DEST, &[], |_| true, |_| 0);
         assert_eq!(empty, BlasSummary::default());
-        assert!(empty.line(0, 2, DEST, 0).ends_with("blas_lo=0x0 blas_hi=0x0 top_blas=none emptied_inst=0 suspects=[]"));
+        assert!(empty.line(0, 2, DEST, 0).ends_with("blas_lo=0x0 blas_hi=0x0 top_blas=none emptied_inst=0 suspects=[] history=[]"));
     }
 
     #[test]
@@ -1015,10 +1056,17 @@ mod tests {
         let s = summarize(DEST, &nodes, |va| va != DEST, marks);
         assert_eq!(s.emptied_inst, 5, "a's three and c's two; the missing one names no bottom level");
         assert_eq!(s.suspects, [(a, EMPTIED), (c, EMPTIED | POISON)]);
-        assert!(s.line(1, 1, DEST, 7).ends_with("emptied_inst=5 suspects=[0xe401500000:emptied,0xe500000000:emptied+poison]"));
+        assert!(s.line(1, 1, DEST, 7).ends_with("emptied_inst=5 suspects=[0xe401500000:emptied,0xe500000000:emptied+poison] history=[]"));
+        // The history of the named ones, each once, top first.
+        let h = |chain| History { chain, ratio: 150, build_frame: 4567 };
+        let s = s.with_history(|va| (va != b).then(|| h(if va == a { 3 } else { 70 })));
+        assert_eq!(s.history, [(a, h(3)), (c, h(70))]);
+        assert!(s.line(1, 1, DEST, 7).ends_with(
+            "history=[0xe401500000:chain=3/ratio=150/build_frame=4567,0xe500000000:chain=70/ratio=150/build_frame=4567]"
+        ));
         let poison = summarize(DEST, &nodes, |va| va != DEST, |va| if va == b { POISON } else { 0 });
         assert_eq!((poison.emptied_inst, poison.suspects.as_slice()), (0, &[(b, POISON)][..]));
-        assert!(poison.line(1, 1, DEST, 7).ends_with("suspects=[0xe401500100:poison]"));
+        assert!(poison.line(1, 1, DEST, 7).ends_with("suspects=[0xe401500100:poison] history=[]"));
         // At most SUSPECTS of them.
         let many: Vec<u8> = (0..20u64).flat_map(|k| node(&desc([0.0; 3], 0xff, 0x1000 + (k << 8)), 0x1000 + (k << 8))).collect();
         assert_eq!(summarize(DEST, &many, |_| true, |_| POISON).suspects.len(), SUSPECTS);
@@ -1042,14 +1090,14 @@ mod tests {
         for i in 0..40u32 {
             nodes.extend(node(&desc([i as f32, 0.0, 0.0], 0xff, 0x1_0000), 0x1_0000));
         }
-        let s = sample_slot(2, DEST, 40, 0xa1, Some(&nodes), |_| true, |_| None, |_| 0);
+        let s = sample_slot(2, DEST, 40, 0xa1, Some(&nodes), |_| true, |_| None, |_| 0, |_| None);
         assert_eq!(s.samples.len(), 16);
         assert_eq!(s.samples[1].0, 2);
         assert!((s.samples[15].1[0] - 37.0).abs() < 1e-3);
         assert_eq!(s.blas.instances, 40);
         assert_eq!((s.opacity.instances, s.opacity.geo_unknown, s.opacity.masks_or), (40, 40, 0xff));
         assert_eq!(s.live, 40);
-        let none = sample_slot(3, DEST, 9, 0, None, |_| true, |_| None, |_| 0);
+        let none = sample_slot(3, DEST, 9, 0, None, |_| true, |_| None, |_| 0, |_| None);
         assert!(none.samples.is_empty());
         assert_eq!(none.blas.instances, 0);
     }
@@ -1149,13 +1197,13 @@ mod tests {
             };
             nodes.extend(node(&desc([i as f32, 0.0, 0.0], mask, blas), blas));
         }
-        let s = sample_slot(1, DEST, 40, 0, Some(&nodes), |va| va == live, |_| None, |_| 0);
+        let s = sample_slot(1, DEST, 40, 0, Some(&nodes), |va| va == live, |_| None, |_| 0, |_| None);
         assert_eq!(s.live, 10);
         assert_eq!(s.samples.len(), 10);
         assert!(s.samples.iter().all(|(i, _)| i % 4 == 0), "{:?}", s.samples);
         assert!((s.samples[9].1[0] - 36.0).abs() < 1e-3);
         // No live instance: samples from all.
-        let none = sample_slot(1, DEST, 40, 0, Some(&nodes), |_| false, |_| None, |_| 0);
+        let none = sample_slot(1, DEST, 40, 0, Some(&nodes), |_| false, |_| None, |_| 0, |_| None);
         assert_eq!(none.live, 0);
         assert_eq!(none.samples.len(), 16);
         assert_eq!(none.samples[1].0, 2);

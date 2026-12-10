@@ -74,7 +74,7 @@ fn lower_wave32_scheduled(native: &NativeProgram) -> lower::Lowered {
 
 fn lower_wave32_mode(native: &NativeProgram, scheduled: bool) -> lower::Lowered {
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-    let st0 = structure::structure_wide(&p, &std::collections::HashSet::new()).unwrap();
+    let st0 = structure::structure_wide(&p, &crate::fxhash::FxHashSet::default()).unwrap();
     let st = if scheduled {
         let wide = st0
             .wave_any
@@ -509,7 +509,7 @@ fn part3_native_bitfield_prelude_and_branchless_alignbit() {
 }
 
 /// Evaluates a pure integer SSA subgraph in `m` given bindings for leaf values (`a`, `b`, `sh`).
-fn eval_u32_ir(m: &Module, v: V, env: &std::collections::HashMap<V, u32>) -> u32 {
+fn eval_u32_ir(m: &Module, v: V, env: &crate::fxhash::FxHashMap<V, u32>) -> u32 {
     if let Some(&x) = env.get(&v) {
         return x;
     }
@@ -558,7 +558,7 @@ fn part3_alignbit_and_alignbyte_emitted_ir_exact_values() {
     };
     let collect_leaves = |m: &Module, root: V| -> Vec<V> {
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::fxhash::FxHashSet::default();
         let mut stack = vec![root];
         while let Some(v) = stack.pop() {
             if !seen.insert(v) {
@@ -621,7 +621,7 @@ fn part3_alignbit_and_alignbyte_emitted_ir_exact_values() {
         let a = 0x1234_5678u32;
         let b = 0x9ABC_DEF0u32;
         for sh in 0..=35u32 {
-            let mut env = std::collections::HashMap::new();
+            let mut env = crate::fxhash::FxHashMap::default();
             env.insert(la, a);
             env.insert(lb, b);
             env.insert(lsh, sh);
@@ -661,7 +661,7 @@ fn part3_alignbit_and_alignbyte_emitted_ir_exact_values() {
     }
     let a = 0x1234_5678u32;
     let b = 0x9ABC_DEF0u32;
-    let mut env = std::collections::HashMap::new();
+    let mut env = crate::fxhash::FxHashMap::default();
     env.insert(la.expect("a leaf"), a);
     env.insert(lb.expect("b leaf"), b);
     let got = eval_u32_ir(&lowered_c.module, root_c, &env);

@@ -27,12 +27,12 @@ pub(super) fn next(at: &[Vec<usize>], b: usize, after: Option<usize>, end: usize
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::fxhash::FxHashMap;
 
     use super::*;
 
     /// The scan it replaces: each instruction after `after` up to `end`, looked up.
-    fn scan(exports: &HashMap<Site, bool>, b: usize, after: Option<usize>, end: usize) -> Option<usize> {
+    fn scan(exports: &FxHashMap<Site, bool>, b: usize, after: Option<usize>, end: usize) -> Option<usize> {
         (after.map_or(0, |i| i + 1)..end).find(|&j| exports.get(&(b, j)).copied().unwrap_or(false))
     }
 
@@ -47,7 +47,7 @@ mod tests {
         };
         for _ in 0..200 {
             let blocks = 1 + random(6);
-            let mut exports = HashMap::new();
+            let mut exports = FxHashMap::default();
             for _ in 0..random(24) {
                 // sites past the last block are never asked about
                 exports.insert((random(blocks + 1), random(40)), random(3) != 0);

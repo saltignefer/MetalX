@@ -8,7 +8,10 @@
 //! through `VM_GPU_PROFILE_ENCODE`, whose descriptor samples the stage
 //! boundaries into that buffer, and note an [`EncoderMeta`]. The backend
 //! annotates the metas (class, shader, draws, attachment bytes) and, once
-//! the GPU is done, resolves the samples ([`Resolved`]).
+//! the GPU is done, resolves the samples ([`Resolved`]). Acceleration
+//! structure passes (`crate::accel::encode_ticketed`) go through
+//! `VM_GPU_PROFILE_ENCODE_ACCEL` when the unix side has it
+//! ([`FEATURE_ACCEL`]): each of their encoders is a [`Kind::Accel`] meta.
 //!
 //! Off (unset, or anything but `1`/`2`) nothing here runs: no export
 //! lookup, no unix call, no sample buffer; a command buffer carries `None`
@@ -35,6 +38,7 @@ pub const OP_NEW_BUFFER: u32 = 2;
 pub const OP_ENCODE: u32 = 3;
 pub const OP_RESOLVE: u32 = 4;
 pub const OP_CALIBRATE: u32 = 5;
+pub const OP_ENCODE_ACCEL: u32 = 6;
 
 /// `VM_GPU_PROFILE_ABI`.
 pub const ABI: u32 = 1;
@@ -47,6 +51,9 @@ pub const AT_TILE: u32 = 0x8;
 pub const AT_BLIT: u32 = 0x10;
 pub const TIMESTAMP_SET: u32 = 0x100;
 
+/// `struct vm_gpu_profile_caps.features` bits: [`OP_ENCODE_ACCEL`] is there.
+pub const FEATURE_ACCEL: u32 = 0x1;
+
 /// `struct vm_gpu_profile_caps`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,7 +61,8 @@ pub struct Caps {
     pub abi_version: u32,
     pub sampling: u32,
     pub counter_sets: u32,
-    pub reserved: u32,
+    /// `FEATURE_*` (0 from a victorymetal that predates them).
+    pub features: u32,
 }
 
 impl Caps {
@@ -63,6 +71,11 @@ impl Caps {
     /// start/end, which Metal takes at the stage boundary too).
     pub fn usable(&self) -> bool {
         self.abi_version >= ABI && self.sampling & AT_STAGE != 0 && self.sampling & TIMESTAMP_SET != 0
+    }
+
+    /// Acceleration structure passes sample too ([`OP_ENCODE_ACCEL`]).
+    pub fn accel(&self) -> bool {
+        self.usable() && self.features & FEATURE_ACCEL != 0
     }
 }
 
@@ -108,7 +121,8 @@ pub const POOL_BUFFERS: usize = 256;
 /// `MTLCounterErrorValue`: no sample was written at that index.
 pub const COUNTER_ERROR: u64 = u64::MAX;
 
-/// `enum vm_encode_op_kind` of a pass.
+/// `enum vm_encode_op_kind` of a pass; [`Kind::Accel`] is ours (never
+/// sent as a pass kind).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Kind {
@@ -116,6 +130,8 @@ pub enum Kind {
     #[default]
     Render = 2,
     Blit = 3,
+    /// An acceleration structure encoder ([`OP_ENCODE_ACCEL`]).
+    Accel = 4,
 }
 
 impl Kind {
@@ -123,7 +139,7 @@ impl Kind {
     pub fn samples(self) -> u32 {
         match self {
             Self::Render => 4,
-            Self::Compute | Self::Blit => 2,
+            Self::Compute | Self::Blit | Self::Accel => 2,
         }
     }
 
@@ -133,6 +149,7 @@ impl Kind {
             Self::Compute => 'c',
             Self::Render => 'r',
             Self::Blit => 'b',
+            Self::Accel => 'a',
         }
     }
 }
@@ -250,6 +267,15 @@ pub struct DispatchSample {
     pub threads: [u64; 3],
 }
 
+/// Host-side annotation for an isolated differing `VICTORY_AB` compute dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbDispatchSample {
+    /// `0` = side A, `1` = side B.
+    pub side: u8,
+    /// Dispatched threadgroups (`gx * gy * gz`; 0 for indirect dispatches).
+    pub groups: u64,
+}
+
 /// One encoder a profiled command buffer made through `encode_pass`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncoderMeta {
@@ -268,6 +294,7 @@ pub struct EncoderMeta {
     /// native dispatch commands (translations, helpers, no-op probe).
     pub helpers: u32,
     pub dispatch_sample: Option<DispatchSample>,
+    pub ab_sample: Option<AbDispatchSample>,
     pub attach: Option<AttachSummary>,
     pub traffic: Traffic,
     /// Render passes: the planes loaded or stored, for the mergeable pairs.
@@ -292,8 +319,13 @@ impl CbSamples {
     /// The sample range of the next pass of `kind`, or `None` when the
     /// buffer is full (the pass is then encoded unsampled).
     pub fn reserve(&mut self, kind: Kind) -> Option<u32> {
+        self.reserve_samples(kind.samples())
+    }
+
+    /// `n` consecutive samples, or `None` when the buffer has no room.
+    fn reserve_samples(&mut self, n: u32) -> Option<u32> {
         let base = self.next;
-        let end = base.checked_add(kind.samples())?;
+        let end = base.checked_add(n)?;
         if self.buffer == 0 || end > self.capacity {
             return None;
         }
@@ -389,6 +421,51 @@ pub(crate) fn encode_pass(
     made
 }
 
+/// The most encoders of one acceleration structure pass that sample
+/// (`ret`'s bits).
+pub const ACCEL_ENCODERS: u32 = 64;
+/// What a pass's `done` is preset to: a unix side without
+/// [`OP_ENCODE_ACCEL`] leaves it, and the caller encodes the plain pass.
+#[cfg(any(windows, test))]
+const NOT_RUN: u32 = u32::MAX;
+
+/// An acceleration structure pass through [`OP_ENCODE_ACCEL`]: up to
+/// `encoders` encoders (one, plus one per split) sample at two indices each
+/// from one reservation. `Some(done)` once the unix side encoded it, each
+/// encoder `made(done)` counts noted as [`Kind::Accel`] (sampled when its
+/// bit in `ret` is set); `None`, with nothing encoded, when the buffer has
+/// no room or the side lacks the op: the caller encodes the plain pass.
+#[cfg(any(windows, test))]
+pub(crate) fn encode_accel(
+    samples: &std::sync::Mutex<CbSamples>,
+    encoders: u32,
+    pass: &mut crate::accel::EncodeParams,
+    made: impl Fn(u32) -> usize,
+    call: impl FnOnce(&mut GpuProfileParams) -> bool,
+) -> Option<u32> {
+    let mut samples = samples.lock().unwrap_or_else(|e| e.into_inner());
+    let count = 2 * encoders.clamp(1, ACCEL_ENCODERS);
+    let base = samples.reserve_samples(count)?;
+    pass.done = NOT_RUN;
+    let mut profile = GpuProfileParams {
+        op: OP_ENCODE_ACCEL,
+        object: samples.buffer,
+        pass: std::ptr::from_mut(pass) as u64,
+        base,
+        count,
+        ..GpuProfileParams::default()
+    };
+    if !call(&mut profile) || pass.done == NOT_RUN {
+        pass.done = 0;
+        return None;
+    }
+    for k in 0..made(pass.done) as u32 {
+        let sampled = k < ACCEL_ENCODERS && profile.ret >> k & 1 != 0;
+        samples.push(Kind::Accel, sampled.then(|| base + 2 * k));
+    }
+    Some(pass.done)
+}
+
 static SKIPPED_CBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Reads and resets the command buffers left unprofiled for want of a
@@ -400,7 +477,7 @@ pub fn take_skipped_cbs() -> u64 {
 #[cfg(windows)]
 pub use live::{calibrate, CbProfile};
 #[cfg(windows)]
-pub(crate) use live::encode;
+pub(crate) use live::{encode, encode_accel as encode_accel_live};
 
 #[cfg(windows)]
 mod live {
@@ -433,6 +510,8 @@ mod live {
     struct Profiler {
         device: Device,
         pool: Mutex<Pool>,
+        /// The unix side samples acceleration structure passes ([`Caps::accel`]).
+        accel: bool,
     }
 
     #[derive(Default)]
@@ -464,8 +543,8 @@ mod live {
                     return None;
                 }
                 tracing::info!(abi = caps.abi_version, sampling = caps.sampling, counter_sets = caps.counter_sets,
-                    buffers = super::POOL_BUFFERS, samples = super::BUFFER_SAMPLES, "Metal GPU profile on");
-                Some(Profiler { device: device.clone(), pool: Mutex::default() })
+                    accel = caps.accel(), buffers = super::POOL_BUFFERS, samples = super::BUFFER_SAMPLES, "Metal GPU profile on");
+                Some(Profiler { device: device.clone(), pool: Mutex::default(), accel: caps.accel() })
             })
             .as_ref()
     }
@@ -567,7 +646,25 @@ mod live {
         super::encode_pass(profile.map(|p| &p.samples), kind, params, &mut Live(fused))
     }
 
+    /// An acceleration structure pass sampled through [`super::encode_accel`]
+    /// when the command buffer has a `profile` whose unix side takes the
+    /// op; `None` (nothing encoded) otherwise.
+    pub(crate) fn encode_accel(
+        profile: Option<&CbProfile>,
+        encoders: u32,
+        pass: &mut crate::accel::EncodeParams,
+        made: impl Fn(u32) -> usize,
+    ) -> Option<u32> {
+        let profile = profile.filter(|p| p.profiler.accel)?;
+        super::encode_accel(&profile.samples, encoders, pass, made, call)
+    }
+
     impl CommandBuffer {
+        /// The buffer's profile, for an acceleration structure pass.
+        pub(crate) fn gpu_profile_ref(&self) -> Option<&CbProfile> {
+            self.gpu_profile.as_deref()
+        }
+
         /// Samples this buffer's passes when `VICTORY_METAL_GPU_PROFILE` is
         /// on; before its first encoder. False (and nothing called) when off.
         pub fn enable_gpu_profile(&mut self, device: &Device) -> bool {
@@ -712,6 +809,9 @@ mod tests {
         assert_eq!(value("VM_GPU_PROFILE_ENCODE"), OP_ENCODE);
         assert_eq!(value("VM_GPU_PROFILE_RESOLVE"), OP_RESOLVE);
         assert_eq!(value("VM_GPU_PROFILE_CALIBRATE"), OP_CALIBRATE);
+        assert_eq!(value("VM_GPU_PROFILE_ENCODE_ACCEL"), OP_ENCODE_ACCEL);
+        assert_eq!(value("VM_GPU_PROFILE_FEATURE_ACCEL"), FEATURE_ACCEL);
+        assert!(header.contains("uint32_t features;"), "caps.features");
         assert_eq!(value("VM_GPU_PROFILE_AT_STAGE"), AT_STAGE);
         assert_eq!(value("VM_GPU_PROFILE_AT_DRAW"), AT_DRAW);
         assert_eq!(value("VM_GPU_PROFILE_AT_DISPATCH"), AT_DISPATCH);
@@ -744,6 +844,49 @@ mod tests {
         assert!(!caps(AT_STAGE).usable());
         assert!(!caps(TIMESTAMP_SET | AT_DRAW | AT_DISPATCH).usable());
         assert!(!Caps { abi_version: 0, sampling: AT_STAGE | TIMESTAMP_SET, ..Caps::default() }.usable());
+    }
+
+    #[test]
+    fn accel_needs_the_feature_bit_of_a_usable_profile() {
+        let caps = |features| Caps { abi_version: ABI, sampling: AT_STAGE | TIMESTAMP_SET, features, ..Caps::default() };
+        assert!(caps(FEATURE_ACCEL).accel());
+        assert!(!caps(0).accel(), "an older victorymetal answers 0 there");
+        assert!(!Caps { sampling: AT_STAGE, features: FEATURE_ACCEL, ..caps(0) }.accel());
+    }
+
+    /// One reservation for the pass's encoders; each encoder the pass made
+    /// is noted, sampled by its bit; a side without the op (`done` left as
+    /// preset) or no room: `None`, nothing noted, `done` 0.
+    #[test]
+    fn accel_passes_sample_each_encoder_by_its_bit() {
+        let samples = std::sync::Mutex::new(CbSamples::new(0xabc, 12));
+        samples.lock().unwrap().reserve(Kind::Blit);
+        let mut pass = crate::accel::EncodeParams::default();
+        let made = |done: u32| if done == 0 { 0 } else { 1 + usize::from(done >= 3) + usize::from(done >= 5) };
+        let got = encode_accel(&samples, 3, &mut pass, made, |p| {
+            assert_eq!((p.op, p.object, p.base, p.count), (OP_ENCODE_ACCEL, 0xabc, 2, 6));
+            // SAFETY: encode_accel hands its own pass.
+            let pass = unsafe { &mut *(p.pass as *mut crate::accel::EncodeParams) };
+            assert_eq!(pass.done, NOT_RUN);
+            pass.done = 5;
+            p.ret = 0b101;
+            true
+        });
+        assert_eq!(got, Some(5));
+        let metas: Vec<_> = samples.lock().unwrap().encoders().iter().map(|m| (m.kind, m.base)).collect();
+        assert_eq!(metas, [(Kind::Accel, Some(2)), (Kind::Accel, None), (Kind::Accel, Some(6))]);
+        assert_eq!(samples.lock().unwrap().used(), 8);
+        // An older side (or the split proxy): the op answered, the pass untouched.
+        let got = encode_accel(&samples, 1, &mut pass, made, |p| {
+            p.ret = 0;
+            true
+        });
+        assert_eq!((got, pass.done), (None, 0));
+        // No export.
+        assert_eq!(encode_accel(&samples, 1, &mut pass, made, |_| false), None);
+        // No room: no call.
+        assert_eq!(encode_accel(&samples, 1, &mut pass, made, |_| unreachable!("no room")), None);
+        assert_eq!(samples.lock().unwrap().encoders().len(), 3);
     }
 
     #[test]

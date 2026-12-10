@@ -88,6 +88,7 @@ impl MetalBackend {
             super::super::metal_submit_trace::on_present_end(frame, completed_3d);
         }
         dispatch_census::finish_frame(frame, three_d_after != three_d_before);
+        super::super::metal_deps_census::on_present_end(frame, three_d_after != three_d_before, three_d_after);
         // After the present's own `present_read` syncs, so they count in this frame.
         if frame_profile::enabled() && let Some(line) = super::super::metal_depth_elide::take_line(frame) {
             tracing::info!("{line}");
@@ -129,6 +130,7 @@ impl MetalBackend {
         }
         CURRENT_FRAME.store(frame, Ordering::Relaxed);
         async_queue::frame_done(frame);
+        super::super::metal_fgraph_probe::frame_done(frame);
         super::super::metal_fence_sites::frame_done(frame);
         result
     }
@@ -271,7 +273,12 @@ impl MetalBackend {
         if ok && is_3d {
             let frames_3d = THREE_D_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
             crate::free_run::presented_3d(frames_3d);
-            crate::ab::presented_3d(frames_3d);
+            crate::ab::presented_3d(frames_3d, crate::ab::FrameWork {
+                draws: native.present_work.draws,
+                meshes: native.present_work.meshes,
+                dispatches: crate::draw::dispatched(),
+                indirect_dispatches: INDIRECT_DISPATCHES.load(Ordering::Relaxed),
+            });
             super::super::metal_texture_classes::presented_3d(frames_3d);
             super::super::metal_texture::remap_keep_presented();
             if let Some(spares) = &self.spare_heaps { spares.presented_3d(); }

@@ -106,6 +106,11 @@ impl TextureWake {
         Self::with_queue(watch_textures().then(|| Arc::clone(queue)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_watching(queue: &Arc<WakeQueue>) -> Arc<Self> {
+        Self::with_queue(Some(Arc::clone(queue)))
+    }
+
     fn with_queue(queue: Option<Arc<WakeQueue>>) -> Arc<Self> {
         Arc::new(Self { id: NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed), armed: AtomicBool::new(false), queue })
     }
@@ -618,6 +623,15 @@ pub(crate) fn refusal(observed: u64, first_level: u32, facts: TextureFacts) -> O
 /// the one fact [`refusal`] fails on: with it cleared, every fact passes.
 pub(crate) fn only_the_hole(observed: u64, first_level: u32, facts: TextureFacts) -> bool {
     facts.mip_hole && refusal(observed, first_level, TextureFacts { mip_hole: false, ..facts }).is_none()
+}
+
+/// `VICTORY_METAL_EVICTED_FAST=2`: whether the hole (`facts.mip_hole`),
+/// possibly masked by `facts.dirty`, is the only reason [`refusal`] fails.
+/// The caller must still verify that no readable mip needs upload before
+/// parking on the hole.
+pub(crate) fn only_the_hole_or_dirty(observed: u64, first_level: u32, facts: TextureFacts) -> bool {
+    facts.mip_hole
+        && refusal(observed, first_level, TextureFacts { mip_hole: false, dirty: false, ..facts }).is_none()
 }
 
 /// Counts a parking decision for the switch's INFO line
@@ -2081,5 +2095,19 @@ mod tests {
         assert!(!only_the_hole(4, 2, TextureFacts { fully_uploaded: true, ..facts }));
         assert!(!only_the_hole(4, 2, TextureFacts { requested_mip: 3, ..facts }), "FinerRequested");
         assert!(!only_the_hole(4, 2, TextureFacts { alloc_first_mip: 3, ..facts }), "trimmed");
+
+        // E5-b: `only_the_hole_or_dirty` admits `dirty` alongside `mip_hole`,
+        // but still rejects every other refusal fact or missing `mip_hole`.
+        let dirty_hole = TextureFacts { dirty: true, ..facts };
+        assert!(only_the_hole_or_dirty(4, 2, facts));
+        assert!(only_the_hole_or_dirty(4, 2, dirty_hole));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { dirty: true, ..quiet(4) }), "dirty without hole");
+        assert!(!only_the_hole_or_dirty(UNOBSERVED, 2, dirty_hole));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { changes: 6, ..dirty_hole }));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { evicted: true, ..dirty_hole }));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { remap_kept: true, ..dirty_hole }));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { fully_uploaded: true, ..dirty_hole }));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { requested_mip: 3, ..dirty_hole }));
+        assert!(!only_the_hole_or_dirty(4, 2, TextureFacts { alloc_first_mip: 3, ..dirty_hole }));
     }
 }

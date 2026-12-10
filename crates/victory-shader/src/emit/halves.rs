@@ -4,11 +4,13 @@
 //! accesses, and format loads of whole dwords whose result the program
 //! reads only one half of, as a half float.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+use crate::fxhash::FxHashSet;
 
 use super::super::bitcode::{Bin, V};
 use super::super::shader::USER_HALF_TWIN;
 use super::{Fields, Inst, Lower, Operand, Reg, Role, RootType, Source, Value, Why};
+use crate::ir::{Program, Users};
 
 /// The component type of the unsigned integer handle halves move through
 /// (DXIL `ComponentType::U32`); float views use 0x409.
@@ -26,52 +28,12 @@ impl<'a> Lower<'a> {
     /// alone, and a phi carries it on, its own uses counting. False without
     /// a use.
     pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
-        let p = self.x.p;
-        let mut used = false;
-        let mut seen = HashSet::from([value]);
-        let mut todo = vec![value];
-        while let Some(value) = todo.pop() {
-            for b in &p.blocks {
-                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
-                    if seen.insert(phi.value) {
-                        todo.push(phi.value);
-                    }
-                }
-                for i in &b.insts {
-                    if !i.reads.iter().any(|r| r.1 == value) {
-                        continue;
-                    }
-                    let operands = crate::ir::operand_reads(p, i);
-                    let regs: Vec<Reg> = i
-                        .reads
-                        .iter()
-                        .filter(|r| r.1 == value && operands.contains(&r.0))
-                        .map(|r| r.0)
-                        .collect();
-                    if regs.is_empty() {
-                        continue;
-                    }
-                    used = true;
-                    let Fields::Valu(v) = &i.fields else {
-                        return false;
-                    };
-                    match i.name() {
-                        "v_cvt_f32_f16" => {}
-                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                            let whole = v.src.iter().enumerate().any(|(k, op)| {
-                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
-                                    && v.opsel_hi >> k & 1 == 0
-                            });
-                            if whole {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-        }
-        used
+        read_only_as_halves(self.x.p, self.users(), value)
+    }
+
+    /// The phis and instructions that read each value of the program.
+    pub(super) fn users(&self) -> &Users {
+        self.users.get_or_init(|| Users::new(self.x.p))
     }
 
     /// Whether `inst` is a typed format load of whole dwords through a view
@@ -119,7 +81,7 @@ impl<'a> Lower<'a> {
     pub(super) fn places_read_as_halves(&self) -> BTreeSet<(u8, u32)> {
         let mut halves = BTreeSet::new();
         let mut other = BTreeSet::new();
-        let mut picked = HashSet::new();
+        let mut picked = FxHashSet::default();
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
                 continue;
@@ -207,4 +169,55 @@ impl<'a> Lower<'a> {
         self.half_views.insert(place);
         Ok(h)
     }
+}
+
+/// [`Lower::read_only_as_halves`] of `value` in `p`, whose users are `users`.
+pub(super) fn read_only_as_halves(p: &Program, users: &Users, value: Value) -> bool {
+    let mut used = false;
+    let mut seen = FxHashSet::from_iter([value]);
+    let mut todo = vec![value];
+    while let Some(value) = todo.pop() {
+        for &(b, k) in users.phis_of(value) {
+            let next = p.blocks[b].phis[k].value;
+            if seen.insert(next) {
+                todo.push(next);
+            }
+        }
+        for &(b, k) in users.insts_of(value) {
+            match read_as_half(p, &p.blocks[b].insts[k], value) {
+                Some(true) => used = true,
+                Some(false) => return false,
+                None => {}
+            }
+        }
+    }
+    used
+}
+
+/// How `i`, which reads `value`, uses it: not as an operand (`None`), as
+/// one half of it read as a half float (`Some(true)`), or otherwise.
+fn read_as_half(p: &Program, i: &Inst, value: Value) -> Option<bool> {
+    let operands = crate::ir::operand_reads(p, i);
+    let regs: Vec<Reg> = i
+        .reads
+        .iter()
+        .filter(|r| r.1 == value && operands.contains(&r.0))
+        .map(|r| r.0)
+        .collect();
+    if regs.is_empty() {
+        return None;
+    }
+    let Fields::Valu(v) = &i.fields else {
+        return Some(false);
+    };
+    Some(match i.name() {
+        "v_cvt_f32_f16" => true,
+        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+            !v.src.iter().enumerate().any(|(k, op)| {
+                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
+                    && v.opsel_hi >> k & 1 == 0
+            })
+        }
+        _ => false,
+    })
 }

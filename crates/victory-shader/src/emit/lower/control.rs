@@ -273,7 +273,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
+        let mut tainted = FxHashSet::default();
         let lane_branch = |b| matches!(st.exits[b], LaneExit::Branch { when, .. }
             if !st.is_wave_branch(b)
                 && st.bools.support(when).iter().any(|atom| !matches!(atom, Atom::Uniform(_))));
@@ -281,7 +281,7 @@ impl<'a> Lower<'a> {
         let whole_wave = (!st.wide.is_empty() || !st.wave_scc.is_empty())
             && !lane_branch(pred)
             && self.lanes.all_lane_blocks().is_some_and(|all| all[pred]);
-        let mut env = HashMap::new();
+        let mut env = FxHashMap::default();
         // The taken edge of a whole-wave EXECZ skip carries zero in the exact EXEC
         // values it tested. The path's phi bindings pass that fact through a jump.
         let insts = &p.blocks[pred].insts;
@@ -308,7 +308,7 @@ impl<'a> Lower<'a> {
         let mut work = vec![(b, n, env, BTreeSet::from([reg]), whole_wave)];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<_, HashMap<Value, u32>> = HashMap::new();
+        let mut at: FxHashMap<_, FxHashMap<Value, u32>> = FxHashMap::default();
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs, whole_wave)) = work.pop() {
             let block = &p.blocks[b];
@@ -330,7 +330,7 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone(), whole_wave);
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
+                let agreed: FxHashMap<Value, u32> = old
                     .iter()
                     .filter(|&(v, k)| env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
@@ -412,7 +412,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut FxHashMap::default());
                     // On a wave-wide branch, other lanes can still take an
                     // edge even when this lane's own bit cannot take it.
                     if st.is_wave_branch(b) && !whole_wave {
@@ -437,9 +437,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    fn touches(&self, b: Bool, env: &FxHashMap<Value, u32>, tainted: &FxHashSet<Value>) -> bool {
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -471,8 +471,8 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &FxHashMap<Value, u32>,
+        memo: &mut FxHashMap<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -494,7 +494,7 @@ impl<'a> Lower<'a> {
         r
     }
 
-    fn known_atom(&self, env: &HashMap<Value, u32>, atom: Atom) -> Option<bool> {
+    fn known_atom(&self, env: &FxHashMap<Value, u32>, atom: Atom) -> Option<bool> {
         let v = match atom {
             Atom::Lane(v) | Atom::Uniform(v) => return self.compared(env, v),
             Atom::Phi(v) => v,
@@ -521,7 +521,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The constant `v` holds on this path, within a fixed walk of its definitions.
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value, budget: &mut u8) -> Option<u32> {
+    fn konst(&self, env: &FxHashMap<Value, u32>, v: Value, budget: &mut u8) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -590,7 +590,7 @@ impl<'a> Lower<'a> {
 
     pub(super) fn konst_operand(
         &self,
-        env: &HashMap<Value, u32>,
+        env: &FxHashMap<Value, u32>,
         inst: &Inst,
         op: &Operand,
         budget: &mut u8,
@@ -608,7 +608,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &FxHashMap<Value, u32>, v: Value) -> Option<bool> {
         let (_, _, inst) = self.def_site(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]

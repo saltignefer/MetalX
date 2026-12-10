@@ -15,6 +15,106 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::descriptor::SlotScope;
+
+/// `VICTORY_METAL_PENDING_STAMPS`.
+///
+/// - Unset (or empty): defaults to [`PendingStamps::Narrow`] on Series S
+///   (`VICTORY_CONSOLE=series-s`) without native ray tracing (`VICTORY_RT != native`),
+///   and [`PendingStamps::Off`] on Series X or native RT.
+/// - `0` / `off`: pending writes publish no stamp.
+/// - `shadow`: publishes into a separate shadow stamp table and compares hits.
+/// - `narrow`: publishes like `on`, but strictly only [`SlotScope::Texture`]
+///   and [`SlotScope::Static`] (never `Range`, `Pool`, or `Global`), and never
+///   for slots in `heap.provisional` or `heap.evicted_slots`.
+/// - `1` / `on`: parked and unsafe (WARN; publishes `Range` stamps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingStamps {
+    Off,
+    Shadow,
+    Narrow,
+    On,
+}
+
+/// Parses `VICTORY_METAL_PENDING_STAMPS`.
+pub(crate) fn parse_pending_stamps(value: Option<&str>) -> PendingStamps {
+    match value.map(str::trim) {
+        Some("1" | "on") => PendingStamps::On,
+        Some("narrow") => PendingStamps::Narrow,
+        Some("shadow") => PendingStamps::Shadow,
+        _ => PendingStamps::Off,
+    }
+}
+
+/// Resolves `VICTORY_METAL_PENDING_STAMPS` for `(console, rt)`: unset (or empty)
+/// defaults to [`PendingStamps::Narrow`] on Series S (`VICTORY_CONSOLE=series-s`)
+/// without native ray tracing (`VICTORY_RT != native`), while any explicit value
+/// keeps priority and Series X or native RT stay [`PendingStamps::Off`] by default.
+pub(crate) fn pending_stamps_for(
+    value: Option<&str>,
+    console: crate::console::Console,
+    rt: crate::rt::Mode,
+) -> PendingStamps {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty());
+    match trimmed {
+        Some(v) => parse_pending_stamps(Some(v)),
+        None if super::metal_async_queue::series_default(None, console, rt) => PendingStamps::Narrow,
+        None => PendingStamps::Off,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingStampDecision {
+    Publish,
+    RefusedUnfit,
+    RefusedRange,
+    RefusedGlobal,
+    RefusedPure,
+}
+
+/// Whether a pending slot write may queue a stamp for publication after
+/// `uploads.finish()`.
+///
+/// In [`PendingStamps::Narrow`], only [`SlotScope::Texture`] and
+/// [`SlotScope::Static`] are ever eligible, and slots in `heap.provisional`
+/// or `heap.evicted_slots` are refused as unfit. [`SlotScope::Range`] (as well
+/// as `Global` / `Pool`) is refused with [`PendingStampDecision::RefusedRange`]
+/// and never published.
+pub(crate) fn decide_pending_stamp(
+    mode: PendingStamps,
+    cacheable: bool,
+    provisional: bool,
+    evicted: bool,
+    scope: SlotScope,
+    pure_owned: impl FnOnce() -> bool,
+) -> PendingStampDecision {
+    if !cacheable || (mode == PendingStamps::Narrow && (provisional || evicted)) {
+        return PendingStampDecision::RefusedUnfit;
+    }
+    if mode == PendingStamps::Narrow {
+        if !matches!(scope, SlotScope::Texture(..) | SlotScope::Static) {
+            return PendingStampDecision::RefusedRange;
+        }
+    } else if matches!(scope, SlotScope::Global) {
+        return PendingStampDecision::RefusedGlobal;
+    }
+    if pure_owned() {
+        return PendingStampDecision::RefusedPure;
+    }
+    PendingStampDecision::Publish
+}
+
+/// Final publication-sink guard for [`PendingStamps`]. In `Narrow` mode,
+/// `SlotScope::Range`, `Pool`, and `Global` can never be published even if
+/// queued by another path.
+pub(crate) fn pending_stamp_publish_allowed(mode: PendingStamps, scope: SlotScope) -> bool {
+    match mode {
+        PendingStamps::On | PendingStamps::Shadow => true,
+        PendingStamps::Narrow => matches!(scope, SlotScope::Texture(..) | SlotScope::Static),
+        PendingStamps::Off => false,
+    }
+}
+
 /// Mode for the `hs_pending` fast path (`On` by default; `VICTORY_METAL_PENDING_FAST=shadow`
 /// runs shadow equivalence checks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1050,5 +1150,162 @@ mod tests {
         assert!(both.has_depth_view && both.has_writeback_view);
         assert_eq!(before.diff_fields(&both), ["depth_views", "writeback_views"]);
         assert_eq!(before.adopting(false, true).diff_fields(&before), ["writeback_views"]);
+    }
+
+    #[test]
+    fn pending_stamps_parse_modes() {
+        assert_eq!(parse_pending_stamps(None), PendingStamps::Off);
+        assert_eq!(parse_pending_stamps(Some("0")), PendingStamps::Off);
+        assert_eq!(parse_pending_stamps(Some("off")), PendingStamps::Off);
+        assert_eq!(parse_pending_stamps(Some("shadow")), PendingStamps::Shadow);
+        assert_eq!(parse_pending_stamps(Some(" narrow ")), PendingStamps::Narrow);
+        assert_eq!(parse_pending_stamps(Some("1")), PendingStamps::On);
+        assert_eq!(parse_pending_stamps(Some("on")), PendingStamps::On);
+    }
+
+    #[test]
+    fn narrow_publishes_texture_and_holds_until_bucket_epoch_moves() {
+        use crate::backend::metal_retire::{texture_bucket, texture_changed, texture_epoch};
+        use crate::descriptor::SlotStamp;
+
+        let resource = 0x7762_4000usize;
+        let unrelated = resource + 0x100;
+        let bucket = texture_bucket(resource);
+        assert_ne!(bucket, texture_bucket(unrelated));
+        let key = [0x11u32, (1 << 30) | 0x22];
+        let scope = SlotScope::Texture(bucket, texture_epoch(bucket));
+
+        assert_eq!(
+            decide_pending_stamp(PendingStamps::Narrow, true, false, false, scope, || false),
+            PendingStampDecision::Publish
+        );
+        assert!(pending_stamp_publish_allowed(PendingStamps::Narrow, scope));
+
+        let stamp = SlotStamp::default();
+        stamp.publish_scoped(key, 1, None, scope);
+        // Same-key title write keeps the published Texture stamp.
+        stamp.note_title_write(Some(key));
+        assert!(stamp.holds_scoped(key, || 99));
+        // Unrelated texture bucket move keeps the stamp.
+        texture_changed(unrelated);
+        assert!(stamp.holds_scoped(key, || 99));
+        // Moving the texture's own bucket epoch invalidates the hold.
+        texture_changed(resource);
+        assert!(!stamp.holds_scoped(key, || 99));
+    }
+
+    #[test]
+    fn narrow_never_publishes_range_global_pool_or_provisional_evicted() {
+        use crate::descriptor::SlotMemory;
+
+        let mem = SlotMemory { title: 1, wrappers: 1 };
+        let range = SlotScope::Range(0x1000, 0x100, mem);
+        let pool = SlotScope::Pool(0x2000, 0x100, mem);
+        let tex = SlotScope::Texture(3, 7);
+
+        // Range, Global, and Pool are never published under Narrow (regardless of pure_owned).
+        for scope in [range, SlotScope::Global, pool] {
+            for pure in [false, true] {
+                assert_eq!(
+                    decide_pending_stamp(PendingStamps::Narrow, true, false, false, scope, || pure),
+                    PendingStampDecision::RefusedRange,
+                    "scope={scope:?} pure={pure}"
+                );
+            }
+            assert!(!pending_stamp_publish_allowed(PendingStamps::Narrow, scope));
+        }
+
+        // Static and Texture publish when cacheable, not provisional/evicted, not pure-owned.
+        for scope in [tex, SlotScope::Static] {
+            assert_eq!(
+                decide_pending_stamp(PendingStamps::Narrow, true, false, false, scope, || false),
+                PendingStampDecision::Publish
+            );
+            assert!(pending_stamp_publish_allowed(PendingStamps::Narrow, scope));
+            assert_eq!(
+                decide_pending_stamp(PendingStamps::Narrow, true, true, false, scope, || false),
+                PendingStampDecision::RefusedUnfit,
+                "provisional slot must not publish in narrow"
+            );
+            assert_eq!(
+                decide_pending_stamp(PendingStamps::Narrow, true, false, true, scope, || false),
+                PendingStampDecision::RefusedUnfit,
+                "evicted slot must not publish in narrow"
+            );
+            assert_eq!(
+                decide_pending_stamp(PendingStamps::Narrow, false, false, false, scope, || false),
+                PendingStampDecision::RefusedUnfit
+            );
+            assert_eq!(
+                decide_pending_stamp(PendingStamps::Narrow, true, false, false, scope, || true),
+                PendingStampDecision::RefusedPure
+            );
+        }
+
+        // `On` and `Shadow` keep their pre-existing decision behavior.
+        assert_eq!(
+            decide_pending_stamp(PendingStamps::On, true, false, false, range, || false),
+            PendingStampDecision::Publish
+        );
+        assert_eq!(
+            decide_pending_stamp(PendingStamps::Shadow, true, false, false, SlotScope::Global, || false),
+            PendingStampDecision::RefusedGlobal
+        );
+    }
+
+    /// Regression test for the pending-stamps-2 failure class: a buffer view
+    /// whose resource's `buffer_bytes` changed while the title VA range's
+    /// mapping/wrapper epochs stayed unchanged. Under `PendingStamps::Narrow`,
+    /// the Range stamp is refused and never published, so the slot is never
+    /// held across the buffer_bytes change.
+    #[test]
+    fn narrow_prevents_pending_stamps_2_range_hold_across_buffer_bytes_change() {
+        use crate::descriptor::{SlotMemory, SlotStamp};
+
+        let va = 0x7_6000_0000u64;
+        let len = 64u64 << 10;
+        let key = [0x33u32, (1 << 30) | 0x44];
+        let mem = SlotMemory::for_range(va, len);
+        let range_scope = SlotScope::Range(va, len, mem);
+
+        // A Range stamp *would* still hold when only buffer_bytes changes (same VA/len epochs).
+        let unsafe_stamp = SlotStamp::default();
+        unsafe_stamp.publish_scoped(key, 1, Some(mem), range_scope);
+        assert!(
+            unsafe_stamp.holds_scoped(key, || 1),
+            "precondition: Range stamp cannot observe buffer_bytes change on the same VA range"
+        );
+
+        // Under Narrow, the pending write refuses Range and leaves the slot unstamped.
+        let narrow_stamp = SlotStamp::default();
+        let decision = decide_pending_stamp(PendingStamps::Narrow, true, false, false, range_scope, || false);
+        assert_eq!(decision, PendingStampDecision::RefusedRange);
+        if decision == PendingStampDecision::Publish && pending_stamp_publish_allowed(PendingStamps::Narrow, range_scope) {
+            narrow_stamp.publish_scoped(key, 1, Some(mem), range_scope);
+        }
+        assert!(
+            !narrow_stamp.holds_scoped(key, || 1),
+            "Narrow must never hold a Range slot across a buffer_bytes change"
+        );
+    }
+
+    #[test]
+    fn pending_stamps_defaults_narrow_for_series_s_non_native_only() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        use crate::rt::Mode::{Log, Native, Off};
+
+        assert_eq!(pending_stamps_for(None, SeriesS, Off), PendingStamps::Narrow);
+        assert_eq!(pending_stamps_for(None, SeriesS, Log), PendingStamps::Narrow);
+        assert_eq!(pending_stamps_for(Some("  "), SeriesS, Off), PendingStamps::Narrow);
+        assert_eq!(pending_stamps_for(None, SeriesS, Native), PendingStamps::Off);
+        assert_eq!(pending_stamps_for(None, SeriesX, Off), PendingStamps::Off);
+        assert_eq!(pending_stamps_for(None, SeriesX, Log), PendingStamps::Off);
+        assert_eq!(pending_stamps_for(None, SeriesX, Native), PendingStamps::Off);
+        assert_eq!(pending_stamps_for(Some("0"), SeriesS, Off), PendingStamps::Off);
+        assert_eq!(pending_stamps_for(Some("off"), SeriesS, Off), PendingStamps::Off);
+        assert_eq!(pending_stamps_for(Some("shadow"), SeriesS, Off), PendingStamps::Shadow);
+        assert_eq!(pending_stamps_for(Some("1"), SeriesS, Off), PendingStamps::On);
+        assert_eq!(pending_stamps_for(Some("narrow"), SeriesX, Native), PendingStamps::Narrow);
+        assert_eq!(pending_stamps_for(Some("narrow"), SeriesS, Native), PendingStamps::Narrow);
     }
 }

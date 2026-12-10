@@ -212,9 +212,42 @@ _VM_RtPrepare(void *args) {
   return 0;
 }
 
+/* VM_GPU_PROFILE_ENCODE_ACCEL (gpu_profile.h): where encoder k of the pass
+ * samples (base + 2k, while 2k + 2 <= count and k < 64), and the encoders
+ * that do (bit k). NULL: no encoder samples. */
+struct as_sampling {
+  id<MTLCounterSampleBuffer> buffer;
+  uint32_t base, count;
+  uint32_t next; /* k of the next encoder */
+  uint64_t mask;
+};
+
+/* Encoder k with a descriptor sampling its start and end, or nil (no room,
+ * before macOS 13, or Metal refused it). */
 static id<MTLAccelerationStructureCommandEncoder>
-open_encoder(id<MTLCommandBuffer> cb, const struct vm_rt_encode_params *p, NSString *label) {
-  id<MTLAccelerationStructureCommandEncoder> encoder = [cb accelerationStructureCommandEncoder];
+sampled_as_encoder(id<MTLCommandBuffer> cb, struct as_sampling *s) {
+  uint32_t k = s->next++;
+  if (!s->buffer || k >= 64 || 2 * (uint64_t)k + 2 > s->count)
+    return nil;
+  if (@available(macOS 13.0, *)) {
+    MTLAccelerationStructurePassDescriptor *desc = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+    MTLAccelerationStructurePassSampleBufferAttachmentDescriptor *at = desc.sampleBufferAttachments[0];
+    at.sampleBuffer = s->buffer;
+    at.startOfEncoderSampleIndex = s->base + 2 * k;
+    at.endOfEncoderSampleIndex = s->base + 2 * k + 1;
+    id<MTLAccelerationStructureCommandEncoder> encoder = [cb accelerationStructureCommandEncoderWithDescriptor:desc];
+    if (encoder)
+      s->mask |= 1ull << k;
+    return encoder;
+  }
+  return nil;
+}
+
+static id<MTLAccelerationStructureCommandEncoder>
+open_encoder(id<MTLCommandBuffer> cb, const struct vm_rt_encode_params *p, NSString *label, struct as_sampling *s) {
+  id<MTLAccelerationStructureCommandEncoder> encoder = s ? sampled_as_encoder(cb, s) : nil;
+  if (!encoder)
+    encoder = [cb accelerationStructureCommandEncoder];
   if (!encoder)
     return nil;
   if (label)
@@ -228,7 +261,7 @@ open_encoder(id<MTLCommandBuffer> cb, const struct vm_rt_encode_params *p, NSStr
  * *encoder (nil when the new one could not be made). */
 static bool
 encode_op(id<MTLCommandBuffer> cb, id<MTLAccelerationStructureCommandEncoder> *encoder,
-          const struct vm_rt_encode_params *p, NSString *label, const struct vm_rt_op *op) {
+          const struct vm_rt_encode_params *p, NSString *label, const struct vm_rt_op *op, struct as_sampling *s) {
   id<MTLAccelerationStructureCommandEncoder> enc = *encoder;
   id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)(uintptr_t)op->dst;
   id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)(uintptr_t)op->src;
@@ -295,7 +328,7 @@ encode_op(id<MTLCommandBuffer> cb, id<MTLAccelerationStructureCommandEncoder> *e
       return false;
     [enc updateFence:fence];
     [enc endEncoding];
-    *encoder = enc = open_encoder(cb, p, label);
+    *encoder = enc = open_encoder(cb, p, label, s);
     if (!enc)
       return false;
     [enc waitForFence:fence];
@@ -318,7 +351,7 @@ struct as_pass {
 static int
 as_encode(void *ctx, uint32_t i) {
   struct as_pass *a = ctx;
-  return a->encoder && encode_op(a->cb, &a->encoder, a->p, a->label, &a->ops[i]);
+  return a->encoder && encode_op(a->cb, &a->encoder, a->p, a->label, &a->ops[i], NULL);
 }
 
 static int
@@ -354,7 +387,7 @@ as_standin(void *ctx, uint32_t i) {
   if (!dst || !scratch || !op->desc || !zero)
     return 0;
   if (!a->encoder)
-    a->encoder = open_encoder(a->cb, a->p, a->label);
+    a->encoder = open_encoder(a->cb, a->p, a->label, NULL);
   if (!a->encoder)
     return 0;
   MTLAccelerationStructureDescriptor *desc =
@@ -376,7 +409,7 @@ encode_pass_as(struct vm_rt_encode_params *p, uint32_t mode) {
         .ops = (const struct vm_rt_op *)(uintptr_t)p->ops,
         .label = p->label ? [NSString stringWithUTF8String:(const char *)(uintptr_t)p->label] : nil,
     };
-    a.encoder = open_encoder(a.cb, p, a.label);
+    a.encoder = open_encoder(a.cb, p, a.label, NULL);
     struct vm_as_ops ops = {&a, as_encode, as_is_top, as_standin};
     r = vm_as_run(p->count, mode, &ops);
     if (a.encoder)
@@ -399,15 +432,15 @@ vm_rt_encode_as(struct vm_rt_encode_params *p, uint32_t mode) {
 }
 
 static void
-encode_pass(struct vm_rt_encode_params *p) {
+encode_pass(struct vm_rt_encode_params *p, struct as_sampling *s) {
   const struct vm_rt_op *ops = (const struct vm_rt_op *)(uintptr_t)p->ops;
   id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)p->cmdbuf;
   uint32_t done = 0;
   @autoreleasepool {
     NSString *label = p->label ? [NSString stringWithUTF8String:(const char *)(uintptr_t)p->label] : nil;
-    id<MTLAccelerationStructureCommandEncoder> encoder = open_encoder(cb, p, label);
+    id<MTLAccelerationStructureCommandEncoder> encoder = open_encoder(cb, p, label, s);
     if (encoder) {
-      while (done < p->count && encode_op(cb, &encoder, p, label, &ops[done]))
+      while (done < p->count && encode_op(cb, &encoder, p, label, &ops[done], s))
         done++;
       [encoder endEncoding];
     }
@@ -417,16 +450,30 @@ encode_pass(struct vm_rt_encode_params *p) {
 
 /* With the frame profile on, native thread CPU and wall time go to
  * encode_native_{cpu,wall}_ns as for the VM_Encode*Pass calls. */
-NTSTATUS
-_VM_EncodeAccelerationStructurePass(void *args) {
+static void
+profiled_encode_pass(struct vm_rt_encode_params *p, struct as_sampling *s) {
   if (!VM_PROFILE_ON()) {
-    encode_pass(args);
-    return 0;
+    encode_pass(p, s);
+    return;
   }
   uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
   uint64_t wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  encode_pass(args);
+  encode_pass(p, s);
   vm_frame_profile_add_encode_ns(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu,
                                  clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wall);
+}
+
+NTSTATUS
+_VM_EncodeAccelerationStructurePass(void *args) {
+  profiled_encode_pass(args, NULL);
   return 0;
+}
+
+/* VM_GPU_PROFILE_ENCODE_ACCEL (gpu_profile.h, winemetal_unix.c): the pass
+ * as above, its encoders sampling into buffer. The encoders that sample. */
+uint64_t
+vm_rt_encode_sampled(struct vm_rt_encode_params *p, obj_handle_t buffer, uint32_t base, uint32_t count) {
+  struct as_sampling s = {.buffer = (id<MTLCounterSampleBuffer>)(uintptr_t)buffer, .base = base, .count = count};
+  profiled_encode_pass(p, &s);
+  return s.mask;
 }

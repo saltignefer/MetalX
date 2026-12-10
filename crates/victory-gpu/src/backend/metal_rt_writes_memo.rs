@@ -944,6 +944,8 @@ mod live {
             rt_probe: _,
             // Only residency, never a write.
             rt_uses: _,
+            barrier_access: _,
+            census_info: _,
         } = cmd;
         let WritesKey {
             shader: key_shader,

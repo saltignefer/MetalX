@@ -38,6 +38,7 @@ use super::super::metal_pure_page_cache::{
     self as pure_pc, BatchCounts as PcCounts, BucketPoolMemory, CachedPurePage, PurePageCache, PurePageCacheMode,
 };
 use super::super::metal_cbv_wt as cbv_wt;
+use super::super::metal_pool_write_resolve as pool_wr;
 use super::super::metal_lockfree_heap_wt as heap_wt_lever;
 use super::super::metal_hs_pending_v2 as hpv2;
 use super::super::metal_par_submit as par;
@@ -1058,7 +1059,12 @@ pub(crate) fn cbv_write_through(title: &crate::descriptor::Heap, first: u32, han
 ///
 /// Anything outside an alias page or the pool is no answer: the boundary
 /// resolves the slot as before.
-fn wt_pool_gpu(va: u64, bytes: u64, retires: u64, tally: &mut cbv_wt::Tally) -> Result<(u64, SlotMemory), Fallback> {
+fn wt_pool_gpu_core(
+    va: u64,
+    bytes: u64,
+    retires: u64,
+    mut note: impl FnMut(cbv_wt::Count),
+) -> Result<(u64, SlotMemory), Fallback> {
     use cbv_wt::{Count, Lookup};
     let before = SlotMemory::for_pool_range(va, bytes);
     let alias = WT_PAGE.with(|kept| {
@@ -1073,44 +1079,148 @@ fn wt_pool_gpu(va: u64, bytes: u64, retires: u64, tally: &mut cbv_wt::Tally) -> 
         page.and_then(|page| page.alias_of(va, bytes))
     });
     let Some(alias) = alias else {
-        tally.add(Count::NoPage);
+        note(Count::NoPage);
         return Err(Fallback::NotInPool);
     };
     match cbv_wt::SECTIONS.lookup(alias, bytes, retires) {
         Lookup::Hit(gpu) => {
-            tally.add(Count::TableHits);
+            note(Count::TableHits);
             return Ok((gpu, before));
         }
         Lookup::Past => {
-            tally.add(Count::Past);
+            note(Count::Past);
             return Err(Fallback::PastSection);
         }
         Lookup::Miss => {}
     }
-    tally.add(Count::TableAsked);
+    note(Count::TableAsked);
     let Some((buffer, start, len)) = victory_metal::pool::section_at(alias) else {
-        tally.add(Count::NotPool);
+        note(Count::NotPool);
         return Err(Fallback::NotInPool);
     };
     // After `retires` was read: a section live now did not begin retiring
     // while that count stands (`pool::section_retires`).
     if !buffer.span_live() {
-        tally.add(Count::Retiring);
+        note(Count::Retiring);
         return Err(Fallback::Retiring);
     }
     let end = start.saturating_add(len);
-    if cbv_wt::SECTIONS.fill(retires, start, end, buffer.gpu_address) { tally.add(Count::TableKept); }
+    if cbv_wt::SECTIONS.fill(retires, start, end, buffer.gpu_address) { note(Count::TableKept); }
     match cbv_wt::section_offset(start, end, alias, bytes) {
         Some(Ok(offset)) => buffer.gpu_address.checked_add(offset).map(|gpu| (gpu, before)).ok_or(Fallback::PastSection),
         Some(Err(())) => {
-            tally.add(Count::Past);
+            note(Count::Past);
             Err(Fallback::PastSection)
         }
         None => {
-            tally.add(Count::NotPool);
+            note(Count::NotPool);
             Err(Fallback::NotInPool)
         }
     }
+}
+
+fn wt_pool_gpu(va: u64, bytes: u64, retires: u64, tally: &mut cbv_wt::Tally) -> Result<(u64, SlotMemory), Fallback> {
+    wt_pool_gpu_core(va, bytes, retires, |c| tally.add(c))
+}
+
+/// E6 (`VICTORY_METAL_POOL_WRITE_RESOLVE`): pool resolution on a title thread,
+/// reusing [`wt_pool_gpu_core`] and falling back to [`pool_gpu`] on
+/// `NotInPool`/`NoPage` (rejecting pinned Direct answers).
+fn wt_pool_gpu_with_slow(va: u64, bytes: u64, retires: u64, tally: &mut pool_wr::Tally) -> Result<(u64, SlotMemory), Fallback> {
+    use pool_wr::Count;
+    match wt_pool_gpu_core(va, bytes, retires, |c| match c {
+        cbv_wt::Count::TableHits => tally.add(Count::TableHits),
+        cbv_wt::Count::TableAsked => tally.add(Count::TableAsked),
+        cbv_wt::Count::TableKept => tally.add(Count::TableKept),
+        cbv_wt::Count::Past => tally.add(Count::Past),
+        cbv_wt::Count::Retiring => tally.add(Count::Retiring),
+        cbv_wt::Count::NoPage | cbv_wt::Count::NotPool => {}
+        _ => {}
+    }) {
+        Ok(ok) => Ok(ok),
+        Err(Fallback::NotInPool) => {
+            tally.add(Count::Slow);
+            PINNED.set(false);
+            let res = pool_gpu(va, bytes, false);
+            if PINNED.replace(false) {
+                tally.add(Count::NotPool);
+                return Err(Fallback::Direct);
+            }
+            match res {
+                Ok((gpu, before, _)) => Ok((gpu, before)),
+                Err(why) => {
+                    match why {
+                        Fallback::PastSection => tally.add(Count::Past),
+                        Fallback::Retiring => tally.add(Count::Retiring),
+                        _ => tally.add(Count::NotPool),
+                    }
+                    Err(why)
+                }
+            }
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// E6 (`VICTORY_METAL_POOL_WRITE_RESOLVE=shadow|1`): resolves an inline CBV or
+/// placed buffer view (`!metal_views::placed_texture(d)`) on the title thread
+/// at descriptor creation and stores the `prep2::Prepared` answer (plus clamp
+/// flags) in `pool_wr::table()` by record key. Takes no heaps or views lock;
+/// in `1` mode, placed UAV buffer views record their GPU write range in
+/// `metal_depth_uav_scope` (which takes its internal `RwLock`).
+pub(crate) fn pool_write_resolve(key: [u32; 2], view: &View) {
+    if pure::mode() != Mode::Active { return; }
+    if super::BACKEND.get().and_then(Option::as_ref).is_none() { return; }
+    let table = pool_wr::table();
+    let active_mode = pool_wr::mode() == pool_wr::Mode::On;
+    pool_wr::TALLY.with_borrow_mut(|tally| {
+        let timed = crate::clock_diet::start(tally.timed());
+        tally.add(pool_wr::Count::Offered);
+        let retires = victory_metal::pool::section_retires();
+        if table.judge_lookup(key, retires, SlotMemory::for_pool_range).0.is_some() {
+            tally.add(pool_wr::Count::Same);
+        } else {
+            let (sampled, facts) = super::SlotFacts::read(view);
+            let mut pool_memory = None;
+            let (found, clamps) = super::super::metal_heap::holding_clamps(|| {
+                cbv_wt::resolve_offered_entry(
+                    view,
+                    facts.buffer,
+                    |va, bytes| {
+                        let (gpu, before) = wt_pool_gpu_with_slow(va, bytes, retires, tally)?;
+                        pool_memory = Some(before);
+                        Ok(gpu)
+                    },
+                    |va, bytes, gpu| {
+                        if active_mode {
+                            super::super::metal_depth_uav_scope::note_gpu_write_range_with_gpu_va(va, Some(bytes), gpu);
+                        }
+                    },
+                )
+            });
+            if let (Ok(found), Some(pool_memory)) = (found, pool_memory) {
+                let answer = prep2::Prepared {
+                    key,
+                    entry: [found.entry.gpu_va, found.entry.texture_view_id, found.entry.metadata],
+                    va: found.va,
+                    bytes: found.bytes,
+                    pool_memory,
+                    retires,
+                    table: facts.table,
+                    sampled,
+                };
+                tally.add(if table.insert_with_clamps(&answer, clamps.to_bits()) {
+                    pool_wr::Count::Prepared
+                } else {
+                    pool_wr::Count::Busy
+                });
+            }
+        }
+        if let Some(timed) = timed {
+            tally.add_n(pool_wr::Count::OfferNs, timed.elapsed().as_nanos() as u64 * pool_wr::OFFER_SAMPLE);
+        }
+        tally.call_done();
+    });
 }
 
 /// The answer slot `index` of `title` was prepared with at Close, if it
@@ -1180,6 +1290,12 @@ fn diet_resolve(backend: &MetalBackend, &(title, index, handle): &SlotRequest) -
     if title.metal_slots.get().is_some_and(|cache| backend.slot_holds(cache, index, key)) { return None; }
     let ptr = std::ptr::from_ref(title) as usize;
     let retires = victory_metal::pool::section_retires();
+    if pool_wr::mode() == pool_wr::Mode::On
+        && pool_wr::takes_key(key)
+        && pool_wr::table().lookup(key).is_ok_and(|a| a.retires == retires)
+    {
+        return None;
+    }
     match par_resolve(&par::Planned { ptr, index, key, retires }) {
         par::Outcome::Answer(answer) => Some(answer),
         par::Outcome::Fallback => None,
@@ -1218,6 +1334,17 @@ fn prep_compared(mode: prep2::Mode, verify: bool, index: u32, answer: &prep2::Pr
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!(slot = index, ?mode, prepared = ?prepared, own = ?own,
         "Metal: an answer prepared at Close differs from the pure pass's own (first; VICTORY_METAL_RECORD_PREP2)"));
+}
+
+/// E6 (`VICTORY_METAL_POOL_WRITE_RESOLVE`): compares a key-table answer against
+/// the pure pass's fresh resolution (`1` verifying every `VERIFY_EVERY`, or `shadow`).
+fn pwr_compared(mode: pool_wr::Mode, verify: bool, index: u32, answer: &prep2::Prepared,
+    own: Option<pool_wr::CompareFields>) {
+    if !pool_wr::compare_answer(mode, verify, answer, own) { return; }
+    let prepared = pool_wr::CompareFields::from_prepared(answer);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::warn!(slot = index, ?mode, prepared = ?prepared, own = ?own,
+        "Metal: key-table answer differs from pure pass resolution (first; VICTORY_METAL_POOL_WRITE_RESOLVE)"));
 }
 
 /// `VICTORY_METAL_PURE_SLOT_FAST_GEN=1`: whether the pool rewrite fast
@@ -1279,9 +1406,10 @@ impl MetalBackend {
     /// placed record. Read only: the pass's loop checks each slot again.
     /// Fewer than [`par::MIN_BATCH`]: none dispatched.
     fn par_plan(&self, pool: &par::Pool, requests: &[SlotRequest], heaps: &crate::fx::Map<usize, MetalHeap>,
-        prep: bool) -> par::Answers<ParAnswer> {
+        prep: bool, pwr: bool) -> par::Answers<ParAnswer> {
         let retires = victory_metal::pool::section_retires();
         let epoch = self.heap_epoch.load(Ordering::Acquire);
+        let pwr_table = pwr.then(pool_wr::table);
         let mut planned = crate::fx::Map::default();
         let mut plan = Vec::new();
         for &(title, index, handle) in requests {
@@ -1293,6 +1421,12 @@ impl MetalBackend {
             if let Some(cache) = title.metal_slots.get()
                 && (self.slot_holds(cache, index, key)
                     || (prep && cache.prep_cell(index).is_some_and(|cell| cell.read(key).is_ok())))
+            {
+                continue;
+            }
+            if let Some(table) = pwr_table
+                && pool_wr::takes_key(key)
+                && table.lookup(key).is_ok_and(|a| a.retires == retires)
             {
                 continue;
             }
@@ -1788,6 +1922,8 @@ impl MetalBackend {
         }
         let mut describer = prepared.map(super::prepare_ordinary::Describer::new);
         let started = crate::clock_diet::start(true);
+        let fixed_on = super::super::metal_pure_fixed_laps::enabled();
+        let mut fixed_batch_entry = super::super::metal_pure_fixed_laps::start(fixed_on);
         let mut late = false;
         let mut wanted: Vec<SlotRequest> = Vec::new();
         // VICTORY_METAL_VIEW_CONST_FAST, read once for the whole loop.
@@ -1843,17 +1979,20 @@ impl MetalBackend {
                     |request| diet_resolve(self, request));
             }
             let waited = crate::clock_diet::start(true);
+            let fixed_heaps_lock = super::super::metal_pure_fixed_laps::start(fixed_on);
             // VICTORY_METAL_HEAPS_SUBMIT_PRIORITY=1: never blocks; a batch
             // it gives up on is the submit thread's, as a late one is.
             let (state, saw_submit) = ahead::lock_for_batch(job, yielded,
                 || super::heaps_lock::try_lock_ahead(&self.heaps),
                 || super::heaps_lock::lock(&self.heaps, super::HeapsSite::RefreshAhead));
+            let fixed_heaps_lock_wait_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_heaps_lock);
             ahead::count_since(Count::AheadWaitNs, waited);
             let saw_submit = ahead::contended(yielded, saw_submit);
             let Some(mut state) = state else {
                 // The batch it gave up on is the submit thread's.
                 holds.skip(saw_submit);
                 late = ahead::taken(job);
+                fixed_batch_entry = super::super::metal_pure_fixed_laps::start(fixed_on);
                 continue;
             };
             let held = ahead::hold_start();
@@ -1877,8 +2016,10 @@ impl MetalBackend {
                 ahead::count(Count::Batches, 1);
                 if !demand { ahead::note_held_slots(batch.len()); }
                 // VICTORY_METAL_PARREC=shadow: the same pass, computing only.
+                let fixed_pre_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_batch_entry);
                 let pass = PAGES.with_borrow_mut(|pages|
                     self.pure_pass(requests, &mut state, Mode::Shadow, None, false, describing, pages, None));
+                let fixed_pure_ret = super::super::metal_pure_fixed_laps::start(fixed_on);
                 if demand {
                     ahead::note_held_slots(served.get());
                     ahead::give_back_unserved(&mut holds, batch.len(), served.get());
@@ -1887,12 +2028,19 @@ impl MetalBackend {
                 ahead::predict(pass.expected.into_iter().map(|(ptr, index, key, entry, generation)| {
                     (ptr, index, ahead::Predicted { key, entry: [entry.gpu_va, entry.texture_view_id, entry.metadata], generation, job })
                 }));
+                if fixed_on {
+                    let post_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_pure_ret);
+                    super::super::metal_pure_fixed_laps::record_ahead_caller(fixed_pre_ns, post_ns, fixed_heaps_lock_wait_ns);
+                    fixed_batch_entry = super::super::metal_pure_fixed_laps::start(true);
+                }
                 continue;
             }
             ahead::count(Count::Batches, 1);
             if !demand { ahead::note_held_slots(batch.len()); }
+            let fixed_pre_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_batch_entry);
             let mut pass = PAGES.with_borrow_mut(|pages|
                 self.pure_pass(requests, &mut state, Mode::Active, None, false, describing, pages, prefetch.as_mut()));
+            let fixed_pure_ret = super::super::metal_pure_fixed_laps::start(fixed_on);
             if demand {
                 ahead::note_held_slots(served.get());
                 ahead::give_back_unserved(&mut holds, batch.len(), served.get());
@@ -1932,6 +2080,11 @@ impl MetalBackend {
             }
             // Off the heaps lock: the rest's descriptions.
             if let Some(describer) = &mut describer { describer.rest(job, std::mem::take(&mut pass.rest)); }
+            if fixed_on {
+                let post_ns = super::super::metal_pure_fixed_laps::elapsed_ns(fixed_pure_ret);
+                super::super::metal_pure_fixed_laps::record_ahead_caller(fixed_pre_ns, post_ns, fixed_heaps_lock_wait_ns);
+                fixed_batch_entry = super::super::metal_pure_fixed_laps::start(true);
+            }
         }
         if let Some(describer) = describer { describer.finish(job); }
         ahead::count(Count::Late, u64::from(late));
@@ -1964,6 +2117,8 @@ impl MetalBackend {
         pure_pages: &mut Option<Box<PurePageCache>>,
         mut prefetch: Option<&mut diet::Prefetch<ParAnswer>>,
     ) -> PurePass {
+        let fixed_on = super::super::metal_pure_fixed_laps::enabled();
+        let fixed_entry = super::super::metal_pure_fixed_laps::start(fixed_on);
         let started = crate::clock_diet::start(true);
         let active = mode == Mode::Active;
         // Read before any slot resolves, as the general path does.
@@ -1996,7 +2151,13 @@ impl MetalBackend {
         // for W1 alone; on or shadow, a run answers slots of one page and section.
         let lean_pass = pure::lean();
         let ledger = boundary && (lean_pass != Lean::On || pure::ahead());
-        let mut ledger_lock = ledger.then(|| WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut fixed_ledger_lock_ns = 0u64;
+        let mut ledger_lock = ledger.then(|| {
+            let t = super::super::metal_pure_fixed_laps::start(fixed_on);
+            let guard = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            fixed_ledger_lock_ns = super::super::metal_pure_fixed_laps::elapsed_ns(t);
+            guard
+        });
         let mut written_slots = ledger_lock.as_deref_mut().map(|ledger| ledger.get_or_insert_with(Ledger::default));
         let index_mode = pure::index();
         let mut run = (lean_pass != Lean::Off).then(|| LeanRun::new(index_mode));
@@ -2042,6 +2203,12 @@ impl MetalBackend {
         let prep_mode = if boundary { cbv_wt::boundary_prep_mode(prep2::mode(), cbv_wt::enabled()) } else { prep2::Mode::Off };
         let mut prep_seen = 0u64;
         let mut prep_used = 0u64;
+        // E6 (`VICTORY_METAL_POOL_WRITE_RESOLVE`): boundary miss-reason counts by
+        // record type (`count|shadow|1`) and key-table answer lookup (`shadow|1`).
+        let pwr_mode = if boundary { pool_wr::mode() } else { pool_wr::Mode::Off };
+        let mut miss_tally = (pwr_mode != pool_wr::Mode::Off).then(pool_wr::PureMissTally::default);
+        let pwr_table = matches!(pwr_mode, pool_wr::Mode::Shadow | pool_wr::Mode::On).then(pool_wr::table);
+        let mut pwr_used = 0u64;
         // VICTORY_METAL_PURE_BATCH_WRITE: consecutive requests for the same heap
         // share one scoped `&mut MetalHeap` borrow instead of looking up the heap
         // per slot (counted: `batch_heap_hits` against `batch_heap_lookups`).
@@ -2092,11 +2259,20 @@ impl MetalBackend {
         // listed, so each slot hints those ahead (`Hints`); the same
         // requests, in the same order. The parallel plan reads the same list.
         let v2 = if boundary { ordinary_memo::mode_v2() } else { ordinary_memo::Mode::Off };
+        let mut fixed_list_ns = 0u64;
+        let mut fixed_par_plan_ns = 0u64;
         let (mut requests, mut par_answers) = if par_pool.is_none() && v2 == ordinary_memo::Mode::Off {
             (Source::Given(requests.peekable()), None)
         } else {
+            let t_list = super::super::metal_pure_fixed_laps::start(fixed_on);
             let list = Hints::list(requests);
-            let answers = par_pool.map(|pool| self.par_plan(pool, &list, heaps, prep_mode != prep2::Mode::Off));
+            fixed_list_ns = super::super::metal_pure_fixed_laps::elapsed_ns(t_list);
+            let answers = par_pool.map(|pool| {
+                let t_par = super::super::metal_pure_fixed_laps::start(fixed_on);
+                let ans = self.par_plan(pool, &list, heaps, prep_mode != prep2::Mode::Off, pwr_mode == pool_wr::Mode::On);
+                fixed_par_plan_ns = super::super::metal_pure_fixed_laps::elapsed_ns(t_par);
+                ans
+            });
             (Source::Listed(Hints::new(list, v2 != ordinary_memo::Mode::Off, v2 == ordinary_memo::Mode::Shadow)), answers)
         };
         // W12-137 VICTORY_METAL_DEFERRED_ORDINARY_FAST (`metal_ordinary_memo`):
@@ -2111,11 +2287,19 @@ impl MetalBackend {
         } else {
             ordinary_memo::Mode::Off
         };
-        let mut memo = (memo_mode != ordinary_memo::Mode::Off).then(ordinary_memo::take);
+        let mut fixed_memo_take_ns = 0u64;
+        let mut memo = (memo_mode != ordinary_memo::Mode::Off).then(|| {
+            let t_memo = super::super::metal_pure_fixed_laps::start(fixed_on);
+            let m = ordinary_memo::take();
+            fixed_memo_take_ns = super::super::metal_pure_fixed_laps::elapsed_ns(t_memo);
+            m
+        });
         // Shadow: the memo answer accepted for the slot being written, until
         // its fresh answer is compared; one the slot left uncompared (its
         // resolve fell back) counts as a mismatch.
         let mut kept_shadow: Option<(prep2::Prepared, u32)> = None;
+        let mut fixed_reqs = 0u64;
+        let fixed_loop_start = super::super::metal_pure_fixed_laps::start(fixed_on);
         while let Some(first) = requests.next() {
             let run_ptr = std::ptr::from_ref(first.0) as usize;
             let mut heap_access = if batch {
@@ -2131,6 +2315,7 @@ impl MetalBackend {
                     None
                 }
             }) {
+            if fixed_on { fixed_reqs += 1; }
             if let (Some(memo), Some((kept, at))) = (memo.as_mut(), kept_shadow.take()) { memo.compare_missing(&kept, at); }
             if let Some(prefetch) = prefetch.as_deref_mut() { prefetch.unmatched(); }
             if let Some((far_title, far_index, _)) = requests.ahead() {
@@ -2187,6 +2372,13 @@ impl MetalBackend {
                     }
                     continue;
                 }
+                if let Some(miss_tally) = miss_tally.as_mut() {
+                    let why = cache.stamp(index).map_or(
+                        refresh_ahead::StampMiss::Unpublished,
+                        |stamp| stamp.miss_reason(key, || self.heap_epoch.load(Ordering::Acquire)),
+                    );
+                    miss_tally.note_miss(key, why);
+                }
                 if stamp_shadow {
                     shadow_hold = cache.shadow_stamp(index)
                         .filter(|stamp| stamp.holds_scoped(key, || self.heap_epoch.load(Ordering::Acquire)))
@@ -2219,12 +2411,39 @@ impl MetalBackend {
                 prep_used.is_multiple_of(prep2::VERIFY_EVERY)
             };
             let taken = ready.filter(|_| prep_mode == prep2::Mode::On && !verify);
+            // E6 (`VICTORY_METAL_POOL_WRITE_RESOLVE`): key-indexed pool answer
+            // for inline-constant and placed records, validated via `cbv_wt::judge`.
+            let (pwr_ready, pwr_clamps, pwr_verdict) = match pwr_table {
+                Some(table) if ready.is_none() && pool_wr::takes_key(key) => {
+                    pool_wr::count(pool_wr::Count::Looked, 1);
+                    let (ans, verdict) = table.judge_lookup_with_clamps(
+                        key,
+                        victory_metal::pool::section_retires(),
+                        SlotMemory::for_pool_range,
+                    );
+                    pool_wr::note_verdict(verdict);
+                    match ans {
+                        Some((a, clamps)) => (Some(a), clamps, Some(verdict)),
+                        None => (None, 0, Some(verdict)),
+                    }
+                }
+                _ => (None, 0, None),
+            };
+            let pwr_decision = pool_wr::decide_use(pwr_mode, pwr_ready.is_some(), &mut pwr_used);
+            let pwr_taken = pwr_ready.filter(|_| pwr_decision.take);
+            if pwr_taken.is_some() {
+                super::super::metal_heap::Clamps::count_bits(pwr_clamps);
+                pool_wr::count(pool_wr::Count::Taken, 1);
+            }
+            // Only `1` mode blocks `par`/prefetch/memo on a ready KeyTable hit
+            // (so `shadow` stays strictly behavior-neutral).
+            let pwr_blocks_others = pwr_mode == pool_wr::Mode::On && pwr_ready.is_some();
             // W12-70 rules 5 and 6: a worker's answer, while `heap_epoch` is the
             // plan's, the record the one resolved, no section began retiring
             // and the range's pool memory unchanged; it is then written as a
             // prepared answer is. Else the slot resolves serially below.
             let parallel = match par_answers.as_mut() {
-                Some(answers) if ready.is_none() => answers.take((ptr, index), self.heap_epoch.load(Ordering::Acquire),
+                Some(answers) if ready.is_none() && !pwr_blocks_others => answers.take((ptr, index), self.heap_epoch.load(Ordering::Acquire),
                     |got| par::accept(&got.answer, key, victory_metal::pool::section_retires(), SlotMemory::for_pool_range))
                     .map(|got| {
                         got.clamps.count();
@@ -2236,7 +2455,7 @@ impl MetalBackend {
             // answer made off the heaps lock, under rules 5 and 6 as a
             // worker's (`shadow`: kept for the compare below, none taken).
             let parallel = parallel.or_else(|| match prefetch.as_deref_mut() {
-                Some(prefetch) if ready.is_none() => prefetch.take((ptr, index), self.heap_epoch.load(Ordering::Acquire),
+                Some(prefetch) if ready.is_none() && !pwr_blocks_others => prefetch.take((ptr, index), self.heap_epoch.load(Ordering::Acquire),
                     |got| par::accept(&got.answer, key, victory_metal::pool::section_retires(), SlotMemory::for_pool_range))
                     .map(|got| {
                         got.clamps.count();
@@ -2248,7 +2467,7 @@ impl MetalBackend {
             // The memo, only where nothing else answers: its epoch, retire
             // count and pool memory are those of rules 3 and 4 (`judge`).
             let memo_answer = match memo.as_mut() {
-                Some(memo) if ready.is_none() && !from_parallel => memo.lookup(key, self.heap_epoch.load(Ordering::Acquire),
+                Some(memo) if ready.is_none() && !pwr_blocks_others && !from_parallel => memo.lookup(key, self.heap_epoch.load(Ordering::Acquire),
                     victory_metal::pool::section_retires(), SlotMemory::for_pool_range).0,
                 _ => None,
             };
@@ -2259,11 +2478,22 @@ impl MetalBackend {
                     None
                 }
             };
-            let from_answer = from_parallel || from_memo.is_some();
-            let taken = taken.or(parallel).or(from_memo);
+            let from_answer = from_parallel || from_memo.is_some() || pwr_taken.is_some();
+            let taken = taken.or(pwr_taken).or(parallel).or(from_memo);
             let mut sample = false;
             let record = SlotRecord::with_mode(Some(key), const_fast);
             let (found, pool_memory, range_memory, sampled_address, table) = if let Some(answer) = taken {
+                if pwr_decision.verify
+                    && let Some(pwr_answer) = &pwr_ready
+                {
+                    pwr_compared(
+                        pwr_mode,
+                        true,
+                        index,
+                        pwr_answer,
+                        Some(pool_wr::CompareFields::from_prepared(&answer)),
+                    );
+                }
                 if !from_answer { tally.prep_used += 1; }
                 let range_memory = if written_slots.is_some() { SlotMemory::for_range(answer.va, answer.bytes) } else { answer.pool_memory };
                 let found = prepared_pure(&answer);
@@ -2276,8 +2506,13 @@ impl MetalBackend {
                 let resolving = (census || sample).then(Instant::now);
                 // For the memo: the epoch and retire count before it resolves.
                 let memo_before = memo.is_some().then(|| (self.heap_epoch.load(Ordering::Acquire), victory_metal::pool::section_retires()));
+                // For E6 refill after Empty/Stale*: read retire count before resolving.
+                let pwr_refill_retires = pwr_table
+                    .filter(|_| pwr_verdict.is_some_and(|v| v != cbv_wt::Verdict::Ready))
+                    .map(|_| memo_before.map_or_else(victory_metal::pool::section_retires, |(_, retires)| retires));
                 let Some((view, sampled_address)) = record.resolve() else {
                     if let Some(answer) = &ready { prep_compared(prep_mode, verify, index, answer, None); }
+                    if let Some(answer) = &pwr_ready { pwr_compared(pwr_mode, pwr_decision.verify, index, answer, None); }
                     pass.totals.fell_back(Fallback::NotBuffer);
                     let handoff = (boundary && pc_mode == PurePageCacheMode::On).then_some(record);
                     pass.rest.push((request, handoff));
@@ -2286,12 +2521,19 @@ impl MetalBackend {
                 let generation = (lean_pass == Lean::Shadow || pc_mode == PurePageCacheMode::Shadow).then(title_memory_generation);
                 PINNED.set(false);
                 RANGE_MOVED.set(false);
-                let resolved = match (pc_mode, pc_run.as_mut(), run.as_mut()) {
+                let mut resolve_slot = || match (pc_mode, pc_run.as_mut(), run.as_mut()) {
                     (PurePageCacheMode::On, Some(pc_run), Some(run)) => {
                         pc_run.resolve(view, record.facts().buffer, written_slots.is_some(), Some(&mut run.totals))
                     }
                     (_, _, Some(run)) if lean_pass == Lean::On => lean_resolve(run, view, record.facts().buffer, written_slots.is_some()),
                     _ => pure_resolve(view, record.facts().buffer, false),
+                };
+                let (resolved, refill_clamps) = if pwr_refill_retires.is_some() {
+                    let (res, clamps) = super::super::metal_heap::holding_clamps(resolve_slot);
+                    clamps.count();
+                    (res, clamps.to_bits())
+                } else {
+                    (resolve_slot(), 0)
                 };
                 let pinned = PINNED.replace(false);
                 let mut range_moved = RANGE_MOVED.replace(false);
@@ -2326,6 +2568,17 @@ impl MetalBackend {
                     let own = resolved.as_ref().ok().filter(|_| !pinned)
                         .map(|own| (own.found, own.pool_memory, record.facts().table, *sampled_address));
                     prep_compared(prep_mode, verify, index, answer, own);
+                }
+                if let Some(answer) = &pwr_ready {
+                    let own = resolved.as_ref().ok().filter(|_| !pinned).map(|own| pool_wr::CompareFields {
+                        entry: [own.found.entry.gpu_va, own.found.entry.texture_view_id, own.found.entry.metadata],
+                        va: own.found.va,
+                        bytes: own.found.bytes,
+                        pool_memory: own.pool_memory,
+                        table: record.facts().table,
+                        sampled: *sampled_address,
+                    });
+                    pwr_compared(pwr_mode, pwr_decision.verify, index, answer, own);
                 }
                 if let Some(prefetch) = prefetch.as_deref_mut() {
                     prefetch.compare(|got| resolved.as_ref().ok().filter(|_| !pinned).map(|own|
@@ -2431,6 +2684,7 @@ impl MetalBackend {
                                     }
                                 }
                                 pass.totals.slots += 1;
+                                if let Some(miss_tally) = miss_tally.as_mut() { miss_tally.note_pure_written(key); }
                                 pass.totals.written += u64::from(written);
                                 pass.publish.push((ptr, index, (key, Some(memory), scope)));
                                 if let Some(profile) = &mut profile {
@@ -2502,6 +2756,21 @@ impl MetalBackend {
                     };
                     if let Some((kept, _)) = kept_shadow.take() { memo.compare(&kept, &answer, index); }
                     memo.insert(epoch, answer);
+                }
+                // E6: refill KeyTable after Empty/Stale* so byte-copied descriptors
+                // (which don't re-call create_*) hit again on subsequent frames.
+                if let (Some(table), Some(retires)) = (pwr_table, pwr_refill_retires) && !typed && !pinned {
+                    let answer = prep2::Prepared {
+                        key,
+                        entry: [found.entry.gpu_va, found.entry.texture_view_id, found.entry.metadata],
+                        va: found.va,
+                        bytes: found.bytes,
+                        pool_memory,
+                        retires,
+                        table: record.facts().table,
+                        sampled: *sampled_address,
+                    };
+                    table.insert_with_clamps(&answer, refill_clamps);
                 }
                 (found, pool_memory, range_memory, *sampled_address, TableFrom::Record(&record))
             };
@@ -2613,6 +2882,7 @@ impl MetalBackend {
                     run.totals.write_entry_ns += entry;
                 }
             }
+            if let Some(miss_tally) = miss_tally.as_mut() { miss_tally.note_pure_written(key); }
             pass.totals.written += u64::from(written);
             if let Some(run) = run.as_mut() && heap.tables.is_some() { run.totals.tables_slots += 1; }
             if let Some(written_slots) = written_slots.as_mut() {
@@ -2631,8 +2901,10 @@ impl MetalBackend {
             }
             }
         }
+        let fixed_loop_end = super::super::metal_pure_fixed_laps::start(fixed_on);
         tally.flush();
         write_tally.flush();
+        if let Some(mut miss_tally) = miss_tally { miss_tally.flush(); }
         if let Some(mut memo) = memo {
             if let Some((kept, at)) = kept_shadow { memo.compare_missing(&kept, at); }
             ordinary_memo::give_back(memo);
@@ -2682,6 +2954,17 @@ impl MetalBackend {
             pure::LEAN_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).add(&run.totals);
         }
         if ahead != AheadTotals::default() { pure::AHEAD_COUNTS.add(&ahead); }
+        super::super::metal_pure_fixed_laps::finish_pass(
+            boundary,
+            fixed_reqs,
+            fixed_entry,
+            fixed_loop_start,
+            fixed_loop_end,
+            fixed_list_ns,
+            fixed_par_plan_ns,
+            fixed_memo_take_ns,
+            fixed_ledger_lock_ns,
+        );
         pass
     }
 

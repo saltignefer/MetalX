@@ -399,6 +399,7 @@ mod gpu {
                 depth_write_scope: None,
                 cbv_write_queries: None,
                 trace_uavs: vec![],
+                census_textures: None,
                 primary_guest_roots: vec![],
                 pixel_guest_roots: vec![],
                 primary_windows: Default::default(),

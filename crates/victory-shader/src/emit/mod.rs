@@ -109,6 +109,8 @@ mod multi_wave;
 mod wave32_lds_v2;
 pub(crate) mod wave64_barrier_diet;
 mod own_bits;
+pub mod own_index_waterfall;
+pub mod overrides;
 mod paired_vgprs;
 pub(crate) mod printer_hook;
 #[cfg(test)]
@@ -450,6 +452,97 @@ thread_local! {
     pub(crate) static TEST_RT_DYNAMIC_FLAGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// The RT M2 switches the host set ([`set_rt_m2`]): bit 0
+/// [`rt_m2_prove_v2`], bit 1 [`rt_m2_force`]. Off until set.
+static RT_M2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the RT M2 switches from their values, `VICTORY_SHADER_RT_M2_PROVE_V2`
+/// ([`rt_m2_prove_v2_for`]) and `VICTORY_SHADER_RT_M2_FORCE` ([`rt_m2_force_for`]),
+/// as the host reads them (`victory-gpu`'s `set_metal_shader_target`, through
+/// the switch registry; the census and corpus tests from their environment).
+/// Part of the translation: the shader cache hashes both switches by these
+/// readings (`victory-gpu`'s `effective_value`).
+pub fn set_rt_m2(prove_v2: Option<&str>, force: Option<&str>) {
+    let bits = u8::from(rt_m2_prove_v2_for(prove_v2)) | u8::from(rt_m2_force_for(force)) << 1;
+    RT_M2.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_SHADER_RT_M2_PROVE_V2=1` ([`set_rt_m2`]; off by default), with
+/// [`rt_lift`]: the ray flag analysis ([`crate::rays::flags`]) proves the
+/// instance's flags dword by the title's own node kind test instead of a node
+/// pointer from the node tests on every path, follows the 32-bit traversal's
+/// scalar loads, and takes a run-time or compared instance mask.
+pub fn rt_m2_prove_v2() -> bool {
+    if let Some(value) = overrides::get(overrides::Switch::RtM2ProveV2) { return rt_m2_prove_v2_for(value.as_deref()); }
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_M2_PROVE_V2.get() {
+        return on;
+    }
+    RT_M2.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
+}
+
+/// Whether `VICTORY_SHADER_RT_M2_PROVE_V2` set to `value` is on: `1` exactly,
+/// as [`rt_dynamic_flags_for`].
+pub fn rt_m2_prove_v2_for(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `VICTORY_SHADER_RT_M2_FORCE=opaque` ([`set_rt_m2`]; off by default), with
+/// [`rt_lift`]: a lifted node test whose flags the analysis does not prove
+/// traces the opaque path anyway ([`crate::rays::flags::forced`]). A
+/// measurement of the ceiling only: the hardware then accepts triangles for
+/// the title without its judge, which may change the picture.
+pub fn rt_m2_force() -> bool {
+    if let Some(value) = overrides::get(overrides::Switch::RtM2Force) { return rt_m2_force_for(value.as_deref()); }
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_M2_FORCE.get() {
+        return on;
+    }
+    RT_M2.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
+/// Whether `VICTORY_SHADER_RT_M2_FORCE` set to `value` is on: `opaque`
+/// exactly; unset, empty and anything else off.
+pub fn rt_m2_force_for(value: Option<&str>) -> bool {
+    value == Some("opaque")
+}
+
+/// `VICTORY_SHADER_RT_FIRST_HIT` as the host set it ([`set_rt_first_hit`]).
+static RT_FIRST_HIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets `VICTORY_SHADER_RT_FIRST_HIT` from its value ([`rt_first_hit_for`]),
+/// as [`set_rt_m2`] its switches. Part of the translation: the shader cache
+/// hashes it by this reading (`victory-gpu`'s `effective_value`).
+pub fn set_rt_first_hit(value: Option<&str>) {
+    RT_FIRST_HIT.store(rt_first_hit_for(value), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_SHADER_RT_FIRST_HIT=1` ([`set_rt_first_hit`]; off by default),
+/// with [`rt_lift`]: a lifted node test whose title has no end state test
+/// still traces with `ACCEPT_FIRST_HIT_AND_END_SEARCH` where the lane walk
+/// proves that no lane tests another node once it has narrowed its extent
+/// ([`crate::rays::flags`]'s `first_hit`).
+pub fn rt_first_hit() -> bool {
+    if let Some(value) = overrides::get(overrides::Switch::RtFirstHit) { return rt_first_hit_for(value.as_deref()); }
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_FIRST_HIT.get() {
+        return on;
+    }
+    RT_FIRST_HIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `VICTORY_SHADER_RT_FIRST_HIT` set to `value` is on: `1` exactly.
+pub fn rt_first_hit_for(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_RT_FIRST_HIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_RT_M2_PROVE_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_RT_M2_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 #[test]
 fn rt_lift_reads_one_and_slim_and_nothing_else() {
@@ -509,6 +602,9 @@ pub struct RtTrace {
     /// Its constant `RAY_FLAG_*` bits.
     pub ray_flags: u32,
     pub mask: u32,
+    /// The mask is a run-time value's low byte (`VICTORY_SHADER_RT_M2_PROVE_V2`):
+    /// `mask` is then `0xff`.
+    pub mask_dynamic: bool,
     /// The hardware accepts opaque triangles itself (the opaque path).
     pub shows: bool,
     /// Ray flags looked up at run time.
@@ -516,6 +612,10 @@ pub struct RtTrace {
     /// Why the static fold proved no flags ([`crate::rays::flags::Analysis::why`]):
     /// empty where it did.
     pub why: Vec<&'static str>,
+    /// Why the lane walk proved no first hit (`VICTORY_SHADER_RT_FIRST_HIT`,
+    /// [`crate::rays::flags::Analysis::first_hit_why`]): `None` where it did,
+    /// where no flags are proven, or with the lever off.
+    pub first_hit_why: Option<&'static str>,
 }
 
 impl RtLift {
@@ -610,7 +710,11 @@ pub(crate) fn keeping_last_translation<R>(f: impl FnOnce() -> R) -> R {
 /// false poison sources for EXEC-SSA: POISON_EXACT, nothing without 16384, the Metal host only)
 /// is only `VICTORY_SHADER_POISON_EXACT=1`'s. Bit 134217728 (32-bit halves of a ray-query
 /// program's 64-bit address arithmetic behind a register guard: RT_DIET) is only
-/// `VICTORY_SHADER_RT_DIET=1`'s.
+/// `VICTORY_SHADER_RT_DIET=1`'s. Bit 1073741824 (lane bounds for EXEC-SSA's poison analysis:
+/// POISON_BOUNDS) is only `VICTORY_SHADER_POISON_BOUNDS=1`'s, which the host reads and hands
+/// over ([`set_poison_bounds`]). Bit 2147483648 (proven float minimum and maximum zero fixups
+/// left out: ZERO_SIGN) is only `VICTORY_SHADER_ZERO_SIGN=1`'s (or `on`), which the host reads
+/// and hands over ([`set_zero_sign`]).
 ///
 /// The four pass switches are on by default since Wave 8 (ABBA-proven in Wave 7): unset,
 /// empty or `1` adds the pass, any other value (`0` say) turns it off, even where
@@ -645,7 +749,32 @@ pub fn shader_opt() -> u32 {
             | parse_poison_exact(std::env::var("VICTORY_SHADER_POISON_EXACT").ok().as_deref())
             | parse_typed_buf_cse(std::env::var("VICTORY_SHADER_TYPED_BUF_CSE").ok().as_deref())
             | parse_typed_buf_v2_pass(std::env::var("VICTORY_SHADER_TYPED_BUF_V2").ok().as_deref())
-    })
+    }) | if poison_bounds() { bitcode::opt::POISON_BOUNDS } else { 0 }
+        | if zero_sign() { bitcode::opt::ZERO_SIGN } else { 0 }
+}
+
+/// Whether a `VICTORY_SHADER_ZERO_SIGN` value (unset: `None`) adds the pass bit
+/// `bitcode::opt::ZERO_SIGN` (default off): `1` or `on`, trimmed. Pure: the host reads the
+/// switch (`victory-gpu` `dxil_warm::set_metal_shader_target`) and hands the answer to
+/// [`set_zero_sign`].
+pub fn zero_sign_for(value: Option<&str>) -> bool {
+    bitcode::opt::zero_sign_pass_for(value) != 0
+}
+
+/// Whether [`shader_opt`] carries `bitcode::opt::ZERO_SIGN` ([`set_zero_sign`]).
+static ZERO_SIGN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`zero_sign`] for the translations to come. Part of the translation through
+/// [`shader_opt`], which the shader cache hashes.
+pub fn set_zero_sign(on: bool) {
+    ZERO_SIGN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether proven float minimum and maximum zero fixups are left out
+/// (`bitcode/opt/zero_sign.rs`, [`set_zero_sign`]; off by default).
+pub fn zero_sign() -> bool {
+    if let Some(value) = overrides::get(overrides::Switch::ZeroSign) { return zero_sign_for(value.as_deref()); }
+    ZERO_SIGN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a `VICTORY_SHADER_TYPED_BUF_CSE` value (unset: `None`) turns on
@@ -696,6 +825,7 @@ pub fn ps_opt_v1() -> bool {
     if let Some(on) = PS_OPT_V1_OVERRIDE.get() {
         return on;
     }
+    if let Some(value) = overrides::get(overrides::Switch::PsOptV1) { return ps_opt_v1_for(value.as_deref()); }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| ps_opt_v1_for(std::env::var("VICTORY_SHADER_PS_OPT_V1").ok().as_deref()))
 }
@@ -842,6 +972,48 @@ fn parse_poison_exact(value: Option<&str>) -> u32 {
     if poison_exact_for(value) { bitcode::opt::POISON_EXACT } else { 0 }
 }
 
+/// Whether a `VICTORY_SHADER_CVT_LEAN` value (unset: `None`) turns on the six-instruction
+/// `v_cvt_u32_f32` (`lower/cvt_lean.rs`; default off): `1` or `on`, trimmed. Pure: the host
+/// reads the switch (`victory-gpu` `dxil_warm::set_metal_shader_target`) and hands the answer
+/// to [`set_cvt_lean`].
+pub fn cvt_lean_for(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+/// Whether the lowering writes `v_cvt_u32_f32` in six instructions ([`set_cvt_lean`]).
+static CVT_LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`cvt_lean`] for the translations to come. Part of the translation: the shader cache
+/// and the Metal PSO identity hash `VICTORY_SHADER_CVT_LEAN=1` when it is on.
+pub fn set_cvt_lean(on: bool) {
+    CVT_LEAN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a `VICTORY_SHADER_POISON_BOUNDS` value (unset: `None`) adds the pass bit
+/// `bitcode::opt::POISON_BOUNDS` (default off): `1` or `on`, trimmed (an `OFF_UNLESS_ON_LEVERS`
+/// lever of the launcher), so unset, empty and `0` translate (and key) as before. Pure: the host
+/// reads the switch (`victory-gpu`
+/// `dxil_warm::set_metal_shader_target`) and hands the answer to [`set_poison_bounds`].
+pub fn poison_bounds_for(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+/// Whether [`shader_opt`] carries `bitcode::opt::POISON_BOUNDS` ([`set_poison_bounds`]).
+static POISON_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`poison_bounds`] for the translations to come. Part of the translation through
+/// [`shader_opt`], which the shader cache hashes.
+pub fn set_poison_bounds(on: bool) {
+    POISON_BOUNDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether EXEC-SSA's poison analysis takes lane bounds (`bitcode/opt/poison_bounds.rs`,
+/// [`set_poison_bounds`]; off by default).
+pub fn poison_bounds() -> bool {
+    if let Some(value) = overrides::get(overrides::Switch::PoisonBounds) { return poison_bounds_for(value.as_deref()); }
+    POISON_BOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`shader_int_opt`] for this test thread, when set (the lowering side only: the pass bit
@@ -850,6 +1022,8 @@ thread_local! {
     /// [`shader_opt`] for this test thread, when set: the passes the clean-up of a whole
     /// translation (`Shader::finish_with_module`) is asked for, as the switches would make them.
     pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// [`cvt_lean`] for this test thread, when set.
+    pub(crate) static TEST_CVT_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`shader_opt`] of the switches' values: `VICTORY_SHADER_OPT`'s passes, each pass switch's
@@ -1083,6 +1257,17 @@ pub fn rt_diet() -> bool {
 /// Whether [`shader_opt`] has `bitcode::opt::POISON_EXACT` (`VICTORY_SHADER_POISON_EXACT=1`).
 pub fn poison_exact() -> bool {
     shader_opt() & bitcode::opt::POISON_EXACT != 0
+}
+
+/// Whether the lowering writes `v_cvt_u32_f32` in six instructions (`lower/cvt_lean.rs`,
+/// [`set_cvt_lean`]; off by default).
+pub fn cvt_lean() -> bool {
+    if let Some(value) = overrides::get(overrides::Switch::CvtLean) { return cvt_lean_for(value.as_deref()); }
+    #[cfg(test)]
+    if let Some(on) = TEST_CVT_LEAN.get() {
+        return on;
+    }
+    CVT_LEAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// REMAT's copy budget per program for a `VICTORY_SHADER_REMAT_CAP` value (unset: `None`):
@@ -2942,7 +3127,7 @@ fn widen(
         }
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide = crate::fxhash::FxHashSet::default();
     loop {
         let st = structure::structure_wide_with_limit(p, &wide, limited)?;
         let io = io::raise(p, native)?;
@@ -3078,7 +3263,7 @@ fn schedule_wave64(
 pub(crate) fn prune_failed_barrier_diet(
     plan: &mut wave64_barrier_diet::DietPlan,
     p: &ir::Program,
-    failed: &std::collections::HashSet<usize>,
+    failed: &crate::fxhash::FxHashSet<usize>,
 ) -> bool {
     let before = plan.host_wide.len();
     plan.host_wide.retain(|b| !failed.contains(b));

@@ -51,7 +51,8 @@
 //! as an opaque triangle the title accepts without its judgment. The query
 //! and its state outlive a traversal; a new one starts at a top-level root.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::PAIRED;
 use super::{Attr, Bin, Lower, NodeAt, Ray, Term, V, flags, pred};
@@ -132,6 +133,9 @@ pub(in crate::emit) struct Trace {
     pub shows: bool,
     /// Flags looked up at run time from the ray's ([`Trace::dynamic`]).
     pub dynamic: Option<Dynamic>,
+    /// The instance inclusion mask is this value's low byte instead of
+    /// `mask` ([`SiteFlags::mask_value`]).
+    pub mask_value: Option<crate::ir::Value>,
 }
 
 /// A site's run-time flags ([`DynamicFlags`]).
@@ -155,6 +159,7 @@ impl Trace {
                 mask: 0xff,
                 shows: false,
                 dynamic: None,
+                mask_value: None,
             },
             Some(f) => {
                 let first = if f.first_hit {
@@ -167,6 +172,7 @@ impl Trace {
                     mask: u32::from(f.mask),
                     shows: f.opaque_path,
                     dynamic: None,
+                    mask_value: f.mask_value,
                 }
             }
         }
@@ -188,6 +194,7 @@ impl Trace {
                 table: d.packed(),
                 first_hit: d.first_hit,
             }),
+            mask_value: d.mask_value,
         }
     }
 }
@@ -202,8 +209,9 @@ pub(in crate::emit) fn allocated_flags(traces: impl IntoIterator<Item = Trace>) 
 
 /// Whether a program's query needs [`Lifted::permits`]: some site shows the
 /// committed hit, and some site's trace may judge every triangle (run-time
-/// flags, a row of which may be `FORCE_NON_OPAQUE`, or constant flags that
-/// leave no opaque triangle to the hardware, M1's among them). The query is
+/// flags, a row of which may be `FORCE_NON_OPAQUE`, constant flags that
+/// leave no opaque triangle to the hardware, M1's among them, or a run-time
+/// mask, which traces M1's query where the lowering lacks its register). The query is
 /// one for every site: a showing site's step may finish another site's
 /// trace, whose committed hit is then the title's own. Decided over all the
 /// sites, not per site.
@@ -214,7 +222,9 @@ pub(in crate::emit) fn needs_permits(
     let (mut shows, mut judges_all) = (false, false);
     for t in traces {
         shows |= t.shows;
-        judges_all |= t.dynamic.is_some() || !rt_flags::permits_hw_opaque(t.ray_flags | allocated);
+        judges_all |= t.dynamic.is_some()
+            || t.mask_value.is_some()
+            || !rt_flags::permits_hw_opaque(t.ray_flags | allocated);
     }
     shows && judges_all
 }
@@ -260,7 +270,7 @@ struct Election {
 /// A program's lifted node tests and its ray query.
 pub(in crate::emit) struct Lifted {
     q: RayQuery,
-    sites: HashMap<Site, Trace>,
+    sites: FxHashMap<Site, Trace>,
     /// The machine offsets of the lifted node tests lowered.
     lowered: BTreeSet<usize>,
     /// The flags the query was allocated with.
@@ -275,7 +285,7 @@ pub(in crate::emit) struct Lifted {
     instance: Option<V>,
     election: Option<Election>,
     /// The global loads that may read a given triangle node (none: every one).
-    c5: Option<HashSet<Site>>,
+    c5: Option<FxHashSet<Site>>,
     /// `VICTORY_RT_LIFT=slim`: a lifted node test has no console test.
     slim: bool,
     /// `VICTORY_SHADER_RT_DYNAMIC_FLAGS`: what the node tests read from
@@ -331,7 +341,7 @@ impl<'a> Lower<'a> {
         let two_lanes = PAIRED.get() || self.packed.is_some();
         // (a wave-coherent node test elects for the console's wave)
         let one_wave = self.console_lanes && self.exchange.is_none() && !self.x.native.wave64;
-        let mut lifted = HashSet::new();
+        let mut lifted = FxHashSet::default();
         for (site, offset, verdict) in sites {
             match verdict {
                 census::Verdict::Lift if two_lanes => self.rt_report.refused.push((offset, TWO_LANES)),
@@ -354,17 +364,25 @@ impl<'a> Lower<'a> {
         // each would make them anew (W12-154).
         let lanes = crate::structure::structure(p).ok();
         let prep = crate::rays::taint::Prep::new(p, lanes.as_ref());
+        // The analyses read the plain per-lane form; `VICTORY_SHADER_RT_FIRST_HIT`'s lane walk
+        // is an execution model of it, right only where the lowering emits that form (no
+        // branch taken wave-wide beyond the plain form's own).
+        prep.lowered_as_lanes.set(lanes.as_ref().is_some_and(|l| {
+            let st = self.x.st;
+            (0..p.blocks.len()).all(|b| l.is_wave_branch(b) == st.is_wave_branch(b))
+        }));
         let prep = &prep;
         // The site's flags (`None`: M1's query), and why the analysis proved none (one
         // analysis per site: it is the costliest step of a lifted translation).
-        let site_flags = |site: Site| -> (Option<SiteFlags>, Vec<&'static str>) {
+        let site_flags = |site: Site| -> (Option<SiteFlags>, Vec<&'static str>, Option<&'static str>) {
             #[cfg(test)]
             if let Some(f) = TEST_SITE_FLAGS.get() {
-                return (f, Vec::new());
+                return (f, Vec::new(), None);
             }
+            // `VICTORY_SHADER_RT_M2_FORCE=opaque`: the opaque path where none is proven.
             match rt_flags::analyze(p, res, prep, site) {
-                Some(a) => (rt_flags::flags_of(&a), a.why),
-                None => (None, vec!["no traversal found"]),
+                Some(a) => (rt_flags::forced(rt_flags::flags_of(&a)), a.why, a.first_hit_why),
+                None => (rt_flags::forced(None), vec!["no traversal found"], None),
             }
         };
         let site_dynamic = |site: Site| {
@@ -376,10 +394,10 @@ impl<'a> Lower<'a> {
         };
         let dynamic_flags = crate::emit::rt_dynamic_flags();
         let mut records = Vec::with_capacity(lifted.len());
-        let traces: HashMap<Site, Trace> = lifted
+        let traces: FxHashMap<Site, Trace> = lifted
             .iter()
             .map(|&s| {
-                let (flags, why) = site_flags(s);
+                let (flags, why, first_hit_why) = site_flags(s);
                 let trace = match flags {
                     None if dynamic_flags => site_dynamic(s).map_or(Trace::of(None), Trace::dynamic),
                     f => Trace::of(f),
@@ -389,9 +407,11 @@ impl<'a> Lower<'a> {
                     shared: census::shared(p, s),
                     ray_flags: trace.ray_flags,
                     mask: trace.mask,
+                    mask_dynamic: trace.mask_value.is_some(),
                     shows: trace.shows,
                     dynamic: trace.dynamic.is_some(),
                     why: if flags.is_none() { why } else { Vec::new() },
+                    first_hit_why: flags.and(first_hit_why),
                 });
                 (s, trace)
             })
@@ -617,6 +637,12 @@ impl<'a> Lower<'a> {
         let rt = self.rt();
         let (q, trace, shown_cell, instance_cell, slim) =
             (rt.q, rt.sites[&site], rt.shown, rt.instance, rt.slim);
+        // A run-time instance mask ([`Trace::mask_value`]); one whose register
+        // the lowering does not have traces M1's query.
+        let mask_reg = trace.mask_value.map(|v| self.i32_of(v).ok());
+        let trace = if matches!(mask_reg, Some(None)) { Trace::of(None) } else { trace };
+        let mask_reg = mask_reg.flatten();
+        let rt = self.rt();
         let (instance_flags, cache, allocated) = (rt.instance_flags, rt.cache, rt.allocated);
         // Every site writes the cell at its trace (whichever site's step
         // finds the query finished reads the last trace's).
@@ -713,7 +739,15 @@ impl<'a> Lower<'a> {
             (Some(_), None) => (k(self, RAY_QUERY_FLAGS & !allocated), 0xff),
             (None, None) => (k(self, traced_flags), trace.mask),
         };
-        let (mask, fzero) = (k(self, mask), self.s.m.f32(0));
+        // (not where run-time flags without their register trace M1's query)
+        let mask = match mask_reg.filter(|_| trace.dynamic.is_none() || ray_flags.is_some()) {
+            Some(r) => {
+                let byte = k(self, 0xff);
+                self.s.m.bin(start, Bin::And, r, byte)
+            }
+            None => k(self, mask),
+        };
+        let fzero = self.s.m.f32(0);
         if let Some(cell) = permits_cell {
             let permits = match permits_at_trace(trace, allocated, ray_flags.is_some()) {
                 Some(p) => k(self, u32::from(p)),
@@ -1404,6 +1438,7 @@ mod dynamic_tests {
             mask: 0xd5,
             first_hit: true,
             opaque_path,
+            mask_value: None,
         }
     }
 
@@ -1442,6 +1477,7 @@ mod dynamic_tests {
             mask: 0xd5,
             first_hit: false,
             opaque_path: true,
+            mask_value: None,
         }));
         assert_eq!(static_trace.dynamic, None);
         assert!(static_trace.shows);
@@ -1455,6 +1491,7 @@ mod dynamic_tests {
             mask: 0xd5,
             first_hit: false,
             opaque_path: true,
+            mask_value: None,
         }));
         assert!(!never.shows && never.dynamic.is_some());
         assert!(shows.shows && shows.dynamic.is_none());
@@ -1487,12 +1524,14 @@ mod dynamic_tests {
             mask: 0xd5,
             first_hit: true,
             opaque_path: true,
+            mask_value: None,
         }));
         let hidden = Trace::of(Some(SiteFlags {
             ray_flags: ray::FORCE_NON_OPAQUE | ray::SKIP_PROCEDURAL_PRIMITIVES,
             mask: 0xff,
             first_hit: false,
             opaque_path: false,
+            mask_value: None,
         }));
         let never = Trace::dynamic(dynamic(false, [ray::FORCE_NON_OPAQUE; 16]));
         let mut rows = [ray::FORCE_NON_OPAQUE; 16];

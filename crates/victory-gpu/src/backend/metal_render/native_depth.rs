@@ -999,7 +999,7 @@ impl SubmissionExactDrawSlots {
         };
         let mut cbv_memo: HashMap<(u64, u32), Option<(exact::ScalarBufferProvenance, Option<Buffer>)>, PlanHash> =
             HashMap::with_hasher(PlanHash::default());
-        let mut taint_memo: HashMap<(u64, u64, u64), Option<exact::UnresolvedWhy>, PlanHash> =
+        let mut taint_memo: HashMap<(u64, u64, u64), Option<(exact::UnresolvedWhy, Option<scope::TaintSource>)>, PlanHash> =
             HashMap::with_hasher(PlanHash::default());
         struct ResolvedCandidate<'a> {
             op_idx: usize,
@@ -1016,6 +1016,7 @@ impl SubmissionExactDrawSlots {
         for cand in candidates {
             let mut raw_probes: Vec<(u32, u64, u64, u32, u32)> = Vec::new();
             let heap_handle = cand.heap_handle;
+            let mut taint_source = None;
             let resolved_res = (|| -> Result<exact::ResolvedDrawImageSlots, exact::UnresolvedWhy> {
                 let mut out_reads = Vec::new();
                 let mut out_writes = Vec::new();
@@ -1058,15 +1059,17 @@ impl SubmissionExactDrawSlots {
                         },
                         |va, len, handle, gpu_va| {
                             debug_assert_eq!(len, 4);
-                            *taint_memo.entry((va, handle, gpu_va)).or_insert_with(|| {
+                            let taint = *taint_memo.entry((va, handle, gpu_va)).or_insert_with(|| {
                                 if scope::is_gpu_written(va, len, handle, gpu_va) {
-                                    Some(exact::UnresolvedWhy::CbvGpuTainted)
+                                    Some((exact::UnresolvedWhy::CbvGpuTainted, scope::gpu_write_taint_source(va, len, handle, gpu_va)))
                                 } else if pending_cpu.overlaps(va, len) {
-                                    Some(exact::UnresolvedWhy::CbvPendingCpu)
+                                    Some((exact::UnresolvedWhy::CbvPendingCpu, None))
                                 } else {
                                     None
                                 }
-                            })
+                            });
+                            taint_source = taint.and_then(|(_, source)| source);
+                            taint.map(|(why, _)| why)
                         },
                         |va| {
                             let mut bytes = [0u8; 4];
@@ -1127,6 +1130,11 @@ impl SubmissionExactDrawSlots {
                 }
                 Err(why) => {
                     exact::note_unknown_why(why);
+                    if why == exact::UnresolvedWhy::CbvGpuTainted
+                        && let Some(source) = taint_source
+                    {
+                        exact::note_cbv_taint(source);
+                    }
                     draws_kept_unknown += 1;
                 }
             }

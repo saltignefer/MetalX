@@ -220,6 +220,8 @@ INDIRECT_COUNTERS = [
     "indirect_interval_sites",
     "indirect_interval_overlap",
     "indirect_interval_unknown",
+    # VICTORY_METAL_INDIRECT_ACCESS_HOIST=1 (E12 Part B).
+    "indirect_access_hoisted",
     # VICTORY_METAL_XLATE_ROLLING_SITES (saved_*: shadow, what 1 would save).
     "xlate_rolling_sites",
     "xlate_rolling_joined",
@@ -548,6 +550,9 @@ COUNTERS = [
     "rt_resolve_empty",
     "rt_resolve_groups",
     "rt_resolve_clamped",
+    "rt_blas_bad_refs",
+    "rt_gpu_bad_tris",
+    "rt_gpu_bad_geoms",
 ]
 OPTIONAL_FIELDS = set(DEPTH_MARK_COUNTERS + DEPTH_UAV_PLANE_COUNTERS + HEAPS_OTHER_SPLIT_COUNTERS + LEVER_GATED_COUNTERS + CONCURRENT_CS_COUNTERS + GUEST_SUBMIT_COUNTERS + TEXTURE_RETRY_COUNTERS + SUBMIT_EVENT_COUNTERS + INDIRECT_COUNTERS + CB_JOIN_COUNTERS + ENCODE_THREAD_COUNTERS + DEFERRED_TIMINGS + DEFERRED_SUB_TIMINGS + DEFERRED_COUNTERS + SUBMIT_SCRATCH_COUNTERS + PENDING_FAST_COUNTERS + PURE_PAGE_CACHE_COUNTERS + VIEW_SAME_COUNTERS + NAME_SWITCH_COUNTERS + PLAN_CENSUS_COUNTERS
                       + HEAPS_ATTRIBUTION_COUNTERS + [
@@ -560,10 +565,14 @@ OPTIONAL_FIELDS = set(DEPTH_MARK_COUNTERS + DEPTH_UAV_PLANE_COUNTERS + HEAPS_OTH
     "rt_resolve_empty",
     "rt_resolve_groups",
     "rt_resolve_clamped",
+    "rt_blas_bad_refs",
+    "rt_gpu_bad_tris",
+    "rt_gpu_bad_geoms",
 ])
 # Values that are not totals over the window, so not divided by `frames`.
 NOT_SUMMED = {"frame", "frames", "gpu_stats", "gpu_exec_max_ms", "cb_encoders_max", "encode_thread_depth_max",
-              "submit_heaps_wait_max_us", "title_heaps_hold_max_us", "ahead_heaps_hold_max_us"}
+              "submit_heaps_wait_max_us", "title_heaps_hold_max_us", "ahead_heaps_hold_max_us",
+              "indirect_inst_max", "indirect_verts_inst_max"}
 CAUSES = ["tex_allocs", "cb_splits", "pso_lookup_ms", "writeback_ms", "blit_encoders", "encode_copy_ms"]
 
 
@@ -890,7 +899,7 @@ def selftest():
         "indirect_batched_calls=0 indirect_break_dispatch=0 indirect_break_chunk=0 "
         "indirect_break_table=0 indirect_break_address=0 "
         "indirect_interval_hoisted=0 indirect_interval_sites=0 indirect_interval_overlap=0 "
-        "indirect_interval_unknown=0 "
+        "indirect_interval_unknown=0 indirect_access_hoisted=0 "
         "xlate_rolling_sites=0 xlate_rolling_joined=0 xlate_rolling_saved_sites=0 xlate_rolling_saved_barriers=0 "
         "xlate_passes=0 xlate_barriers=0 xlate_batches=0 xlate_batch_calls=0 xlate_would_merge=0 "
         "xlate_split_boundary=0 xlate_split_unknown=0 xlate_split_writer=0 xlate_shadow_conflicts=0 "

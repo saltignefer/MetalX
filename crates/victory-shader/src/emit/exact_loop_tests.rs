@@ -7,7 +7,8 @@
 //! loads (each load reads a new value). A second oracle runs each lane of the entry alone
 //! (`lanes_differ`): it sees a scalar set under a lane-mask branch that both halves take.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use crate::fxhash::FxHashMap;
 
 use super::exact_loop::{self, Check};
 use super::wave64_tests::{emit_on_wave32, native};
@@ -125,7 +126,7 @@ fn store(data: u32, addr: u32) -> [u32; 2] {
 #[derive(Default)]
 struct Asm {
     words: Vec<u32>,
-    labels: HashMap<&'static str, usize>,
+    labels: FxHashMap<&'static str, usize>,
     jumps: Vec<(usize, &'static str)>,
 }
 
@@ -800,7 +801,7 @@ fn any_lane_select() -> Vec<u32> {
 /// loads so far (each reads a new value, as if another wave wrote the memory in between).
 #[derive(Default)]
 struct Shared {
-    lds: HashMap<u32, u32>,
+    lds: FxHashMap<u32, u32>,
     uav: BTreeMap<u32, u32>,
     loads: u32,
 }
@@ -1731,7 +1732,7 @@ fn the_v3_test_programs_decode_as_written() {
 fn wave64_opt_v2_respects_explicit_off_and_pins_s2a_s2b() {
     use super::exact_loop::{Choice, is_explicitly_off, on_with, selected_for_with};
     use super::exact_loop_v3::{self, definitions, idoms, whole_wave_select};
-    use std::collections::HashSet;
+    use crate::fxhash::FxHashSet;
 
     // --- P2 #1: explicit `=0` / `off` on sibling levers is never overridden by V2=1 ---
     assert!(is_explicitly_off(Some("0")));
@@ -1771,7 +1772,7 @@ fn wave64_opt_v2_respects_explicit_off_and_pins_s2a_s2b() {
         let p = ir::build(&code, true, 16).expect("ir::build");
         let def = definitions(&p);
         let idom = idoms(&p);
-        let masks: HashSet<ir::Value> = HashSet::new();
+        let masks: FxHashSet<ir::Value> = FxHashSet::default();
         let vcc_b = p
             .blocks
             .iter()
@@ -1872,3 +1873,7 @@ fn wave64_opt_v2_respects_explicit_off_and_pins_s2a_s2b() {
 }
 
 
+
+// --- `VICTORY_SHADER_OWN_INDEX_WATERFALL` -----------------------------------------------------
+#[path = "own_index_waterfall_tests.rs"]
+mod own_index_waterfall_tests;

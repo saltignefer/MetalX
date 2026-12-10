@@ -4016,6 +4016,8 @@ gpu_profile_caps(struct vm_gpu_profile_params *params) {
       caps.counter_sets = (uint32_t)[device counterSets].count;
       if (timestamp_counter_set(device))
         caps.sampling |= VM_GPU_PROFILE_TIMESTAMP_SET;
+      if (@available(macOS 13.0, *))
+        caps.features |= VM_GPU_PROFILE_FEATURE_ACCEL;
     }
   }
   params->ret = 0;
@@ -4198,6 +4200,9 @@ gpu_profile_calibrate(struct vm_gpu_profile_params *params) {
   params->ret = cpu && gpu;
 }
 
+/* rt_unix.m: VM_GPU_PROFILE_ENCODE_ACCEL. */
+extern uint64_t vm_rt_encode_sampled(struct vm_rt_encode_params *p, obj_handle_t buffer, uint32_t base, uint32_t count);
+
 static NTSTATUS
 _VM_GpuProfile(void *obj) {
   struct vm_gpu_profile_params *params = obj;
@@ -4216,6 +4221,12 @@ _VM_GpuProfile(void *obj) {
     break;
   case VM_GPU_PROFILE_CALIBRATE:
     gpu_profile_calibrate(params);
+    break;
+  case VM_GPU_PROFILE_ENCODE_ACCEL:
+    params->ret = 0;
+    if (params->pass)
+      params->ret = vm_rt_encode_sampled((struct vm_rt_encode_params *)(uintptr_t)params->pass, params->object,
+                                         params->base, params->count);
     break;
   default:
     params->ret = 0;

@@ -3,7 +3,7 @@
 //! a lane can only resume along one of the original edges from its last
 //! piece. Liveness on the dispatcher's CFG would miss that distinction.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::{Cast, Inst, Module, Op, Ty, TypeDef, V, successors};
 
@@ -28,11 +28,11 @@ enum ColorClass {
 /// back-edge detection + reverse walk to the loop header.
 fn find_loop_blocks(
     entry: usize,
-    blocks: &HashMap<usize, Block>,
+    blocks: &FxHashMap<usize, Block>,
     preds: &[Vec<usize>],
-) -> HashSet<usize> {
-    let mut visited = HashSet::new();
-    let mut on_stack = HashSet::new();
+) -> FxHashSet<usize> {
+    let mut visited = FxHashSet::default();
+    let mut on_stack = FxHashSet::default();
     let mut back_edges = Vec::new();
     let mut stack = vec![(entry, 0usize)];
     visited.insert(entry);
@@ -57,9 +57,9 @@ fn find_loop_blocks(
         }
     }
 
-    let mut loop_blocks = HashSet::new();
+    let mut loop_blocks = FxHashSet::default();
     for (latch, header) in back_edges {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         seen.insert(header);
         if seen.insert(latch) {
             let mut work = vec![latch];
@@ -85,7 +85,7 @@ const CONFLICT_EDGE_BYTES: usize = 2 * 2 * size_of::<usize>();
 struct Block {
     next: Vec<usize>,
     accesses: Vec<Access>,
-    live_in: HashSet<usize>,
+    live_in: FxHashSet<usize>,
 }
 
 impl Module {
@@ -106,15 +106,15 @@ impl Module {
     pub(super) fn compact_wave_spills(
         &mut self,
         entry: usize,
-        resume: &HashMap<usize, Option<usize>>,
-        slots: &HashMap<u32, V>,
+        resume: &FxHashMap<usize, Option<usize>>,
+        slots: &FxHashMap<u32, V>,
         promote_max: Option<usize>,
         agx_spill: bool,
     ) {
         let mut pointers: Vec<_> = slots.values().copied().collect();
         pointers.sort_unstable();
-        let indices: HashMap<_, _> = pointers.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-        let mut blocks = HashMap::new();
+        let indices: FxHashMap<_, _> = pointers.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let mut blocks = FxHashMap::default();
         let mut preds = vec![Vec::new(); self.blocks.len()];
         let mut pending = vec![entry];
         let mut order = Vec::new();
@@ -146,7 +146,7 @@ impl Module {
                 Block {
                     next,
                     accesses,
-                    live_in: HashSet::new(),
+                    live_in: FxHashSet::default(),
                 },
             );
         }
@@ -158,14 +158,14 @@ impl Module {
             queued[b] = true;
         }
         let mut work = order;
-        let mut live = HashSet::new();
+        let mut live = FxHashSet::default();
         // Retained capacities across all `block.live_in` sets plus scratch `live`:
         // guarded translations stop before liveness tables grow past `MAX_ALLOC_BYTES`.
         let mut total_capacity = 0usize;
         const ENTRY_BYTES: usize = std::mem::size_of::<usize>() * 2;
         // Hashbrown keeps a 7/8 load factor and doubles on growth; budgeting
         // `2 * needed` (at least `2 * cap`) upper-bounds the table before allocation.
-        let check_scratch_growth = |total_cap: usize, live: &HashSet<usize>, extra: usize| {
+        let check_scratch_growth = |total_cap: usize, live: &FxHashSet<usize>, extra: usize| {
             let needed = live.len().saturating_add(extra);
             if needed > live.capacity() {
                 let next_cap = needed
@@ -233,7 +233,7 @@ impl Module {
                 }
             })
             .collect();
-        let mut conflicts = vec![HashSet::new(); pointers.len()];
+        let mut conflicts = vec![FxHashSet::default(); pointers.len()];
         // (quadratic in the slots live at a store: a guarded translation stops
         // before the graph reaches gigabytes, `crate::budget::MAX_ALLOC_BYTES`)
         let mut edges = 0usize;
@@ -271,8 +271,8 @@ impl Module {
         let mut by_degree: Vec<_> = (0..pointers.len()).collect();
         by_degree.sort_unstable_by_key(|&i| (std::cmp::Reverse(conflicts[i].len()), i));
         let mut color = vec![None; pointers.len()];
-        let mut colors = HashMap::<ColorClass, Vec<V>>::new();
-        let mut blocked = HashSet::new();
+        let mut colors = FxHashMap::<ColorClass, Vec<V>>::default();
+        let mut blocked = FxHashSet::default();
         for i in by_degree {
             let choices = colors.entry(classes[i]).or_default();
             blocked.clear();
@@ -396,7 +396,7 @@ impl Module {
             if let Some(max) = promote_max {
                 if all_reps.len() > max {
                     let loop_blocks = find_loop_blocks(entry, &blocks, &preds);
-                    let rep_index: HashMap<V, usize> =
+                    let rep_index: FxHashMap<V, usize> =
                         all_reps.iter().enumerate().map(|(k, &v)| (v, k)).collect();
                     let mut score = vec![0u64; all_reps.len()];
                     let mut live_blocks = vec![0usize; all_reps.len()];
@@ -483,12 +483,12 @@ mod tests {
         };
         m.compact_wave_spills(
             init,
-            &HashMap::from([
+            &FxHashMap::from_iter([
                 (init, Some(loop_body)),
                 (latch, Some(loop_body)),
                 (exit, None),
             ]),
-            &HashMap::from([(0, old), (1, next), (2, loop_state)]),
+            &FxHashMap::from_iter([(0, old), (1, next), (2, loop_state)]),
             None,
             false,
         );
@@ -522,8 +522,8 @@ mod tests {
             m.terminate(b2, Term::Br(meet));
             m.compact_wave_spills(
                 b1,
-                &HashMap::from([(b1, Some(b2)), (b2, None)]),
-                &HashMap::from([(0, fslot), (1, islot)]),
+                &FxHashMap::from_iter([(b1, Some(b2)), (b2, None)]),
+                &FxHashMap::from_iter([(0, fslot), (1, islot)]),
                 None,
                 agx_spill,
             );
@@ -565,8 +565,8 @@ mod tests {
         m.terminate(b2, Term::Br(meet));
         m.compact_wave_spills(
             b1,
-            &HashMap::from([(b1, Some(b2)), (b2, None)]),
-            &HashMap::from([(0, fslot), (1, islot)]),
+            &FxHashMap::from_iter([(b1, Some(b2)), (b2, None)]),
+            &FxHashMap::from_iter([(0, fslot), (1, islot)]),
             None,
             true,
         );
@@ -601,10 +601,10 @@ mod tests {
                 let _ = m.load(exit, s);
             }
             m.terminate(exit, Term::Br(meet));
-            let map: HashMap<u32, V> = slots.iter().enumerate().map(|(k, &v)| (k as u32, v)).collect();
+            let map: FxHashMap<u32, V> = slots.iter().enumerate().map(|(k, &v)| (k as u32, v)).collect();
             m.compact_wave_spills(
                 init,
-                &HashMap::from([(init, Some(loop_b)), (exit, None)]),
+                &FxHashMap::from_iter([(init, Some(loop_b)), (exit, None)]),
                 &map,
                 Some(2),
                 agx_spill,
@@ -635,8 +635,8 @@ mod tests {
         m_small.terminate(b1, Term::Br(meet));
         m_small.compact_wave_spills(
             b1,
-            &HashMap::from([(b1, None)]),
-            &HashMap::from([(0, s0)]),
+            &FxHashMap::from_iter([(b1, None)]),
+            &FxHashMap::from_iter([(0, s0)]),
             Some(4),
             true,
         );
@@ -656,7 +656,7 @@ mod tests {
             (5, &[1, 6]),
             (6, &[]),
         ];
-        let mut blocks = HashMap::new();
+        let mut blocks = FxHashMap::default();
         let mut preds = vec![Vec::new(); 7];
         for (b, next) in edges {
             for &to in next {
@@ -667,7 +667,7 @@ mod tests {
                 Block {
                     next: next.to_vec(),
                     accesses: Vec::new(),
-                    live_in: HashSet::new(),
+                    live_in: FxHashSet::default(),
                 },
             );
         }
@@ -713,10 +713,10 @@ mod tests {
         }
         m.terminate(exit, Term::Br(meet));
 
-        let map: HashMap<u32, V> = slots.iter().enumerate().map(|(k, &v)| (k as u32, v)).collect();
+        let map: FxHashMap<u32, V> = slots.iter().enumerate().map(|(k, &v)| (k as u32, v)).collect();
         m.compact_wave_spills(
             init,
-            &HashMap::from([(init, Some(loop_b)), (exit, None)]),
+            &FxHashMap::from_iter([(init, Some(loop_b)), (exit, None)]),
             &map,
             Some(32),
             true,
@@ -774,7 +774,7 @@ mod tests {
                 let slots: Vec<V> = kinds.iter().map(|&k| m.alloca(prologue, [i32t, f32t, i1][k])).collect();
                 let cond = m.bool(true);
                 let mut token = 1u32;
-                let mut stmts: HashMap<u32, Stmt> = HashMap::new();
+                let mut stmts: FxHashMap<u32, Stmt> = FxHashMap::default();
                 for &b in &blocks {
                     for _ in 0..rng.below(10) {
                         let s = rng.below(ns);
@@ -806,8 +806,8 @@ mod tests {
                         }
                     }
                 }
-                let mut resume = HashMap::new();
-                let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
+                let mut resume = FxHashMap::default();
+                let mut next: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
                 for &b in &blocks {
                     match rng.below(6) {
                         0 => {
@@ -833,10 +833,10 @@ mod tests {
                         }
                     }
                 }
-                let map: HashMap<u32, V> = slots.iter().enumerate().map(|(k, &v)| (k as u32, v)).collect();
+                let map: FxHashMap<u32, V> = slots.iter().enumerate().map(|(k, &v)| (k as u32, v)).collect();
                 m.compact_wave_spills(blocks[0], &resume, &map, promote_max, agx_spill);
 
-                let kept: HashSet<V> = m.blocks[prologue].body.iter().map(|&i| V::Inst(i)).collect();
+                let kept: FxHashSet<V> = m.blocks[prologue].body.iter().map(|&i| V::Inst(i)).collect();
                 assert!(m.wave_spill_slots.iter().all(|p| kept.contains(p)), "seed {seed}: private slot not kept");
                 if let Some(max) = promote_max
                     && agx_spill
@@ -870,13 +870,13 @@ mod tests {
                 }
                 for _ in 0..12 {
                     let mut orig_mem: Vec<Option<u64>> = vec![None; ns];
-                    let mut orig_env: HashMap<u32, Option<u64>> = HashMap::new();
-                    let mut new_mem: HashMap<V, Option<u64>> = HashMap::new();
-                    let mut env: HashMap<u32, Option<u64>> = HashMap::new();
+                    let mut orig_env: FxHashMap<u32, Option<u64>> = FxHashMap::default();
+                    let mut new_mem: FxHashMap<V, Option<u64>> = FxHashMap::default();
+                    let mut env: FxHashMap<u32, Option<u64>> = FxHashMap::default();
                     let mut b = blocks[0];
                     for _ in 0..48 {
                         for &id in &m.blocks[b].body {
-                            let value = |env: &HashMap<u32, Option<u64>>, v: V| match v {
+                            let value = |env: &FxHashMap<u32, Option<u64>>, v: V| match v {
                                 V::Const(_) => Some(const_bits(&m, v)),
                                 V::Inst(i) => *env.get(&i).expect("value before use"),
                                 _ => panic!(),

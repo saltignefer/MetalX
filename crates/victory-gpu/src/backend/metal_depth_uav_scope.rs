@@ -526,6 +526,29 @@ impl FlightWriteSet {
         idx < self.alias_ranges.len() && self.alias_ranges[idx].0 < hi
     }
 
+    /// The clause of [`Self::overlaps`] or [`Self::overlaps_alias_query`] that taints the read.
+    fn taint_clause(
+        &self,
+        va: u64,
+        len: u64,
+        handle: u64,
+        gpu_va: u64,
+        aliases: Option<&[(u64, u64)]>,
+        is_alias_or_remappable: bool,
+    ) -> Option<TaintClause> {
+        if self.unbounded {
+            Some(TaintClause::Unbounded)
+        } else if handle != 0 && self.handles.contains(&handle) {
+            Some(TaintClause::Handle)
+        } else if self.overlaps(va, len, 0, gpu_va) {
+            Some(TaintClause::Range)
+        } else if self.overlaps_alias_query(aliases, is_alias_or_remappable) {
+            Some(if self.alias_unbounded { TaintClause::AliasUnbounded } else { TaintClause::AliasRange })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn overlaps_alias_query(
         &self,
         aliases: Option<&[(u64, u64)]>,
@@ -542,6 +565,72 @@ impl FlightWriteSet {
         }
         spans.iter().any(|&(a, l)| self.overlaps_alias(a, l))
     }
+}
+
+#[derive(Clone, Copy)]
+enum TaintClause {
+    Unbounded,
+    Handle,
+    Range,
+    AliasUnbounded,
+    AliasRange,
+}
+
+/// Which bucket of [`GpuWriteTracker`] (`persistent`, or a submission's flight:
+/// current, open CB or in flight) and which clause tainted a CBV read. Keys of
+/// `cbv_taint=` on the `[vm-tbdr-exact-draw]` line, in [`TAINT_SOURCE_KEYS`] order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum TaintSource {
+    PersistentUnbounded = 0,
+    PersistentHandle = 1,
+    PersistentRange = 2,
+    PersistentAliasUnbounded = 3,
+    PersistentAliasRange = 4,
+    FlightUnbounded = 5,
+    FlightHandle = 6,
+    FlightRange = 7,
+    FlightAliasUnbounded = 8,
+    FlightAliasRange = 9,
+}
+
+pub(crate) const TAINT_SOURCE_KEYS: [&str; 10] = [
+    "persistent_unbounded",
+    "persistent_handle",
+    "persistent_range",
+    "persistent_alias_unbounded",
+    "persistent_alias_range",
+    "flight_unbounded",
+    "flight_handle",
+    "flight_range",
+    "flight_alias_unbounded",
+    "flight_alias_range",
+];
+
+impl TaintSource {
+    fn of(persistent: bool, clause: TaintClause) -> Self {
+        let at = match clause {
+            TaintClause::Unbounded => 0,
+            TaintClause::Handle => 1,
+            TaintClause::Range => 2,
+            TaintClause::AliasUnbounded => 3,
+            TaintClause::AliasRange => 4,
+        };
+        Self::ALL[if persistent { at } else { at + 5 }]
+    }
+
+    const ALL: [Self; 10] = [
+        Self::PersistentUnbounded,
+        Self::PersistentHandle,
+        Self::PersistentRange,
+        Self::PersistentAliasUnbounded,
+        Self::PersistentAliasRange,
+        Self::FlightUnbounded,
+        Self::FlightHandle,
+        Self::FlightRange,
+        Self::FlightAliasUnbounded,
+        Self::FlightAliasRange,
+    ];
 }
 
 /// Hybrid persistent + flight-bounded tracker of guest virtual address ranges
@@ -593,6 +682,21 @@ impl GpuWriteTracker {
         len: Option<u64>,
         aliases: Option<&[(u64, u64)]>,
     ) {
+        if aliases.is_none()
+            && va != 0
+            && len.is_some_and(|l| l > 0)
+            && !self.persistent.unbounded
+            && !self.persistent.alias_unbounded
+        {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    va,
+                    len = len.unwrap_or(0),
+                    "[vm-tbdr-exact-draw] persistent alias_unbounded latched (alias spans not collected: range overflow or over MAX_ALIAS_SPANS): every alias-backed CBV stays cbv_gpu_tainted"
+                );
+            }
+        }
         self.persistent.record_range(va, len);
         if va != 0 && len.is_some_and(|l| l > 0) {
             match aliases {
@@ -807,6 +911,28 @@ impl GpuWriteTracker {
         self.in_flight
             .iter()
             .any(|(_, set)| set.overlaps_alias_query(aliases, is_alias_or_remappable))
+    }
+
+    /// What [`Self::overlaps_full`] answers, naming the first bucket that taints the
+    /// read (`persistent` before the flights) and its clause; `None` when clean.
+    pub(crate) fn taint_source(
+        &self,
+        va: u64,
+        len: u64,
+        handle: u64,
+        gpu_va: u64,
+        aliases: Option<&[(u64, u64)]>,
+        is_alias_or_remappable: bool,
+    ) -> Option<TaintSource> {
+        let clause = |set: &FlightWriteSet| set.taint_clause(va, len, handle, gpu_va, aliases, is_alias_or_remappable);
+        if let Some(c) = clause(&self.persistent) {
+            return Some(TaintSource::of(true, c));
+        }
+        [&self.submission_current, &self.open_cb]
+            .into_iter()
+            .chain(self.in_flight.iter().map(|(_, set)| set))
+            .find_map(clause)
+            .map(|c| TaintSource::of(false, c))
     }
 
     /// Checks guest VA, Metal buffer handle, exact Metal GPU VA byte range, AND
@@ -1154,6 +1280,19 @@ pub(crate) fn is_gpu_written(va: u64, len: u64, handle: u64, gpu_va: u64) -> boo
         aliases = Some(collect_alias_query(va, len, need_class));
         checked_class = need_class;
     }
+}
+
+/// After [`is_gpu_written`] answered `true`: which bucket and clause tainted the read
+/// (`None` if a flight retired in between). Diagnostic only; costs one alias query.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn gpu_write_taint_source(va: u64, len: u64, handle: u64, gpu_va: u64) -> Option<TaintSource> {
+    let query = collect_alias_query(va, len, true);
+    let (spans, is_alias) = match &query {
+        Some((spans, is_alias)) => (Some(spans.as_slice()), *is_alias),
+        None => (None, true),
+    };
+    let guard = tracker().read().ok()?;
+    guard.taint_source(va, len, handle, gpu_va, spans, is_alias)
 }
 
 /// W12-254b: whether the global GPU write tracker has latched `unbounded = true`
@@ -2399,5 +2538,89 @@ mod tests {
         assert!(tracker.is_unbounded());
         tracker.complete_flight(53);
         assert!(!tracker.is_unbounded(), "parked unbounded taint MUST retire once flight 53 completes");
+    }
+
+    /// Live W12-325 smokes reject every draw that reaches the CBV taint check
+    /// (`cbv_gpu_tainted`), so the counter must name the bucket and clause that fired.
+    /// One record-time note whose alias spans could not be collected latches
+    /// `persistent.alias_unbounded`: every aliased CBV stays tainted after all flights
+    /// complete, while the same CBV in Direct memory resolves.
+    #[test]
+    fn taint_source_names_the_bucket_and_clause_that_rejects_a_cbv() {
+        use super::TaintSource as S;
+        const CBV: u64 = 0x4000_0000;
+        const CBV_GPU: u64 = 0x10_0000_0000;
+        const CBV_ALIAS: &[(u64, u64)] = &[(0x7_0000_0000, 4)];
+        let source = |t: &GpuWriteTracker, aliases: Option<&[(u64, u64)]>, handle: u64| {
+            let is_alias = aliases.is_none_or(|spans| !spans.is_empty());
+            let got = t.taint_source(CBV, 4, handle, CBV_GPU, aliases, is_alias);
+            assert_eq!(
+                got.is_some(),
+                t.overlaps_full(CBV, 4, handle, CBV_GPU, aliases, is_alias)
+            );
+            got
+        };
+
+        let clean = GpuWriteTracker::default();
+        assert_eq!(source(&clean, Some(CBV_ALIAS), 7), None);
+
+        let mut t = GpuWriteTracker::default();
+        t.record_range_with_aliases(0x9000_0000, Some(0x1000), None);
+        t.seal_submission(1);
+        t.complete_flight(1);
+        assert_eq!(
+            source(&t, Some(CBV_ALIAS), 7),
+            Some(S::PersistentAliasUnbounded)
+        );
+        assert_eq!(
+            source(&t, Some(&[]), 7),
+            None,
+            "a Direct CBV is not aliased"
+        );
+
+        let mut t = GpuWriteTracker::default();
+        t.record_range_with_aliases(CBV, Some(16), Some(&[]));
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::PersistentRange));
+        let mut t = GpuWriteTracker::default();
+        t.record_gpu_va_range(CBV_GPU, 16);
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::PersistentRange));
+        let mut t = GpuWriteTracker::default();
+        t.record_unbounded();
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::PersistentUnbounded));
+        let mut t = GpuWriteTracker::default();
+        t.record_range_with_aliases(0x9000_0000, Some(16), Some(&[(0x7_0000_0000, 16)]));
+        assert_eq!(
+            source(&t, Some(CBV_ALIAS), 7),
+            Some(S::PersistentAliasRange)
+        );
+
+        let mut t = GpuWriteTracker::default();
+        t.record_submission_range_with_aliases(CBV, Some(16), Some(&[]));
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::FlightRange));
+        t.seal_submission(3);
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::FlightRange));
+        t.complete_flight(3);
+        assert_eq!(source(&t, Some(&[]), 7), None);
+
+        let mut t = GpuWriteTracker::default();
+        t.record_submission_handle(7);
+        t.park_submission_in_open_cb();
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::FlightHandle));
+        let mut t = GpuWriteTracker::default();
+        t.record_submission_unbounded();
+        assert_eq!(source(&t, Some(&[]), 7), Some(S::FlightUnbounded));
+        let mut t = GpuWriteTracker::default();
+        t.record_submission_range_with_aliases(0x9000_0000, Some(16), None);
+        assert_eq!(
+            source(&t, Some(CBV_ALIAS), 7),
+            Some(S::FlightAliasUnbounded)
+        );
+        let mut t = GpuWriteTracker::default();
+        t.record_submission_range_with_aliases(0x9000_0000, Some(16), Some(&[(0x7_0000_0000, 16)]));
+        assert_eq!(source(&t, Some(CBV_ALIAS), 7), Some(S::FlightAliasRange));
+
+        // Persistent wins over a flight that also overlaps.
+        t.record_unbounded();
+        assert_eq!(source(&t, Some(CBV_ALIAS), 7), Some(S::PersistentUnbounded));
     }
 }

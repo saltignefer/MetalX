@@ -122,6 +122,27 @@ const DIRECT_MSL_BACKEND_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_AGX_VEC_BALLOT_OPT",
 ];
 
+// Hashed translation switches the host reads (`dxil_warm::set_metal_shader_target`) and hands
+// to the translator, which does not depend on the flag registry.
+const HOST_SET_SWITCHES: &[&str] = &[
+    "VICTORY_SHADER_CVT_LEAN",
+    "VICTORY_SHADER_POISON_BOUNDS",
+    "VICTORY_SHADER_ZERO_SIGN",
+    "VICTORY_SHADER_OWN_INDEX_WATERFALL",
+    "VICTORY_SHADER_RT_M2_PROVE_V2",
+    "VICTORY_SHADER_RT_M2_FORCE",
+    "VICTORY_SHADER_RT_FIRST_HIT",
+];
+
+#[test]
+fn every_host_set_switch_is_hashed_and_read_where_the_target_is_set() {
+    let warm = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pipeline/dxil_warm.rs")).unwrap();
+    for key in HOST_SET_SWITCHES {
+        assert!(TRANSLATION_SWITCHES.contains(key), "{key} is not hashed");
+        assert!(warm.contains(&format!("flag_var!(\"{key}\")")), "{key} is not read in dxil_warm.rs");
+    }
+}
+
 /// Every `VICTORY_*` variable production code under `dir` reads, with every file that reads it.
 fn shader_env_reads(dir: &Path, reads: &mut BTreeMap<String, BTreeSet<PathBuf>>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -218,7 +239,9 @@ fn every_hashed_switch_is_read_or_explicitly_legacy() {
         .iter()
         .chain(PER_CONTAINER_SWITCHES)
         .copied()
-        .filter(|key| !reads.contains_key(*key) && !KNOWN_DEAD_HASHED_SWITCHES.contains(key))
+        .filter(|key| {
+            !reads.contains_key(*key) && !KNOWN_DEAD_HASHED_SWITCHES.contains(key) && !HOST_SET_SWITCHES.contains(key)
+        })
         .collect();
     assert!(
         unread.is_empty(),

@@ -46,7 +46,7 @@
 //!
 //! Only modules that allocate a ray query are touched (`dx.op.allocateRayQuery`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::{Bin, Cast, Module, Op, Ty, TypeDef, V, pred};
 use super::map_operands;
@@ -75,8 +75,8 @@ pub(crate) struct Diet {
 struct Halves {
     i32t: Ty,
     i1t: Ty,
-    made: HashMap<(u32, Half), Option<V>>,
-    after: HashMap<u32, Vec<u32>>,
+    made: FxHashMap<(u32, Half), Option<V>>,
+    after: FxHashMap<u32, Vec<u32>>,
 }
 
 /// Which halves of `a` half `h` of `op(a, k)` reads (`0 <= k < 64`): (low, high).
@@ -159,7 +159,7 @@ impl Module {
     /// The `trunc`s of a 64-bit instruction (to 32 bits or fewer) whose halves can be made and
     /// whose 64-bit source dies once every such `trunc` reads them instead.
     fn narrowable_truncs(&self, i64t: Ty, reached: &[bool]) -> Vec<u32> {
-        let mut readers: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut readers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut wide: Vec<u32> = Vec::new();
         let mut truncs: Vec<u32> = Vec::new();
         for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
@@ -186,14 +186,14 @@ impl Module {
                 readers.entry(c).or_default().push(u32::MAX);
             }
         }
-        let mut can = HashMap::new();
-        let mut ok: HashSet<u32> =
+        let mut can = FxHashMap::default();
+        let mut ok: FxHashSet<u32> =
             truncs.iter().copied().filter(|&t| self.can_half(self.trunc_source(t), Half::Lo, &mut can, 0)).collect();
         // The 64-bit instructions that die: every reader a rewritten trunc or one that dies.
-        let mut dies: HashSet<u32> = wide.iter().copied().collect();
+        let mut dies: FxHashSet<u32> = wide.iter().copied().collect();
         loop {
             let before = dies.len();
-            let kept: HashSet<u32> = dies
+            let kept: FxHashSet<u32> = dies
                 .iter()
                 .copied()
                 .filter(|i| readers.get(i).is_none_or(|rs| rs.iter().all(|r| ok.contains(r) || dies.contains(r))))
@@ -217,7 +217,7 @@ impl Module {
     }
 
     /// Whether [`Module::half_of`] can make `h` of the 64-bit value `v` (without making it).
-    fn can_half(&self, v: V, h: Half, memo: &mut HashMap<(u32, Half), bool>, depth: u32) -> bool {
+    fn can_half(&self, v: V, h: Half, memo: &mut FxHashMap<(u32, Half), bool>, depth: u32) -> bool {
         let V::Inst(i) = v else { return self.int_k(v).is_some() };
         if let Some(&known) = memo.get(&(i, h)) {
             return known;
@@ -229,7 +229,7 @@ impl Module {
         let ok = match self.insts[i as usize].op {
             Op::Cast(Cast::ZExt | Cast::SExt, x) => self.int_bits(self.type_of(x)).is_some_and(|b| b <= 32),
             Op::Bin(Bin::And | Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
-                let both = |m: &Self, memo: &mut HashMap<_, _>, h| m.can_half(a, h, memo, d) && m.can_half(b, h, memo, d);
+                let both = |m: &Self, memo: &mut FxHashMap<_, _>, h| m.can_half(a, h, memo, d) && m.can_half(b, h, memo, d);
                 match h {
                     Half::Lo => both(self, memo, Half::Lo),
                     Half::Hi => both(self, memo, Half::Hi) && both(self, memo, Half::Lo),
@@ -251,8 +251,8 @@ impl Module {
 
     /// Reads every `trunc` of `truncs` from the 32-bit halves of its source. How many.
     fn narrow(&mut self, truncs: &[u32]) -> u32 {
-        let mut s = Halves { i32t: self.int(32), i1t: self.int(1), made: HashMap::new(), after: HashMap::new() };
-        let mut repl: HashMap<V, V> = HashMap::new();
+        let mut s = Halves { i32t: self.int(32), i1t: self.int(1), made: FxHashMap::default(), after: FxHashMap::default() };
+        let mut repl: FxHashMap<V, V> = FxHashMap::default();
         let mut narrowed = 0;
         for &t in truncs {
             let x = self.trunc_source(t);

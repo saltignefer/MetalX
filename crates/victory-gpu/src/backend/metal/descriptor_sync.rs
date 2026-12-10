@@ -256,7 +256,7 @@ impl MetalBackend {
                     use super::metal_provisional::Refusal;
                     let parked = if fast != Fast::Off {
                         heap.provisional_tokens.get(&slot)
-                            .map_or(Err(Refusal::NoToken), |token| token.park_key_or_hole(uploads, true))
+                            .map_or(Err(Refusal::NoToken), |token| token.park_key_or_hole(uploads, true, fast.allows_dirty_hole()))
                     } else if index {
                         heap.provisional_tokens.get(&slot).map_or(Err(Refusal::NoToken), |token| token.park_key(uploads)).map(|t| (t, None))
                     } else { Err(Refusal::Unobserved) };
@@ -265,8 +265,8 @@ impl MetalBackend {
                     } else { None };
                     match parked {
                         // As the index parks it, with or without the switch.
-                        Some((texture, None)) if index || fast == Fast::On => heap.provisional.park(slot, key, texture, epoch),
-                        Some((texture, Some(hole))) if fast == Fast::On => {
+                        Some((texture, None)) if index || fast.parks() => heap.provisional.park(slot, key, texture, epoch),
+                        Some((texture, Some(hole))) if fast.parks() => {
                             super::metal_lever_telemetry::add(super::metal_lever_telemetry::Count::EfHoleParked, 1);
                             heap.provisional.park_hole(slot, key, texture, epoch, hole);
                         }

@@ -26,7 +26,13 @@ mod options;
 /// `default` and the canonical spelling of a default hash alike).
 pub fn converter_fingerprint() -> &'static blake3::Hash {
     static FINGERPRINT: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
-    FINGERPRINT.get_or_init(|| fingerprint_with(&options::ConverterOptions::read(|name| std::env::var(name).ok())))
+    FINGERPRINT.get_or_init(|| fingerprint_with(run_options()))
+}
+
+/// The run's effective converter options, read once.
+fn run_options() -> &'static options::ConverterOptions {
+    static OPTIONS: std::sync::OnceLock<options::ConverterOptions> = std::sync::OnceLock::new();
+    OPTIONS.get_or_init(|| options::ConverterOptions::read(|name| std::env::var(name).ok()))
 }
 
 /// Whether the converter bounds-checks buffer views (`IRCompatibilityFlagBoundsCheck`
@@ -36,6 +42,28 @@ pub fn converter_fingerprint() -> &'static blake3::Hash {
 pub fn bounds_checked() -> bool {
     static CHECKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CHECKED.get_or_init(|| options::ConverterOptions::read(|name| std::env::var(name).ok()).bounds_checked())
+}
+
+/// The run's effective compatibility flags (`VICTORY_MSC_COMPAT_FLAGS`, [`options`]).
+pub fn run_compat_flags() -> u32 {
+    run_options().compat_flags()
+}
+
+/// [`converter_fingerprint`] of a conversion whose compatibility flags are `compat`
+/// ([`convert_with_compat`]): the run's own fingerprint when `compat` is `None` or the
+/// flags the run's options already give.
+pub fn converter_fingerprint_for(compat: Option<u32>) -> blake3::Hash {
+    let options = run_options();
+    match compat {
+        Some(flags) if flags != options.compat_flags() => fingerprint_with(&options.with_compat_flags(flags)),
+        _ => *converter_fingerprint(),
+    }
+}
+
+/// A `VICTORY_MSC_COMPAT_FLAGS` value as the converter reads it (`bounds`, `none`, `0x…`
+/// within the known flags); `None` for one it refuses (unset, empty and `default` too).
+pub fn compat_flags_of(value: &str) -> Option<u32> {
+    options::compat_flags(value)
 }
 
 fn fingerprint_with(options: &options::ConverterOptions) -> blake3::Hash {
@@ -276,6 +304,39 @@ pub fn archive_flags_enabled() -> bool {
 
 fn archive_flags_from(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), None | Some("" | "1" | "on"))
+}
+
+/// `VICTORY_AB` keys each side's conversion by its compatibility flags: two sides
+/// differ only when their flags do, and a side with the run's own flags keys as the run.
+#[cfg(test)]
+#[test]
+fn fingerprint_for_differs_only_by_compat_flags() {
+    let run = run_options();
+    let own = run.compat_flags();
+    assert_eq!(converter_fingerprint_for(None), *converter_fingerprint());
+    assert_eq!(converter_fingerprint_for(Some(own)), *converter_fingerprint());
+    let (a, b) = (compat_flags_of("0x20d").unwrap(), compat_flags_of("0x20c").unwrap());
+    assert_ne!(converter_fingerprint_for(Some(a)), converter_fingerprint_for(Some(b)));
+    assert_eq!(converter_fingerprint_for(Some(a)), converter_fingerprint_for(Some(a)));
+    assert_eq!(compat_flags_of("0x20D"), Some(a));
+    assert_eq!(compat_flags_of("bounds"), Some(1));
+    for refused in ["", "default", "0x800", "12"] {
+        assert_eq!(compat_flags_of(refused), None, "{refused}");
+    }
+}
+
+/// `VICTORY_MSC_BOUNDS_SHADERS` (E3): a listed program of a `0x20c` run converts with
+/// `0x20d` and keys as a `0x20d` run's program does; an unlisted one keeps the run's key.
+#[cfg(test)]
+#[test]
+fn a_raised_conversion_keys_as_the_run_of_its_flags() {
+    let read = |compat: &str| {
+        options::ConverterOptions::read(|name| name.ends_with("_COMPAT_FLAGS").then(|| compat.to_owned()))
+    };
+    let (unchecked, checked) = (read("0x20c"), read("0x20d"));
+    assert_eq!(fingerprint_with(&unchecked.with_compat_flags(0x20d)), fingerprint_with(&checked));
+    assert_eq!(fingerprint_with(&unchecked.with_compat_flags(0x20c)), fingerprint_with(&unchecked));
+    assert_ne!(fingerprint_with(&unchecked), fingerprint_with(&checked));
 }
 
 #[cfg(test)]
@@ -619,6 +680,10 @@ pub struct VertexInputInfo {
     pub attribute_index: u8,
 }
 
+/// msc.h `MSC_COMPAT_OVERRIDE`: `compat_override` carries a mask.
+#[cfg(windows)]
+const COMPAT_OVERRIDE: u32 = 0x8000_0000;
+
 /// msc.h `struct msc_compile_params`.
 #[cfg(windows)]
 #[repr(C)]
@@ -641,7 +706,7 @@ struct CompileParams {
     needs_draw_params: u32,
     payload_memory_length: u32,
     num_vertex_inputs: u32,
-    reserved2: u32,
+    compat_override: u32,
     vertex_inputs: [RawVertexInput; 32],
     ret: i32,
     error: [u8; 1024],
@@ -866,7 +931,7 @@ pub fn convert_geometry_vertex(
     dxil: &[u8], params: &[RootParam], samplers: &[StaticSampler], inputs: &[VertexInput<'_>],
 ) -> Result<ConvertedGeometryVertex> {
     encode_vertex_inputs(inputs, |elements| {
-        let (shader, stage_in, reflection) = convert_impl(dxil, Stage::Vertex, params, samplers, Some(elements))?;
+        let (shader, stage_in, reflection) = convert_impl(dxil, Stage::Vertex, params, samplers, Some(elements), None)?;
         if reflection[0] == 0 || stage_in.is_empty() {
             return Err(Error("missing object-stage vertex reflection or stage-in".into()));
         }
@@ -879,7 +944,7 @@ pub fn convert_geometry(
     dxil: &[u8], params: &[RootParam], samplers: &[StaticSampler], vertex_output_size: u32,
 ) -> Result<ConvertedGeometry> {
     let (shader, _, [_, max_input_primitives, max_payload_size, gs_instances]) =
-        convert_impl(dxil, Stage::Geometry, params, samplers, Some(&[]))?;
+        convert_impl(dxil, Stage::Geometry, params, samplers, Some(&[]), None)?;
     let config = GeometryConfig { vertex_output_size, max_input_primitives, max_payload_size };
     if gs_instances != 1 || config.object_vertex_stride().is_none() {
         return Err(Error(format!("unsupported triangle geometry reflection {config:?}, GS instances={gs_instances}")));
@@ -920,12 +985,22 @@ fn encode_vertex_inputs<T>(inputs: &[VertexInput<'_>], use_elements: impl FnOnce
 /// Converts one DXIL container (as victory-shader emits it) for `stage`.
 #[cfg(windows)]
 pub fn convert(dxil: &[u8], stage: Stage, params: &[RootParam], samplers: &[StaticSampler]) -> Result<Converted> {
-    convert_impl(dxil, stage, params, samplers, None).map(|(shader, _, _)| shader)
+    convert_impl(dxil, stage, params, samplers, None, None).map(|(shader, _, _)| shader)
+}
+
+/// [`convert`] with the compatibility flags `compat` for this conversion only (`None`: the
+/// run's `VICTORY_MSC_COMPAT_FLAGS`). Key its output with [`converter_fingerprint_for`].
+#[cfg(windows)]
+pub fn convert_with_compat(
+    dxil: &[u8], stage: Stage, params: &[RootParam], samplers: &[StaticSampler], compat: Option<u32>,
+) -> Result<Converted> {
+    convert_impl(dxil, stage, params, samplers, None, compat).map(|(shader, _, _)| shader)
 }
 
 #[cfg(windows)]
 fn convert_impl(
     dxil: &[u8], stage: Stage, params: &[RootParam], samplers: &[StaticSampler], geometry: Option<&[RawInput]>,
+    compat: Option<u32>,
 ) -> Result<(Converted, Vec<u8>, [u32; 4])> {
     let raw: Vec<RawParam> = params.iter().copied().map(RawParam::from).collect();
     let dual_source = stage == Stage::FragmentDualSource;
@@ -948,7 +1023,7 @@ fn convert_impl(
         needs_draw_params: 0,
         payload_memory_length: 0,
         num_vertex_inputs: 0,
-        reserved2: 0,
+        compat_override: compat.map_or(0, |flags| COMPAT_OVERRIDE | flags),
         vertex_inputs: [RawVertexInput::default(); 32],
         ret: -1,
         error: [0; 1024],
@@ -986,6 +1061,13 @@ fn convert_impl(
             unsafe { MSC_Free(p.metallib) };
         }
         return Err(Error("Metal Shader Converter bridge needs dual-source support (rebuild native/victorymetal)".into()));
+    }
+    if compat.is_some() && p.compat_override != 0 && ret == 0 {
+        if !p.metallib.is_null() {
+            // SAFETY: MSC owns the allocation, even if this bridge ignored the override.
+            unsafe { MSC_Free(p.metallib) };
+        }
+        return Err(Error("Metal Shader Converter bridge needs per-compile compatibility flags (rebuild native/victorymetal)".into()));
     }
     if ret != 0 || p.metallib.is_null() {
         return Err(Error(format!("Metal Shader Converter: {}", c_text(&p.error))));

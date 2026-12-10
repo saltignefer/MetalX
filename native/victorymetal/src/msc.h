@@ -60,6 +60,8 @@ struct msc_vertex_input {
   uint8_t pad[3];
 };
 
+#define MSC_COMPAT_OVERRIDE 0x80000000u
+
 /* stage: IRShaderStage numbering (metal_irconverter.h). */
 struct msc_compile_params {
   const void *dxil;
@@ -85,7 +87,9 @@ struct msc_compile_params {
   uint32_t needs_draw_params;
   uint32_t payload_memory_length;
   uint32_t num_vertex_inputs;
-  uint32_t reserved2;
+  /* in: MSC_COMPAT_OVERRIDE | an IRCompatibilityFlags mask for this compile
+   * only (VICTORY_AB), else 0 for VICTORY_MSC_COMPAT_FLAGS; out: 0 once applied */
+  uint32_t compat_override;
   struct msc_vertex_input vertex_inputs[MSC_MAX_VERTEX_INPUTS];
   /* out: 0 on success; otherwise error holds a message */
   int32_t ret;

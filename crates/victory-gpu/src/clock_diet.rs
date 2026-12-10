@@ -53,6 +53,13 @@ pub fn start(timed: bool) -> Option<Instant> {
     start_with(on(), timed, Instant::now)
 }
 
+/// Start for an explicitly enabled diagnostic timer (e.g. `VICTORY_METAL_PURE_FIXED_LAPS=1`)
+/// that is meant to measure alongside `VICTORY_METAL_CLOCK_DIET=1`.
+#[inline]
+pub fn start_explicit(timed: bool) -> Option<Instant> {
+    timed.then(Instant::now)
+}
+
 #[inline]
 fn start_with(diet: bool, timed: bool, clock: impl FnOnce() -> Instant) -> Option<Instant> {
     keeps_with(diet, timed).then(clock)

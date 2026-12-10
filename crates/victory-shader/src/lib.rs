@@ -12,6 +12,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod fxhash;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -84,9 +85,11 @@ pub const DXIL_SOURCES: &[Source] = sources![
     "emit/bitcode/opt/poison_exact.rs",
     "emit/bitcode/opt/remat.rs",
     "emit/bitcode/opt/rt_diet.rs",
+    "emit/bitcode/opt/poison_bounds.rs",
     "emit/bitcode/opt/sink.rs",
     "emit/bitcode/opt/spill_shrink.rs",
     "emit/bitcode/opt/typed_buf_cse.rs",
+    "emit/bitcode/opt/zero_sign.rs",
     "emit/bitcode/paired.rs",
     "emit/bitcode/region_sync.rs",
     "emit/bitcode/view.rs",
@@ -115,6 +118,7 @@ pub const DXIL_SOURCES: &[Source] = sources![
     "emit/lower/alike.rs",
     "emit/lower/class_mask.rs",
     "emit/lower/compare.rs",
+    "emit/lower/cvt_lean.rs",
     "emit/lower/barrier_diet.rs",
     "emit/lower/done_exports.rs",
     "emit/lower/exchange.rs",
@@ -138,7 +142,9 @@ pub const DXIL_SOURCES: &[Source] = sources![
     "emit/mesh_size.rs",
     "emit/mod.rs",
     "emit/multi_wave.rs",
+    "emit/overrides.rs",
     "emit/own_bits.rs",
+    "emit/own_index_waterfall.rs",
     "emit/packed.rs",
     "emit/packed_mask.rs",
     "emit/paired_vgprs.rs",
@@ -154,6 +160,7 @@ pub const DXIL_SOURCES: &[Source] = sources![
     "emit/wave.rs",
     "emit/wave32_lds_v2.rs",
     "emit/wave64_barrier_diet.rs",
+    "fxhash.rs",
     "gfx10/fields.rs",
     "gfx10/mod.rs",
     "gfx10/opcodes.rs",
@@ -167,6 +174,8 @@ pub const DXIL_SOURCES: &[Source] = sources![
     "rays/abi.rs",
     "rays/census.rs",
     "rays/flags.rs",
+    "rays/flags/first_hit.rs",
+    "rays/flags/prove_v2.rs",
     "rays/mod.rs",
     "rays/taint.rs",
     "resource.rs",
@@ -218,18 +227,22 @@ pub const TEST_SOURCES: &[&str] = &[
     "emit/waterfall_tests.rs",
     "emit/wave32_lds_v2_tests.rs",
     "emit/wave64_barrier_diet_tests.rs",
+    "emit/own_index_waterfall_tests.rs",
     "emit/wave32_v2_tests.rs",
     "emit/wave64_tests.rs",
     "emit/wave_schedule_tests.rs",
     "emit/wave_xcl_tests.rs",
     "emit/xcl_banks_tests.rs",
     "golden_tests.rs",
+    "ir_random_tests.rs",
     "lock_tests.rs",
     "msl/fragment_tests.rs",
     "msl/golden_tests.rs",
     "msl/lean_tests.rs",
     "msl/rdna_tests.rs",
     "msl/tests.rs",
+    "rays/flags/first_hit_tests.rs",
+    "rays/flags/prove_v2_tests.rs",
     "rays/rays_tests.rs",
     "structure_cache_tests.rs",
 ];

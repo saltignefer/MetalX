@@ -5,7 +5,8 @@
 //! dispatcher. A console s_barrier parks its wave there until all live
 //! waves have arrived; a split-wave fence never parks a wave.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::{Attr, Bin, Const, Module, Op, Term, TypeDef, V, opt, pred, successors};
 use crate::emit::SlotDiet;
@@ -27,7 +28,7 @@ const REMAT_DEPTH: u32 = 4;
 pub(crate) struct WaveSchedule<'a> {
     pub body: usize,
     pub entries: &'a [usize],
-    pub console_barriers: &'a HashSet<V>,
+    pub console_barriers: &'a FxHashSet<V>,
     pub status_index: V,
     pub leader: V,
     pub waves: u32,
@@ -47,7 +48,7 @@ struct Piece {
 struct State {
     piece: Vec<usize>,
     defs: Vec<usize>,
-    slots: HashMap<u32, V>,
+    slots: FxHashMap<u32, V>,
     diet: SlotDiet,
     /// The program writes memory a buffer read could see (slot diet part `remat`).
     writes: bool,
@@ -57,8 +58,8 @@ struct State {
     /// block's end (for a successor's phi, an edge copy or the branch), which only the
     /// block's other end-of-block uses may share: a successor's phi can be rewritten before
     /// the block's own instructions are.
-    body: HashMap<(usize, u32), V>,
-    tail: HashMap<(usize, u32), V>,
+    body: FxHashMap<(usize, u32), V>,
+    tail: FxHashMap<(usize, u32), V>,
     /// Whether the operands being rewritten are read at the block's end.
     at_tail: bool,
 }
@@ -299,8 +300,8 @@ impl Module {
         self.terminate(0, Term::Br(header));
         let mut incoming = vec![(pc, idle)];
 
-        let mut edge_phis = HashMap::<(usize, usize), Vec<(V, V)>>::new();
-        let mut entry_phis = HashSet::new();
+        let mut edge_phis = FxHashMap::<(usize, usize), Vec<(V, V)>>::default();
+        let mut entry_phis = FxHashSet::default();
         for &Piece { entry, .. } in &pieces {
             let phis = std::mem::take(&mut self.blocks[entry].phis);
             let n = phis.len();
@@ -351,7 +352,7 @@ impl Module {
         state.at_tail = true;
         // (piece, edge block, the block it resumes at)
         let mut exits = Vec::new();
-        let mut resume = HashMap::new();
+        let mut resume = FxHashMap::default();
         for (p, &Piece { exit, waits, .. }) in pieces.iter().enumerate() {
             let write = if wrote[p] { WROTE } else { 0 };
             let mut edge = |m: &mut Self, to: usize| -> Result<usize, &'static str> {
@@ -392,7 +393,7 @@ impl Module {
         let on_exits = if diet.exit {
             self.save_on_exits(&pieces, &state, &entry_phis, &exits)
         } else {
-            HashSet::new()
+            FxHashSet::default()
         };
 
         // Save values after their definitions, including internal phis.
@@ -515,13 +516,13 @@ impl Module {
         &mut self,
         pieces: &[Piece],
         state: &State,
-        entry_phis: &HashSet<u32>,
+        entry_phis: &FxHashSet<u32>,
         exits: &[(usize, usize, usize)],
-    ) -> HashSet<u32> {
+    ) -> FxHashSet<u32> {
         let n = pieces.len();
-        let value_of: HashMap<V, u32> = state.slots.iter().map(|(&id, &ptr)| (ptr, id)).collect();
+        let value_of: FxHashMap<V, u32> = state.slots.iter().map(|(&id, &ptr)| (ptr, id)).collect();
         // The values whose slots each piece reads.
-        let mut reads = vec![HashSet::new(); n];
+        let mut reads = vec![FxHashSet::default(); n];
         for (b, &p) in state.piece.iter().enumerate() {
             if p == usize::MAX {
                 continue;
@@ -535,8 +536,8 @@ impl Module {
             }
         }
         // The values each piece defines on every way through it.
-        let mut defines = vec![HashSet::new(); n];
-        let mut every_way = HashMap::new();
+        let mut defines = vec![FxHashSet::default(); n];
+        let mut every_way = FxHashMap::default();
         for &id in state.slots.keys() {
             if entry_phis.contains(&id) {
                 continue;
@@ -556,24 +557,10 @@ impl Module {
         }
         // Live at each piece's entry: read in it, or live after it and not defined on every
         // way through it (a piece reads only values of other pieces).
-        let mut live = reads.clone();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for p in (0..n).rev() {
-                let mut now = reads[p].clone();
-                for &q in &next[p] {
-                    now.extend(live[q].iter().filter(|id| !defines[p].contains(*id)));
-                }
-                if now != live[p] {
-                    live[p] = now;
-                    changed = true;
-                }
-            }
-        }
+        let live = LiveAtEntries::new(state.slots.keys().copied(), &reads, &defines, &next);
         for &(p, edge, to) in exits {
             let mut saved: Vec<u32> =
-                defines[p].iter().copied().filter(|id| live[state.piece[to]].contains(id)).collect();
+                defines[p].iter().copied().filter(|&id| live.has(state.piece[to], id)).collect();
             // (in value order, so a translation does not depend on the hash tables' seeds)
             saved.sort_unstable();
             for id in saved {
@@ -590,7 +577,7 @@ impl Module {
             return true;
         }
         let p = piece_of[piece.entry];
-        let mut seen = HashSet::from([piece.entry]);
+        let mut seen = FxHashSet::from_iter([piece.entry]);
         let mut stack = vec![piece.entry];
         while let Some(b) = stack.pop() {
             for &to in successors(self.blocks[b].term).iter() {
@@ -607,8 +594,8 @@ impl Module {
     fn wave_pieces(&mut self, s: &WaveSchedule<'_>) -> Result<(Vec<Piece>, State), &'static str> {
         let reached = self.reached();
         let mut entries: Vec<_> = s.entries.iter().copied().filter(|&b| reached[b]).collect();
-        let mut waits = HashSet::new();
-        let mut resumes = HashSet::new();
+        let mut waits = FxHashSet::default();
+        let mut resumes = FxHashSet::default();
         let mut moved = vec![0; reached.len()];
         let barrier = self.func_ids.get("dx.op.barrier").copied();
         for (b, &reachable) in reached.iter().enumerate().skip(1) {
@@ -661,11 +648,11 @@ impl Module {
             State {
                 piece,
                 defs,
-                slots: HashMap::new(),
+                slots: FxHashMap::default(),
                 diet: crate::emit::slot_diet(),
                 writes: false,
-                body: HashMap::new(),
-                tail: HashMap::new(),
+                body: FxHashMap::default(),
+                tail: FxHashMap::default(),
                 at_tail: false,
             },
         ))
@@ -676,13 +663,13 @@ impl Module {
     fn build_pieces(
         &self,
         entries: &[usize],
-        waits: &HashSet<usize>,
+        waits: &FxHashSet<usize>,
     ) -> Result<(Vec<Piece>, Vec<usize>), (&'static str, Vec<usize>)> {
         let mut piece = vec![usize::MAX; self.blocks.len()];
         for (n, &entry) in entries.iter().enumerate() {
             piece[entry] = n;
         }
-        let entry_set: HashSet<_> = entries.iter().copied().collect();
+        let entry_set: FxHashSet<_> = entries.iter().copied().collect();
         let mut pieces = Vec::with_capacity(entries.len());
         for (n, &entry) in entries.iter().enumerate() {
             let mut stack = vec![entry];
@@ -729,11 +716,11 @@ impl Module {
     /// back to `all` unchanged.
     fn merged_pieces(
         &self,
-        starts: &HashSet<usize>,
+        starts: &FxHashSet<usize>,
         all: &[usize],
         all_pieces: &[Piece],
         all_piece: &[usize],
-        waits: &HashSet<usize>,
+        waits: &FxHashSet<usize>,
     ) -> (Vec<Piece>, Vec<usize>) {
         let mut chosen = starts.clone();
         loop {
@@ -785,8 +772,148 @@ impl Module {
     }
 }
 
+/// The values live at each piece's entry ([`live_at_entries`]), one bit per value.
+struct LiveAtEntries {
+    /// The bit of each value.
+    index: FxHashMap<u32, usize>,
+    /// The words of one piece's row.
+    words: usize,
+    rows: Vec<u64>,
+}
+
+impl LiveAtEntries {
+    /// `ids`: every value `reads` and `defines` hold, each once.
+    fn new(
+        ids: impl Iterator<Item = u32>,
+        reads: &[FxHashSet<u32>],
+        defines: &[FxHashSet<u32>],
+        next: &[Vec<usize>],
+    ) -> Self {
+        let index: FxHashMap<u32, usize> = ids.enumerate().map(|(k, id)| (id, k)).collect();
+        let words = index.len().div_ceil(64);
+        let bits = |sets: &[FxHashSet<u32>]| {
+            let mut m = vec![0u64; sets.len() * words];
+            for (p, set) in sets.iter().enumerate() {
+                for id in set {
+                    let k = index[id];
+                    m[p * words + k / 64] |= 1 << (k % 64);
+                }
+            }
+            m
+        };
+        let rows = live_at_entries(words, bits(reads), &bits(defines), next);
+        Self { index, words, rows }
+    }
+
+    /// Whether value `id` is live at the entry of piece `p`.
+    fn has(&self, p: usize, id: u32) -> bool {
+        let k = self.index[&id];
+        self.rows[p * self.words + k / 64] >> (k % 64) & 1 != 0
+    }
+}
+
+/// The least fixed point of `live[p] = reads[p] ∪ ⋃ (live[q] ∖ defines[p])` over the
+/// successors `q` in `next[p]`: one row of `words` words per piece, `reads` the start. A
+/// piece is visited again only after the row of one of its successors grew.
+fn live_at_entries(
+    words: usize,
+    mut live: Vec<u64>,
+    defines: &[u64],
+    next: &[Vec<usize>],
+) -> Vec<u64> {
+    let n = next.len();
+    let mut preds = vec![Vec::new(); n];
+    for (p, qs) in next.iter().enumerate() {
+        for &q in qs {
+            preds[q].push(p);
+        }
+    }
+    let mut queued = vec![true; n];
+    let mut todo: VecDeque<usize> = (0..n).rev().collect();
+    while let Some(p) = todo.pop_front() {
+        queued[p] = false;
+        let mut grew = false;
+        for &q in &next[p] {
+            for w in 0..words {
+                let add = live[q * words + w] & !defines[p * words + w] & !live[p * words + w];
+                live[p * words + w] |= add;
+                grew |= add != 0;
+            }
+        }
+        if grew {
+            for &r in &preds[p] {
+                if !queued[r] {
+                    queued[r] = true;
+                    todo.push_back(r);
+                }
+            }
+        }
+    }
+    live
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::fxhash::FxHashSet;
+
+    /// The rounds over every piece until nothing changed that `save_on_exits` ran before
+    /// [`super::live_at_entries`].
+    fn live_by_rounds(
+        reads: &[FxHashSet<u32>],
+        defines: &[FxHashSet<u32>],
+        next: &[Vec<usize>],
+    ) -> Vec<FxHashSet<u32>> {
+        let mut live = reads.to_vec();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for p in (0..reads.len()).rev() {
+                let mut now = reads[p].clone();
+                for &q in &next[p] {
+                    now.extend(live[q].iter().filter(|id| !defines[p].contains(*id)));
+                }
+                if now != live[p] {
+                    live[p] = now;
+                    changed = true;
+                }
+            }
+        }
+        live
+    }
+
+    #[test]
+    fn live_at_entries_is_the_fixed_point_of_the_rounds() {
+        let mut rng = crate::ir::random::Rng::new(0x5a7e);
+        let mut nonempty = 0;
+        for _ in 0..3000 {
+            let n = 1 + rng.below(12);
+            let slots = 1 + rng.below(150);
+            // (value ids that are not their bits, handed over in no order)
+            let id = |k: usize| k as u32 * 7 + 3;
+            let set = |rng: &mut crate::ir::random::Rng, dense: usize| -> FxHashSet<u32> {
+                (0..slots).filter(|_| rng.below(dense) == 0).map(id).collect()
+            };
+            let reads: Vec<FxHashSet<u32>> = (0..n).map(|_| set(&mut rng, 12)).collect();
+            let defines: Vec<FxHashSet<u32>> = (0..n).map(|_| set(&mut rng, 3)).collect();
+            let next: Vec<Vec<usize>> =
+                (0..n).map(|_| (0..rng.below(4)).map(|_| rng.below(n)).collect()).collect();
+            let mut ids: Vec<u32> = (0..slots).map(id).collect();
+            for k in (1..slots).rev() {
+                ids.swap(k, rng.below(k + 1));
+            }
+            let want = live_by_rounds(&reads, &defines, &next);
+            let live = super::LiveAtEntries::new(ids.iter().copied(), &reads, &defines, &next);
+            for (p, want) in want.iter().enumerate() {
+                for &v in &ids {
+                    assert_eq!(live.has(p, v), want.contains(&v), "value {v} at piece {p}");
+                }
+            }
+            nonempty += want.iter().zip(&reads).filter(|(l, r)| l.len() > r.len()).count();
+        }
+        // (liveness flows across pieces often enough to compare)
+        assert!(nonempty > 3000, "{nonempty} pieces with more live than read");
+    }
+
     #[test]
     fn a_long_schedule_keeps_one_slot_for_successive_values() {
         use super::*;
@@ -818,7 +945,7 @@ mod tests {
         module.schedule_wave64(WaveSchedule {
             body: pieces[0],
             entries: &pieces,
-            console_barriers: &HashSet::new(),
+            console_barriers: &FxHashSet::default(),
             leader,
             status_index: zero,
             waves: 2,
@@ -862,7 +989,7 @@ mod tests {
             let scheduled = module.schedule_wave64(WaveSchedule {
                 body: pieces[0],
                 entries: &pieces,
-                console_barriers: &HashSet::new(),
+                console_barriers: &FxHashSet::default(),
                 leader,
                 status_index: zero,
                 waves,
@@ -884,7 +1011,7 @@ mod tests {
         let result = module.schedule_wave64(WaveSchedule {
             body: entries[0],
             entries,
-            console_barriers: &HashSet::new(),
+            console_barriers: &FxHashSet::default(),
             leader,
             status_index: zero,
             waves: 2,
@@ -1161,7 +1288,7 @@ mod tests {
         let pieces = module.wave_pieces(&WaveSchedule {
             body: chain[0],
             entries: &chain,
-            console_barriers: &HashSet::new(),
+            console_barriers: &FxHashSet::default(),
             leader,
             status_index: zero,
             waves: 2,
@@ -1209,7 +1336,7 @@ mod tests {
         let built = module.wave_pieces(&WaveSchedule {
             body,
             entries: &[body, fenced, plain, join],
-            console_barriers: &HashSet::new(),
+            console_barriers: &FxHashSet::default(),
             leader: condition,
             status_index: zero,
             waves: 2,
@@ -1217,7 +1344,7 @@ mod tests {
         });
         crate::emit::TEST_SCHEDULED_LEAN.set(previous);
         let (pieces, state) = built.unwrap();
-        let entries: HashSet<_> = pieces.iter().map(|p| p.entry).collect();
+        let entries: FxHashSet<_> = pieces.iter().map(|p| p.entry).collect();
         assert!(entries.contains(&body) && entries.contains(&join));
         // every block of a piece reaches other pieces only through the piece's exit
         for (n, p) in pieces.iter().enumerate() {
@@ -1249,7 +1376,7 @@ mod tests {
         let result = module.schedule_wave64(WaveSchedule {
             body,
             entries: &[body],
-            console_barriers: &HashSet::new(),
+            console_barriers: &FxHashSet::default(),
             leader: condition,
             status_index: zero,
             waves: 2,

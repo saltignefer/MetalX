@@ -91,12 +91,26 @@
 //! ([`helper_drains_aliases`]). Nothing about the order or the lock
 //! changes: smaller holds; a job still reaches the helper only once the
 //! mailbox took its list ([`admit`]).
+//!
+//! `VICTORY_METAL_AHEAD_WAIT` (E7; unset or `yield` by default, `park`,
+//! `count`; [`ahead_wait`]): in `park` mode, [`yield_to_submit`] spins in
+//! `yield_now()` for at most [`PARK_SPIN_LIMIT`] (16) iterations and then
+//! sleeps in `std::thread::park_timeout` chunks of at most [`PARK_CHUNK`]
+//! up to [`YIELD_LIMIT`], woken via `Thread::unpark()` only when
+//! the helper has published `HELPER_PARKING` and `SUBMIT_WAITING` or
+//! `metal_deferred_ordinary_v3::INTENT` transitions to 0. [`back_off`]
+//! keeps its `yield_now()` loop: it has no wake source, and on Windows
+//! `park_timeout` sleeps whole milliseconds (std's `WaitOnAddress` timeout,
+//! rounded up), 20 to 60 times its 16–50 µs pauses.
+//! The helper still acquires the heaps lock only via `try_lock` and never
+//! blocks on a mutex: a bounded `park_timeout` is not a lock and adds no
+//! lock-order edge, and any lost wakeup is bounded by one [`PARK_CHUNK`].
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::metal_submit_plan::DeferredSlot;
@@ -117,6 +131,66 @@ const SMALL_FOR: u32 = 16;
 const ACQUIRE_TRIES: u32 = 64;
 const BACKOFF_FIRST: Duration = Duration::from_micros(2);
 const BACKOFF_MAX: Duration = Duration::from_micros(50);
+/// E7 (`VICTORY_METAL_AHEAD_WAIT=park`): `yield_now()` spins before parking
+/// in [`yield_to_submit`], and the longest `park_timeout` chunk (bounding any
+/// lost wakeup). Windows' `WaitOnAddress` (std's parker there) takes whole
+/// milliseconds and std rounds up, so any shorter chunk sleeps 1 ms anyway.
+const PARK_SPIN_LIMIT: u64 = 16;
+#[cfg(windows)]
+const PARK_CHUNK: Duration = Duration::from_millis(1);
+#[cfg(not(windows))]
+const PARK_CHUNK: Duration = Duration::from_micros(200);
+
+/// E7 (`VICTORY_METAL_AHEAD_WAIT`): how the helper waits for the submit thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AheadWait {
+    /// Unset or `yield`: exact baseline `yield_now()` spin, no E7 counters.
+    Yield,
+    /// `park`: bounded `park_timeout` woken by `unpark` + E7 counters.
+    Park,
+    /// `count`: baseline `yield_now()` spin + E7 counters.
+    Count,
+}
+
+impl AheadWait {
+    pub(crate) fn parse(value: Option<&str>) -> Option<Self> {
+        match value.map(str::trim) {
+            None | Some("" | "yield") => Some(Self::Yield),
+            Some("park") => Some(Self::Park),
+            Some("count") => Some(Self::Count),
+            Some(_) => None,
+        }
+    }
+
+    pub(crate) fn counts(self) -> bool {
+        matches!(self, Self::Park | Self::Count)
+    }
+}
+
+/// `VICTORY_METAL_AHEAD_WAIT` (E7, unset/`yield` by default), read once.
+pub(crate) fn ahead_wait() -> AheadWait {
+    static MODE: OnceLock<AheadWait> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = victory_flags::flag_var!("VICTORY_METAL_AHEAD_WAIT");
+        let mode = AheadWait::parse(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = value.as_deref().unwrap_or_default(),
+                "VICTORY_METAL_AHEAD_WAIT not understood (yield, park, count): using yield");
+            AheadWait::Yield
+        });
+        match mode {
+            AheadWait::Yield => {}
+            AheadWait::Park => tracing::info!(
+                spin_limit = PARK_SPIN_LIMIT,
+                chunk_us = PARK_CHUNK.as_micros() as u64,
+                "Metal: refresh-ahead waits with bounded park_timeout + unpark (VICTORY_METAL_AHEAD_WAIT=park)"
+            ),
+            AheadWait::Count => tracing::info!(
+                "Metal: refresh-ahead yields as before with wait/backoff counters (VICTORY_METAL_AHEAD_WAIT=count)"
+            ),
+        }
+        mode
+    })
+}
 
 /// Refresh CPU reductions (`VICTORY_METAL_REFRESH_FAST`): on by default,
 /// `0` or `off` turns them off. Read once, including on the submit thread.
@@ -460,11 +534,28 @@ pub(crate) enum Count {
     RestEpochDropped,
     RestHitsAtSubmit,
     RestStaleAtSubmit,
+    /// E7 (`VICTORY_METAL_AHEAD_WAIT=park|count`): `park_timeout` calls and
+    /// their time, `unpark` wakes delivered to the helper, and `back_off`
+    /// `yield_now()` spins and total time.
+    AheadParks,
+    AheadParkNs,
+    AheadUnparks,
+    AheadBackoffYields,
+    AheadBackoffNs,
 }
 
-const COUNTS: usize = 56;
+const COUNTS: usize = 61;
 /// The first count of `VICTORY_METAL_AHEAD_REST_WRITE`: printed only with it on.
 const FIRST_REST: Count = Count::RestOffered;
+/// The first count of `VICTORY_METAL_AHEAD_WAIT=park|count`: printed only then.
+const FIRST_WAIT: Count = Count::AheadParks;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountUnit {
+    Raw,
+    MsFromNs,
+    UsFromNs,
+}
 
 impl Count {
     const ALL: [Self; COUNTS] = [
@@ -480,67 +571,74 @@ impl Count {
         Self::RestOffered, Self::RestBatches, Self::RestWritten, Self::RestPublished, Self::RestFresh,
         Self::RestSkippedPool, Self::RestRefused, Self::RestYielded, Self::RestLeft, Self::RestEpochDropped,
         Self::RestHitsAtSubmit, Self::RestStaleAtSubmit,
+        Self::AheadParks, Self::AheadParkNs, Self::AheadUnparks, Self::AheadBackoffYields, Self::AheadBackoffNs,
     ];
 
-    /// The key on the line; times in nanoseconds print as milliseconds.
-    fn key(self) -> (&'static str, bool) {
+    /// The key on the line and how its raw value is formatted.
+    fn key(self) -> (&'static str, CountUnit) {
+        use CountUnit::{MsFromNs, Raw, UsFromNs};
         match self {
-            Self::Jobs => ("ahead_jobs", false),
-            Self::Dropped => ("ahead_dropped", false),
-            Self::Late => ("ahead_late", false),
-            Self::Slots => ("ahead_slots", false),
-            Self::Buffer => ("ahead_buffer_slots", false),
-            Self::Fresh => ("ahead_fresh", false),
-            Self::Resolved => ("ahead_resolved", false),
-            Self::Published => ("ahead_published", false),
-            Self::PublishedRange => ("ahead_published_range", false),
-            Self::PublishedGlobal => ("ahead_published_global", false),
-            Self::EntriesChanged => ("ahead_entries_changed", false),
-            Self::HitsAtSubmit => ("ahead_hits_at_submit", false),
-            Self::StaleAtSubmit => ("ahead_stale_at_submit", false),
-            Self::Batches => ("ahead_batches", false),
-            Self::Yields => ("ahead_yields", false),
-            Self::AheadWaitNs => ("heaps_wait_ahead_ms", true),
-            Self::AheadBusyNs => ("ahead_busy_ms", true),
-            Self::SubmitLocks => ("heaps_locks_submit", false),
-            Self::SubmitWaitNs => ("heaps_wait_submit_ms", true),
-            Self::HitChecks => ("hit_checks_sampled", false),
-            Self::HitCheckNs => ("hit_check_sampled_ms", true),
-            Self::CopiesKept => ("slot_copies_kept", false),
-            Self::CopyKeptBytes => ("slot_copy_kept_bytes", false),
-            Self::SkippedPoolScope => ("ahead_skipped_pool_scope", false),
-            Self::PoolOffered => ("ahead_pool_offered", false),
-            Self::PoolWritten => ("ahead_pool_written", false),
-            Self::PoolPublished => ("ahead_pool_published", false),
-            Self::PoolRest => ("ahead_pool_rest", false),
-            Self::PoolEpochDropped => ("ahead_pool_epoch_dropped", false),
-            Self::HeldNs => ("ahead_held_ms", true),
-            Self::VerifyChecked => ("ahead_pool_verify_checked", false),
-            Self::VerifyMismatch => ("ahead_pool_verify_mismatch", false),
-            Self::VerifyRaced => ("ahead_pool_verify_raced", false),
-            Self::SubmitWaitMaxNs => ("heaps_wait_submit_max_ms", true),
-            Self::ParrecPredicted => ("parrec_predicted", false),
-            Self::ParrecChecked => ("parrec_checked", false),
-            Self::ParrecMatch => ("parrec_match", false),
-            Self::ParrecMismatch => ("parrec_mismatch", false),
-            Self::ParrecMoved => ("parrec_moved", false),
-            Self::ParrecOtherKey => ("parrec_other_key", false),
-            Self::ParrecExpired => ("parrec_expired", false),
-            Self::PriorityTries => ("ahead_priority_tries", false),
-            Self::PriorityAbandoned => ("ahead_priority_abandoned", false),
-            Self::SmallBatches => ("ahead_small_batches", false),
-            Self::RestOffered => ("ahead_rest_offered", false),
-            Self::RestBatches => ("ahead_rest_batches", false),
-            Self::RestWritten => ("ahead_rest_written", false),
-            Self::RestPublished => ("ahead_rest_published", false),
-            Self::RestFresh => ("ahead_rest_fresh", false),
-            Self::RestSkippedPool => ("ahead_rest_skipped_pool", false),
-            Self::RestRefused => ("ahead_rest_refused", false),
-            Self::RestYielded => ("ahead_rest_yielded", false),
-            Self::RestLeft => ("ahead_rest_left", false),
-            Self::RestEpochDropped => ("ahead_rest_epoch_dropped", false),
-            Self::RestHitsAtSubmit => ("ahead_rest_hits_at_submit", false),
-            Self::RestStaleAtSubmit => ("ahead_rest_stale_at_submit", false),
+            Self::Jobs => ("ahead_jobs", Raw),
+            Self::Dropped => ("ahead_dropped", Raw),
+            Self::Late => ("ahead_late", Raw),
+            Self::Slots => ("ahead_slots", Raw),
+            Self::Buffer => ("ahead_buffer_slots", Raw),
+            Self::Fresh => ("ahead_fresh", Raw),
+            Self::Resolved => ("ahead_resolved", Raw),
+            Self::Published => ("ahead_published", Raw),
+            Self::PublishedRange => ("ahead_published_range", Raw),
+            Self::PublishedGlobal => ("ahead_published_global", Raw),
+            Self::EntriesChanged => ("ahead_entries_changed", Raw),
+            Self::HitsAtSubmit => ("ahead_hits_at_submit", Raw),
+            Self::StaleAtSubmit => ("ahead_stale_at_submit", Raw),
+            Self::Batches => ("ahead_batches", Raw),
+            Self::Yields => ("ahead_yields", Raw),
+            Self::AheadWaitNs => ("heaps_wait_ahead_ms", MsFromNs),
+            Self::AheadBusyNs => ("ahead_busy_ms", MsFromNs),
+            Self::SubmitLocks => ("heaps_locks_submit", Raw),
+            Self::SubmitWaitNs => ("heaps_wait_submit_ms", MsFromNs),
+            Self::HitChecks => ("hit_checks_sampled", Raw),
+            Self::HitCheckNs => ("hit_check_sampled_ms", MsFromNs),
+            Self::CopiesKept => ("slot_copies_kept", Raw),
+            Self::CopyKeptBytes => ("slot_copy_kept_bytes", Raw),
+            Self::SkippedPoolScope => ("ahead_skipped_pool_scope", Raw),
+            Self::PoolOffered => ("ahead_pool_offered", Raw),
+            Self::PoolWritten => ("ahead_pool_written", Raw),
+            Self::PoolPublished => ("ahead_pool_published", Raw),
+            Self::PoolRest => ("ahead_pool_rest", Raw),
+            Self::PoolEpochDropped => ("ahead_pool_epoch_dropped", Raw),
+            Self::HeldNs => ("ahead_held_ms", MsFromNs),
+            Self::VerifyChecked => ("ahead_pool_verify_checked", Raw),
+            Self::VerifyMismatch => ("ahead_pool_verify_mismatch", Raw),
+            Self::VerifyRaced => ("ahead_pool_verify_raced", Raw),
+            Self::SubmitWaitMaxNs => ("heaps_wait_submit_max_ms", MsFromNs),
+            Self::ParrecPredicted => ("parrec_predicted", Raw),
+            Self::ParrecChecked => ("parrec_checked", Raw),
+            Self::ParrecMatch => ("parrec_match", Raw),
+            Self::ParrecMismatch => ("parrec_mismatch", Raw),
+            Self::ParrecMoved => ("parrec_moved", Raw),
+            Self::ParrecOtherKey => ("parrec_other_key", Raw),
+            Self::ParrecExpired => ("parrec_expired", Raw),
+            Self::PriorityTries => ("ahead_priority_tries", Raw),
+            Self::PriorityAbandoned => ("ahead_priority_abandoned", Raw),
+            Self::SmallBatches => ("ahead_small_batches", Raw),
+            Self::RestOffered => ("ahead_rest_offered", Raw),
+            Self::RestBatches => ("ahead_rest_batches", Raw),
+            Self::RestWritten => ("ahead_rest_written", Raw),
+            Self::RestPublished => ("ahead_rest_published", Raw),
+            Self::RestFresh => ("ahead_rest_fresh", Raw),
+            Self::RestSkippedPool => ("ahead_rest_skipped_pool", Raw),
+            Self::RestRefused => ("ahead_rest_refused", Raw),
+            Self::RestYielded => ("ahead_rest_yielded", Raw),
+            Self::RestLeft => ("ahead_rest_left", Raw),
+            Self::RestEpochDropped => ("ahead_rest_epoch_dropped", Raw),
+            Self::RestHitsAtSubmit => ("ahead_rest_hits_at_submit", Raw),
+            Self::RestStaleAtSubmit => ("ahead_rest_stale_at_submit", Raw),
+            Self::AheadParks => ("ahead_parks", Raw),
+            Self::AheadParkNs => ("ahead_park_us", UsFromNs),
+            Self::AheadUnparks => ("ahead_unparks", Raw),
+            Self::AheadBackoffYields => ("ahead_backoff_yields", Raw),
+            Self::AheadBackoffNs => ("ahead_backoff_us", UsFromNs),
         }
     }
 }
@@ -563,11 +661,11 @@ impl Counters {
     }
 
     /// The counters since the last call, as one line; the
-    /// `VICTORY_METAL_AHEAD_REST_WRITE` counts only with `rest` (then at the
-    /// end). Without `rest` they are neither printed nor taken: nothing
-    /// adds to them then ([`rest_write`] off), so the line costs no more
-    /// than before C2.
-    fn take_line(&self, head: std::fmt::Arguments<'_>, ahead: bool, rest: bool) -> String {
+    /// `VICTORY_METAL_AHEAD_REST_WRITE` counts only with `rest`, and the
+    /// `VICTORY_METAL_AHEAD_WAIT=park|count` counts only with `wait_counts`
+    /// (at the end). Without them they are neither printed nor taken, so the
+    /// off path costs no more than before.
+    fn take_line(&self, head: std::fmt::Arguments<'_>, ahead: bool, rest: bool, wait_counts: bool) -> String {
         let take = |slot: &AtomicU64| slot.swap(0, Ordering::Relaxed);
         let mut out = String::with_capacity(1024);
         let _ = write!(out, "MetalRefreshAhead {head} ahead={}", u8::from(ahead));
@@ -580,12 +678,20 @@ impl Counters {
                 let _ = write!(out, " pre_{name}_{key}={}", take(&self.misses[role][i]));
             }
         }
-        let shown = if rest { Count::ALL.len() } else { FIRST_REST as usize };
-        for count in &Count::ALL[..shown] {
-            let (key, ns) = count.key();
-            let n = take(&self.counts[*count as usize]);
-            if ns { let _ = write!(out, " {key}={:.3}", n as f64 / 1e6); } else { let _ = write!(out, " {key}={n}"); }
-        }
+        let mut write_slice = |slice: &[Count]| {
+            for count in slice {
+                let (key, unit) = count.key();
+                let n = take(&self.counts[*count as usize]);
+                match unit {
+                    CountUnit::Raw => { let _ = write!(out, " {key}={n}"); }
+                    CountUnit::MsFromNs => { let _ = write!(out, " {key}={:.3}", n as f64 / 1e6); }
+                    CountUnit::UsFromNs => { let _ = write!(out, " {key}={}", n / 1_000); }
+                }
+            }
+        };
+        write_slice(&Count::ALL[..FIRST_REST as usize]);
+        if rest { write_slice(&Count::ALL[FIRST_REST as usize..FIRST_WAIT as usize]); }
+        if wait_counts { write_slice(&Count::ALL[FIRST_WAIT as usize..]); }
         out
     }
 }
@@ -646,7 +752,7 @@ pub(crate) fn sample_check() -> bool {
 
 /// The line for one frame profile window, or `None` without the counters.
 pub(crate) fn take_line(frame: u64, frames: u64) -> Option<String> {
-    counting().then(|| COUNTERS.take_line(format_args!("frame={frame} frames={frames}"), enabled(), rest_write()))
+    counting().then(|| COUNTERS.take_line(format_args!("frame={frame} frames={frames}"), enabled(), rest_write(), ahead_wait().counts()))
 }
 
 /// Without the frame profile the helper logs its counters itself, every few seconds.
@@ -656,7 +762,7 @@ fn log_unprofiled(last: &mut Instant) {
     let secs = last.elapsed().as_secs_f64();
     *last = Instant::now();
     let frame = crate::frame::current();
-    tracing::info!("{}", COUNTERS.take_line(format_args!("frame={frame} window_s={secs:.2}"), true, rest_write()));
+    tracing::info!("{}", COUNTERS.take_line(format_args!("frame={frame} window_s={secs:.2}"), true, rest_write(), ahead_wait().counts()));
 }
 
 /// A slot a queued draw or dispatch reads: heap, index, descriptor handle.
@@ -854,6 +960,27 @@ impl Drop for ShadowCheck {
 }
 
 static SUBMIT_WAITING: AtomicU32 = AtomicU32::new(0);
+/// E7 (`VICTORY_METAL_AHEAD_WAIT=park`): `metal-refresh-ahead`'s thread handle,
+/// stored once on thread start, and whether it is currently parked/about to park.
+static HELPER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+static HELPER_PARKING: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the helper thread if it published `HELPER_PARKING` before parking.
+/// Outside `park` mode nothing publishes it: no fence, one byte load. In
+/// `park` mode a release while the helper is not parking pays the fence and
+/// one load, no syscall. Callers must have decremented their wait flag with
+/// `Release` before calling this; the `SeqCst` fence pairs with the helper's
+/// `SeqCst` fence after storing `HELPER_PARKING`.
+pub(crate) fn wake_helper() {
+    if ahead_wait() != AheadWait::Park { return; }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if HELPER_PARKING.load(Ordering::Acquire)
+        && let Some(thread) = HELPER_THREAD.get()
+    {
+        thread.unpark();
+        count(Count::AheadUnparks, 1);
+    }
+}
 
 /// While held, the helper leaves the heaps lock to the submit thread.
 /// Raising is a count, so guards nest (the boundary's inside a waiting
@@ -861,7 +988,11 @@ static SUBMIT_WAITING: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct SubmitWants(());
 
 impl Drop for SubmitWants {
-    fn drop(&mut self) { SUBMIT_WAITING.fetch_sub(1, Ordering::AcqRel); }
+    fn drop(&mut self) {
+        if SUBMIT_WAITING.fetch_sub(1, Ordering::AcqRel) == 1 {
+            wake_helper();
+        }
+    }
 }
 
 fn raise() -> SubmitWants {
@@ -874,6 +1005,65 @@ pub(crate) fn submit_wants() -> Option<SubmitWants> {
     enabled().then(raise)
 }
 
+struct ParkingGuard<'a>(&'a AtomicBool);
+
+impl Drop for ParkingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Outcome of one [`yield_to_submit_park_in`] wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ParkWaitStats {
+    saw: bool,
+    yields: u64,
+    parks: u64,
+    park_ns: u64,
+}
+
+/// E7 `park` path of [`yield_to_submit`], parameterized for unit tests.
+/// Spins in `yield_now()` up to [`PARK_SPIN_LIMIT`] times, then parks in
+/// [`PARK_CHUNK`] slices up to `limit`, using a `SeqCst` publish-then-recheck
+/// against `submit_waiting` and `intent` so a concurrent clear on the submit
+/// thread cannot miss `helper_parking` without the helper seeing the clear.
+fn yield_to_submit_park_in(
+    submit_waiting: &AtomicU32,
+    intent: &AtomicU32,
+    helper_parking: &AtomicBool,
+    cancelled: impl Fn() -> bool,
+    start: Instant,
+    limit: Duration,
+) -> ParkWaitStats {
+    let mut stats = ParkWaitStats::default();
+    loop {
+        let waiting = submit_waiting.load(Ordering::Acquire) != 0;
+        let has_intent = intent.load(Ordering::Relaxed) != 0;
+        if !(waiting || has_intent) { break; }
+        let elapsed = start.elapsed();
+        if elapsed >= limit { break; }
+        stats.saw |= waiting;
+        if cancelled() { break; }
+        if stats.yields < PARK_SPIN_LIMIT {
+            std::thread::yield_now();
+            stats.yields += 1;
+        } else {
+            let chunk = (limit - elapsed).min(PARK_CHUNK);
+            helper_parking.store(true, Ordering::Release);
+            let _clear = ParkingGuard(helper_parking);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let still_waiting = submit_waiting.load(Ordering::Acquire) != 0;
+            let still_intent = intent.load(Ordering::Acquire) != 0;
+            stats.saw |= still_waiting;
+            if !(still_waiting || still_intent) || cancelled() { break; }
+            std::thread::park_timeout(chunk);
+            stats.parks += 1;
+            stats.park_ns += start.elapsed().saturating_sub(elapsed).as_nanos() as u64;
+        }
+    }
+    stats
+}
+
 /// Before the helper locks the heaps: let a waiting submit thread go
 /// first, for at most [`YIELD_LIMIT`]. Whether it was seen waiting.
 /// W12-243 `VICTORY_METAL_DEFERRED_ORDINARY_V3=1`: a submit thread's
@@ -884,6 +1074,20 @@ pub(crate) fn yield_to_submit(job: u64) -> bool {
     use super::metal_deferred_ordinary_v3::intent_now;
     let fast = refresh_fast() || refresh_yield();
     let start = Instant::now();
+    if ahead_wait() == AheadWait::Park {
+        let stats = yield_to_submit_park_in(
+            &SUBMIT_WAITING,
+            super::metal_deferred_ordinary_v3::intent_atomic(),
+            &HELPER_PARKING,
+            || fast && taken(job),
+            start,
+            YIELD_LIMIT,
+        );
+        count(Count::Yields, stats.yields);
+        count(Count::AheadParks, stats.parks);
+        count(Count::AheadParkNs, stats.park_ns);
+        return stats.saw;
+    }
     let mut yields = 0;
     let mut saw = false;
     loop {
@@ -1049,11 +1253,23 @@ pub(crate) fn acquire_politely<G>(waiting: impl Fn() -> bool, cancelled: impl Fn
 }
 
 /// Lets other threads run for about `pause` (at most [`BACKOFF_MAX`]):
-/// short sleeps are coarse on Windows, so this yields in a loop.
+/// short sleeps are coarse on Windows (a `park_timeout` there sleeps whole
+/// milliseconds), so this yields in a loop in every mode; `park` and
+/// `count` count the yields and the time.
 fn back_off(pause: Duration) {
+    back_off_for(ahead_wait(), pause);
+}
+
+fn back_off_for(wait: AheadWait, pause: Duration) {
     let start = Instant::now();
+    let mut yields = 0u64;
     while start.elapsed() < pause {
         std::thread::yield_now();
+        yields += 1;
+    }
+    if wait.counts() {
+        count(Count::AheadBackoffYields, yields);
+        count(Count::AheadBackoffNs, start.elapsed().as_nanos() as u64);
     }
 }
 
@@ -1725,6 +1941,7 @@ pub(crate) fn offer(job: u64, mode: Mode, slots: Vec<AheadSlot>, holds: Vec<crat
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(QUEUE);
         std::thread::Builder::new().name("metal-refresh-ahead".into()).spawn(move || {
+            let _ = HELPER_THREAD.set(std::thread::current());
             // VICTORY_THREAD_PRECEDENCE=1|2: HIGHEST, otherwise unchanged; then the
             // QoS class VICTORY_METAL_THREAD_QOS asks for, as on every backend thread.
             use crate::backend::metal_submit_threads::{Live, OwnThread, own_thread_started};
@@ -2127,7 +2344,7 @@ mod tests {
         counters.misses[0][StampMiss::Range(Some(BumpSource::Copy)).index()].store(3, Ordering::Relaxed);
         counters.bumps[BumpSource::Copy as usize].store(2, Ordering::Relaxed);
         counters.bump_bytes[BumpSource::Copy as usize].store(3 << 20, Ordering::Relaxed);
-        let line = counters.take_line(format_args!("frame=9 frames=1"), true, false);
+        let line = counters.take_line(format_args!("frame=9 frames=1"), true, false, false);
         assert!(line.starts_with("MetalRefreshAhead frame=9 frames=1 ahead=1 slot_bumps_copy=2 slot_bump_copy_mib=3.0 "), "{line}");
         for field in [" pre_submit_range_copy=3 ", " pre_ahead_range_copy=0 ", " ahead_hits_at_submit=7 ", " ahead_busy_ms=2.500 "] {
             assert!(line.contains(field), "{field} in {line}");
@@ -2144,7 +2361,7 @@ mod tests {
             let (_, value) = pair.split_once('=').expect(pair);
             assert!(value.parse::<f64>().is_ok(), "{pair}");
         }
-        let again = counters.take_line(format_args!("frame=10 frames=1"), false, false);
+        let again = counters.take_line(format_args!("frame=10 frames=1"), false, false, false);
         assert!(again.contains(" ahead=0 ") && again.contains(" ahead_hits_at_submit=0 "), "{again}");
     }
 
@@ -2283,21 +2500,21 @@ mod tests {
     #[test]
     fn rest_counts_print_only_with_the_switch() {
         let counters = Counters::new();
-        for (i, count) in Count::ALL[FIRST_REST as usize..].iter().enumerate() {
+        for (i, count) in Count::ALL[FIRST_REST as usize..FIRST_WAIT as usize].iter().enumerate() {
             counters.counts[*count as usize].store(100 + i as u64, Ordering::Relaxed);
         }
-        let off = counters.take_line(format_args!("frame=1 frames=1"), true, false);
+        let off = counters.take_line(format_args!("frame=1 frames=1"), true, false, false);
         assert!(!off.contains("ahead_rest_"), "{off}");
         assert!(off.ends_with(" ahead_small_batches=0"), "{off}");
-        for (i, count) in Count::ALL[FIRST_REST as usize..].iter().enumerate() {
+        for (i, count) in Count::ALL[FIRST_REST as usize..FIRST_WAIT as usize].iter().enumerate() {
             assert_eq!(counters.counts[*count as usize].load(Ordering::Relaxed), 100 + i as u64, "{count:?} untouched while off");
         }
-        for count in &Count::ALL[FIRST_REST as usize..] {
+        for count in &Count::ALL[FIRST_REST as usize..FIRST_WAIT as usize] {
             counters.counts[*count as usize].store(0, Ordering::Relaxed);
         }
         counters.counts[Count::RestWritten as usize].store(5, Ordering::Relaxed);
         counters.counts[Count::RestHitsAtSubmit as usize].store(4, Ordering::Relaxed);
-        let on = counters.take_line(format_args!("frame=2 frames=1"), true, true);
+        let on = counters.take_line(format_args!("frame=2 frames=1"), true, true, false);
         assert!(on.ends_with(" ahead_small_batches=0 ahead_rest_offered=0 ahead_rest_batches=0 ahead_rest_written=5 \
             ahead_rest_published=0 ahead_rest_fresh=0 ahead_rest_skipped_pool=0 ahead_rest_refused=0 ahead_rest_yielded=0 \
             ahead_rest_left=0 ahead_rest_epoch_dropped=0 ahead_rest_hits_at_submit=4 ahead_rest_stale_at_submit=0"), "{on}");
@@ -2808,33 +3025,191 @@ mod tests {
         assert_eq!(seen, slots, "every slot served once, in order");
     }
 
-    /// W12-159 micro-benchmark (`--ignored`, release): the helper serves
+    /// E7: `VICTORY_METAL_AHEAD_WAIT` parsing and default.
+    #[test]
+    fn ahead_wait_parses_from_the_switch_and_defaults_to_yield() {
+        for value in [None, Some(""), Some("yield"), Some(" yield ")] {
+            assert_eq!(AheadWait::parse(value), Some(AheadWait::Yield), "{value:?}");
+        }
+        assert_eq!(AheadWait::parse(Some("park")), Some(AheadWait::Park));
+        assert_eq!(AheadWait::parse(Some(" park ")), Some(AheadWait::Park));
+        assert_eq!(AheadWait::parse(Some("count")), Some(AheadWait::Count));
+        assert_eq!(AheadWait::parse(Some(" count ")), Some(AheadWait::Count));
+        for bad in ["0", "1", "on", "off", "PARK", "spin"] {
+            assert_eq!(AheadWait::parse(Some(bad)), None, "{bad:?}");
+        }
+        assert!(!AheadWait::Yield.counts());
+        assert!(AheadWait::Park.counts() && AheadWait::Count.counts());
+        if victory_flags::flag_var_os!("VICTORY_METAL_AHEAD_WAIT").is_none() {
+            assert_eq!(ahead_wait(), AheadWait::Yield);
+        }
+    }
+
+    /// E7: the five wait/backoff counters print only with `park`/`count` and
+    /// format `_us` as integer microseconds from accumulated nanoseconds.
+    #[test]
+    fn wait_counts_print_only_in_park_and_count_modes() {
+        let counters = Counters::new();
+        counters.counts[Count::AheadParks as usize].store(3, Ordering::Relaxed);
+        counters.counts[Count::AheadParkNs as usize].store(450_500, Ordering::Relaxed);
+        counters.counts[Count::AheadUnparks as usize].store(2, Ordering::Relaxed);
+        counters.counts[Count::AheadBackoffYields as usize].store(11, Ordering::Relaxed);
+        counters.counts[Count::AheadBackoffNs as usize].store(82_900, Ordering::Relaxed);
+
+        let off = counters.take_line(format_args!("frame=1 frames=1"), true, false, false);
+        assert!(!off.contains("ahead_parks="), "{off}");
+        assert_eq!(counters.counts[Count::AheadParks as usize].load(Ordering::Relaxed), 3, "untouched while off");
+
+        let on = counters.take_line(format_args!("frame=2 frames=1"), true, false, true);
+        assert!(
+            on.ends_with(" ahead_small_batches=0 ahead_parks=3 ahead_park_us=450 ahead_unparks=2 ahead_backoff_yields=11 ahead_backoff_us=82"),
+            "{on}"
+        );
+        for pair in on.split(' ').skip(1) {
+            let (_, value) = pair.split_once('=').expect(pair);
+            assert!(value.parse::<f64>().is_ok(), "{pair}");
+        }
+        for count in &Count::ALL[FIRST_WAIT as usize..] {
+            assert_eq!(counters.counts[*count as usize].load(Ordering::Relaxed), 0, "{count:?} reset");
+        }
+
+        let both = counters.take_line(format_args!("frame=3 frames=1"), true, true, true);
+        assert!(both.contains(" ahead_rest_stale_at_submit=0 ahead_parks=0 ahead_park_us=0 ahead_unparks=0 ahead_backoff_yields=0 ahead_backoff_us=0"), "{both}");
+    }
+
+    /// E7: helper in `park` mode exits promptly (within one chunk) when
+    /// `SUBMIT_WAITING` or `INTENT` clears and wakes it, and even without an
+    /// `unpark` (simulated lost wakeup) exits after at most one `PARK_CHUNK`.
+    #[test]
+    fn park_wait_exits_within_one_chunk_after_flag_clears() {
+        for (use_intent, send_unpark) in [(false, true), (true, true), (false, false)] {
+            let waiting = std::sync::Arc::new(AtomicU32::new(u32::from(!use_intent)));
+            let intent = std::sync::Arc::new(AtomicU32::new(u32::from(use_intent)));
+            let parking = std::sync::Arc::new(AtomicBool::new(false));
+            // Large limit so a missed wake would clearly stand out even on a loaded host.
+            let limit = Duration::from_secs(2);
+
+            let (w, i, p) = (std::sync::Arc::clone(&waiting), std::sync::Arc::clone(&intent), std::sync::Arc::clone(&parking));
+            let helper = std::thread::spawn(move || {
+                let stats = yield_to_submit_park_in(&w, &i, &p, || false, Instant::now(), limit);
+                (stats, Instant::now())
+            });
+
+            // Wait until the helper finishes its 16 yield_now spins and publishes parking.
+            let spin_wait = Instant::now();
+            while !parking.load(Ordering::SeqCst) {
+                assert!(spin_wait.elapsed() < Duration::from_secs(1), "helper never entered park phase");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+
+            let cleared_at = Instant::now();
+            let flag = if use_intent { &intent } else { &waiting };
+            if flag.fetch_sub(1, Ordering::SeqCst) == 1 && send_unpark && parking.load(Ordering::SeqCst) {
+                helper.thread().unpark();
+            }
+
+            let (stats, exited_at) = helper.join().unwrap();
+            let wake_delay = exited_at.saturating_duration_since(cleared_at);
+            assert_eq!(stats.saw, !use_intent, "intent alone must not count as saw_submit");
+            assert_eq!(stats.yields, PARK_SPIN_LIMIT);
+            assert!(stats.parks >= 1, "expected at least one park call: {stats:?}");
+            // Must exit far before the 2 s limit (proving unpark or 1-chunk bound worked).
+            assert!(
+                wake_delay < Duration::from_millis(50),
+                "use_intent={use_intent} send_unpark={send_unpark}: wake_delay={wake_delay:?} stats={stats:?}"
+            );
+            assert!(!parking.load(Ordering::SeqCst), "parking flag must be cleared on exit");
+        }
+    }
+
+    /// E7: with the flag held, `park` mode spins at most `PARK_SPIN_LIMIT`
+    /// times, parks in bounded chunks, and exits once `YIELD_LIMIT` elapses.
+    #[test]
+    fn park_wait_with_flag_held_stops_at_yield_limit() {
+        let waiting = AtomicU32::new(1);
+        let intent = AtomicU32::new(0);
+        let parking = AtomicBool::new(false);
+
+        let started = Instant::now();
+        let stats = yield_to_submit_park_in(&waiting, &intent, &parking, || false, started, YIELD_LIMIT);
+        let elapsed = started.elapsed();
+
+        assert!(stats.saw);
+        assert!(stats.yields <= PARK_SPIN_LIMIT, "at most 16 yield_now spins, got {}", stats.yields);
+        assert!(elapsed >= YIELD_LIMIT, "exited early: {elapsed:?}");
+        // On a shared host, OS timer slack can add a few milliseconds; never hang.
+        assert!(elapsed < YIELD_LIMIT + Duration::from_millis(50), "waited too long: {elapsed:?}");
+        assert!(!parking.load(Ordering::SeqCst));
+    }
+
+    /// E7: `cancelled` (`fast && taken(job)`) stops `park` mode immediately.
+    #[test]
+    fn park_wait_exits_when_cancelled() {
+        let waiting = AtomicU32::new(1);
+        let intent = AtomicU32::new(0);
+        let parking = AtomicBool::new(false);
+        let stats = yield_to_submit_park_in(&waiting, &intent, &parking, || true, Instant::now(), YIELD_LIMIT);
+        assert_eq!(stats, ParkWaitStats { saw: true, yields: 0, parks: 0, park_ns: 0 });
+    }
+
+    /// E7: `back_off_for` never parks; only `park`/`count` count its yields.
+    #[test]
+    fn back_off_for_yields_and_counts_only_with_the_counters() {
+        let take_wait = || {
+            (
+                COUNTERS.counts[Count::AheadParks as usize].swap(0, Ordering::Relaxed),
+                COUNTERS.counts[Count::AheadParkNs as usize].swap(0, Ordering::Relaxed),
+                COUNTERS.counts[Count::AheadBackoffYields as usize].swap(0, Ordering::Relaxed),
+                COUNTERS.counts[Count::AheadBackoffNs as usize].swap(0, Ordering::Relaxed),
+            )
+        };
+        let _ = take_wait();
+
+        back_off_for(AheadWait::Yield, Duration::from_micros(20));
+        assert_eq!(take_wait(), (0, 0, 0, 0), "yield mode touches no E7 counters");
+
+        for wait in [AheadWait::Count, AheadWait::Park] {
+            back_off_for(wait, BACKOFF_MAX);
+            let (parks, park_ns, yields, backoff_ns) = take_wait();
+            assert_eq!((parks, park_ns), (0, 0), "{wait:?}: back_off never parks");
+            assert!(yields > 0 && backoff_ns >= BACKOFF_MAX.as_nanos() as u64, "{wait:?}: yields={yields} backoff_ns={backoff_ns}");
+        }
+    }
+
+    /// W12-159 / E7 micro-benchmark (`--ignored`, release): the helper serves
     /// jobs of 64 slots in holds of 32 (`BATCH`), each slot ~18 µs (a 581 µs
     /// hold, the M3 Max `ahead_heaps_hold_max_us`), taking the lock only by
     /// try_lock while the submit thread does not wait; the submit thread
     /// raises its flag, blocks on the lock and holds it 50 µs, every 300 µs.
-    /// Off: holds run whole. On: [`DemandCut`] ends them before the next slot.
+    /// Compares demand_yield off/on and E7 yield vs park wait.
     #[test]
     #[ignore]
     fn bench_demand_yield_submit_wait() {
-        use std::sync::atomic::AtomicBool;
         fn spin(d: Duration) { let t = Instant::now(); while t.elapsed() < d { std::hint::spin_loop(); } }
-        fn one(on: bool) -> (usize, u64, u64, u64, u64) {
+        fn one(on: bool, park: bool) -> (usize, u64, u64, u64, u64) {
             let lock = Mutex::new(());
             let waiting = AtomicU32::new(0);
+            let intent = AtomicU32::new(0);
+            let parking = AtomicBool::new(false);
+            let helper_thread: OnceLock<std::thread::Thread> = OnceLock::new();
             let stop = AtomicBool::new(false);
             let slots: Vec<u32> = (0..64).collect();
             let mut waits = Vec::new();
             let mut lock_ops = 0u64;
             std::thread::scope(|scope| {
                 let helper = scope.spawn(|| {
+                    let _ = helper_thread.set(std::thread::current());
                     let mut ops = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         let mut holds = Holds::with(&slots, true, false);
                         while !holds.done() && !stop.load(Ordering::Relaxed) {
                             holds.before_yield_sized(|| BATCH);
                             let guard = loop {
+                                if park && waiting.load(Ordering::Acquire) != 0 {
+                                    let _ = yield_to_submit_park_in(&waiting, &intent, &parking, || stop.load(Ordering::Relaxed), Instant::now(), YIELD_LIMIT);
+                                }
                                 if waiting.load(Ordering::Acquire) == 0 && let Ok(g) = lock.try_lock() { break g; }
+                                if stop.load(Ordering::Relaxed) { return ops; }
                                 std::thread::yield_now();
                             };
                             ops += 1;
@@ -2856,11 +3231,16 @@ mod tests {
                     let t = Instant::now();
                     let guard = lock.lock().unwrap();
                     waits.push(t.elapsed().as_micros() as u64);
-                    waiting.fetch_sub(1, Ordering::AcqRel);
+                    if waiting.fetch_sub(1, Ordering::SeqCst) == 1 && park && parking.load(Ordering::SeqCst)
+                        && let Some(th) = helper_thread.get()
+                    {
+                        th.unpark();
+                    }
                     spin(Duration::from_micros(50));
                     drop(guard);
                 }
                 stop.store(true, Ordering::Relaxed);
+                if let Some(th) = helper_thread.get() { th.unpark(); }
                 lock_ops = helper.join().unwrap();
             });
             waits.sort_unstable();
@@ -2868,9 +3248,14 @@ mod tests {
             println!("  helper holds: {lock_ops}");
             (n, waits.iter().sum::<u64>() / n as u64, waits[n / 2], waits[n * 99 / 100], *waits.last().unwrap())
         }
-        for on in [false, true, false, true] {
-            let (n, mean, p50, p99, max) = one(on);
-            println!("W12-159 bench demand_yield={on}: submit waits {n}, mean {mean} us, p50 {p50} us, p99 {p99} us, max {max} us");
+        for (on, park) in [(true, false), (true, true), (true, false), (true, true)] {
+            let mode = if park { "park" } else { "yield" };
+            let (n, mean, p50, p99, max) = one(on, park);
+            println!("E7 bench demand_yield={on} wait={mode}: submit waits {n}, mean {mean} us, p50 {p50} us, p99 {p99} us, max {max} us");
         }
     }
 }
+
+#[cfg(all(test, loom))]
+#[path = "metal_refresh_ahead_loom.rs"]
+mod loom_tests;

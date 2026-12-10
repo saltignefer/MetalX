@@ -1,4 +1,5 @@
-//! `VICTORY_METAL_EVICTED_FAST` (off by default): a provisional slot whose
+//! `VICTORY_METAL_EVICTED_FAST` (off by default; on Series S
+//! without native RT unset means `2`, see [`mode_for`]): a provisional slot whose
 //! texture only waits for its title memory to be mapped is parked, so the
 //! boundary's evicted and provisional pass (`hs_evicted_us`) does not check
 //! it again at every `heap_epoch` move.
@@ -29,10 +30,11 @@
 //!   ([`Refusal::Untracked`]). A reservation released (and its range
 //!   committed through `kernel.rs`) moves the generation;
 //! - a staging of that extent would queue nothing: its finest readable
-//!   level is no finer than the one published, and the texture is neither
-//!   dirty nor kept refreshing. Pages before the extent's end are readable
-//!   already; it grows only when that page is mapped. A smaller extent
-//!   stages no finer level.
+//!   level is no finer than the one published, it is not kept refreshing,
+//!   and (in mode `1`) the texture is not dirty — or (in mode `2`) no
+//!   subresource at `mip >= first` needs upload ([`dirty_hole_stages_nothing`]).
+//!   Pages before the extent's end are readable already; it grows only when
+//!   that page is mapped. A smaller extent stages no finer level.
 //!
 //! Everything else the full check reads is the texture's, woken as the
 //! index wakes it (`TextureWake`), `keep_refreshing` included.
@@ -49,6 +51,9 @@
 //!   one still noted must keep it (`skipped`; `mismatch` otherwise, WARN on
 //!   the first 8, must stay 0).
 //! - `1`: parked.
+//! - `2` (`DirtyHoles`): as `1`, and also parks a dirty texture with a hole
+//!   when every dirty or uninitialized subresource lies finer than the
+//!   readable mip boundary (`dirty_hole_stages_nothing`).
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::{Mutex, OnceLock};
@@ -59,13 +64,46 @@ pub(crate) enum Mode {
     Off,
     Shadow,
     On,
+    /// E5-b (`VICTORY_METAL_EVICTED_FAST=2`): as `On`, and also parks a dirty
+    /// texture with a hole when every dirty/uninitialized subresource lies
+    /// finer than the readable mip boundary (staging would build an empty plan).
+    DirtyHoles,
+}
+
+impl Mode {
+    pub(crate) fn parks(self) -> bool {
+        matches!(self, Self::On | Self::DirtyHoles)
+    }
+
+    pub(crate) fn allows_dirty_hole(self) -> bool {
+        self == Self::DirtyHoles
+    }
 }
 
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("shadow") => Mode::Shadow,
         Some("1" | "on") => Mode::On,
+        Some("2") => Mode::DirtyHoles,
         _ => Mode::Off,
+    }
+}
+
+/// Resolves `VICTORY_METAL_EVICTED_FAST` for `(console, rt)`: unset (or empty)
+/// defaults to [`Mode::DirtyHoles`] (mode `2`, E5-b) on Series S
+/// (`VICTORY_CONSOLE=series-s`) without native ray tracing (`VICTORY_RT != native`),
+/// while any explicit value keeps priority and Series X or native RT stay
+/// [`Mode::Off`] by default.
+pub(crate) fn mode_for(
+    value: Option<&str>,
+    console: crate::console::Console,
+    rt: crate::rt::Mode,
+) -> Mode {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty());
+    match trimmed {
+        Some(v) => parse(Some(v)),
+        None if super::metal_async_queue::series_default(None, console, rt) => Mode::DirtyHoles,
+        None => Mode::Off,
     }
 }
 
@@ -73,13 +111,32 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse(std::env::var("VICTORY_METAL_EVICTED_FAST").ok().as_deref());
+        let mode = mode_for(
+            std::env::var("VICTORY_METAL_EVICTED_FAST").ok().as_deref(),
+            crate::console::current(),
+            crate::rt::mode(),
+        );
         if mode != Mode::Off {
             tracing::info!(?mode, "Metal: provisional slots waiting for mapped title memory parked (VICTORY_METAL_EVICTED_FAST)");
             super::metal_lever_telemetry::activate(super::metal_lever_telemetry::Lever::EvictedFast);
         }
         mode
     })
+}
+
+/// E5-b (`VICTORY_METAL_EVICTED_FAST=2`): whether a dirty texture whose
+/// finest readable mip is `first` (with `published_first` already published)
+/// would build an empty upload plan — no readable mip finer than what is
+/// already published, and no subresource at `mip >= first` needing upload.
+#[cfg(any(windows, test))]
+pub(super) fn dirty_hole_stages_nothing(
+    validity: &super::metal_texture_content::Validity,
+    first: u32,
+    published_first: u32,
+    mips: u32,
+    slices: u32,
+) -> bool {
+    first >= published_first && !validity.any_upload(first, mips, slices, false)
 }
 
 /// What a slot parked on a hole waits for: `[memory, memory + len)`, its
@@ -201,6 +258,188 @@ mod tests {
         assert_eq!(parse(Some("shadow")), Mode::Shadow);
         assert_eq!(parse(Some(" 1 ")), Mode::On);
         assert_eq!(parse(Some("on")), Mode::On);
+        assert_eq!(parse(Some("2")), Mode::DirtyHoles);
+        assert_eq!(parse(Some(" 2 ")), Mode::DirtyHoles);
+        assert!(!Mode::Off.parks() && !Mode::Shadow.parks());
+        assert!(Mode::On.parks() && !Mode::On.allows_dirty_hole());
+        assert!(Mode::DirtyHoles.parks() && Mode::DirtyHoles.allows_dirty_hole());
+    }
+
+    #[test]
+    fn evicted_fast_defaults_dirty_holes_for_series_s_non_native_only() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        use crate::rt::Mode::{Log, Native, Off};
+
+        assert_eq!(mode_for(None, SeriesS, Off), Mode::DirtyHoles);
+        assert_eq!(mode_for(None, SeriesS, Log), Mode::DirtyHoles);
+        assert_eq!(mode_for(Some("  "), SeriesS, Off), Mode::DirtyHoles);
+        assert_eq!(mode_for(None, SeriesS, Native), Mode::Off);
+        assert_eq!(mode_for(None, SeriesX, Off), Mode::Off);
+        assert_eq!(mode_for(None, SeriesX, Log), Mode::Off);
+        assert_eq!(mode_for(None, SeriesX, Native), Mode::Off);
+        assert_eq!(mode_for(Some("0"), SeriesS, Off), Mode::Off);
+        assert_eq!(mode_for(Some("off"), SeriesS, Off), Mode::Off);
+        assert_eq!(mode_for(Some("shadow"), SeriesS, Off), Mode::Shadow);
+        assert_eq!(mode_for(Some("1"), SeriesS, Off), Mode::On);
+        assert_eq!(mode_for(Some("2"), SeriesX, Native), Mode::DirtyHoles);
+        assert_eq!(mode_for(Some("2"), SeriesS, Native), Mode::DirtyHoles);
+    }
+
+    /// E5-b (`VICTORY_METAL_EVICTED_FAST=2`):
+    /// - `dirty_hole_stages_nothing` rejects `first < published_first` and any
+    ///   dirty/uninitialized subresource at `mip >= first` (including non-zero slices);
+    /// - a dirty texture whose dirty subresources all lie finer than the
+    ///   readable mip boundary parks on its hole;
+    /// - a title write via `ChangeCounted::watched` + `lock_mut` into the
+    ///   readable part wakes the parked slot automatically (without manual
+    ///   `wake.changed()`) and causes `hole_key` + `dirty_hole_stages_nothing`
+    ///   to refuse re-parking with `WouldStage`;
+    /// - a range epoch move wakes it;
+    /// - a commit outside xmem (`tracked == false`) refuses with `Untracked`.
+    #[test]
+    fn dirty_hole_parks_wakes_on_readable_write_or_epoch_and_refuses_untracked() {
+        use super::super::metal_provisional::{
+            ChangeCounted, ProvisionalSlots, Refusal as ProvRefusal, TextureFacts, TextureWake,
+            WakeQueue, only_the_hole, only_the_hole_or_dirty, park_or_refusal, refusal,
+        };
+        use super::super::metal_texture_content::Validity;
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        // 5 mips, 2 slices; mips 0..2 are unreadable (finer than readable first = 2).
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 2,
+            mips: 5,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .unwrap();
+        let mut validity = Validity::new(&layout, 2);
+        // Publish mips 2..5 across both slices as initialized & clean.
+        for slice in 0..2 {
+            for mip in 2..5 {
+                validity.uploaded(mip, slice, 1);
+            }
+        }
+        // Title writes only into mip 0, slice 0 (unreadable, < first = 2).
+        let mip0 = validity.sub_range(0, 0).unwrap();
+        assert!(validity.written(mip0.start..mip0.start + 16));
+        assert!(validity.dirty_from(0));
+
+        // Direct checks of the production predicate `dirty_hole_stages_nothing`:
+        assert!(
+            dirty_hole_stages_nothing(&validity, 2, 2, 5, 2),
+            "first == published_first with only unreadable mip 0 dirty stages nothing"
+        );
+        assert!(
+            !dirty_hole_stages_nothing(&validity, 1, 2, 5, 2),
+            "first < published_first would stage a finer mip"
+        );
+        // Even when mip 1 is already clean in `validity` (`any_upload(1, ..) == false`),
+        // `first < published_first` must still return false so the finer mip is published.
+        let mut clean_finer = Validity::new(&layout, 2);
+        for slice in 0..2 {
+            for mip in 1..5 {
+                clean_finer.uploaded(mip, slice, 1);
+            }
+        }
+        assert!(!clean_finer.any_upload(1, 5, 2, false));
+        assert!(
+            !dirty_hole_stages_nothing(&clean_finer, 1, 2, 5, 2),
+            "clean mip finer than published_first must still fail first >= published_first"
+        );
+        // Dirtying slice 1 at mip 2 must be detected when slices == 2.
+        let mip2_s1 = validity.sub_range(2, 1).unwrap();
+        assert!(validity.written(mip2_s1.start..mip2_s1.start + 16));
+        assert!(
+            !dirty_hole_stages_nothing(&validity, 2, 2, 5, 2),
+            "dirty slice 1 at readable mip 2 must not stage nothing"
+        );
+        validity.uploaded(2, 1, 2);
+        assert!(dirty_hole_stages_nothing(&validity, 2, 2, 5, 2));
+
+        let woken = std::sync::Arc::new(WakeQueue::default());
+        let wake = TextureWake::new_watching(&woken);
+        let content = ChangeCounted::watched(validity, &wake);
+        let published_first = 2u32;
+
+        let read_facts = || {
+            content.quiet_read(|changes| TextureFacts {
+                changes,
+                evicted: false,
+                dirty: true,
+                remap_kept: false,
+                fully_uploaded: false,
+                mip_hole: true,
+                requested_mip: 0,
+                alloc_first_mip: 0,
+            })
+        };
+        let (observed, facts) = read_facts().expect("quiet read when no writer active");
+        assert_eq!(refusal(observed, published_first, facts), Some(ProvRefusal::Dirty));
+        assert!(!only_the_hole(observed, published_first, facts), "EVICTED_FAST=1 refuses dirty+hole");
+        assert!(only_the_hole_or_dirty(observed, published_first, facts), "EVICTED_FAST=2 admits dirty+hole");
+
+        // 1. Arm `wake` via `park_or_refusal`, then park on the hole using the production check.
+        assert_eq!(
+            park_or_refusal(&wake, || refusal(observed, published_first, facts)),
+            Err(ProvRefusal::Dirty)
+        );
+        let stages_nothing = |_readable: usize| {
+            let guard = content.lock().unwrap();
+            dirty_hole_stages_nothing(&guard, 2, published_first, 5, 2)
+        };
+        let key = hole_key(0x2000, 5568, || 3, |_, _| 9, |_, _| 5120, |_| true, &stages_nothing)
+            .expect("dirty texture with only unreadable dirty mips must park on its hole");
+
+        let mut slots = ProvisionalSlots::default();
+        slots.park_hole(7, [1, 2], wake.id(), 10, key);
+        assert!(slots.take_stale(11).is_none(), "parked slot is skipped at epoch moves");
+        assert!(woken.take().is_empty(), "no wake before a content mutation");
+
+        // 2. Title write into the readable part (mip 2) through `ChangeCounted::lock_mut`
+        //    automatically wakes `wake` and causes `hole_key` to refuse with `WouldStage`.
+        {
+            let mut guard = content.lock_mut().unwrap();
+            let mip2 = guard.sub_range(2, 0).unwrap();
+            assert!(guard.written(mip2.start..mip2.start + 16));
+        }
+        let woke_ids = woken.take();
+        assert_eq!(slots.wake(&woke_ids), 1, "lock_mut write into readable part wakes the parked slot");
+        assert!(slots.take_stale(12).is_some());
+        assert_eq!(
+            hole_key(0x2000, 5568, || 3, |_, _| 9, |_, _| 5120, |_| true, &stages_nothing),
+            Err(Refusal::WouldStage),
+            "dirty readable mip must refuse hole parking"
+        );
+
+        // 3. Re-clean mip 2 via `lock_mut`, re-arm and park again, and verify range epoch move wakes it.
+        {
+            let mut guard = content.lock_mut().unwrap();
+            guard.uploaded(2, 0, 2);
+        }
+        let _ = woken.take();
+        assert!(stages_nothing(5120));
+        let (observed2, facts2) = read_facts().unwrap();
+        assert_eq!(
+            park_or_refusal(&wake, || refusal(observed2, published_first, facts2)),
+            Err(ProvRefusal::Dirty)
+        );
+        slots.park_hole(7, [1, 2], wake.id(), 12, key);
+        assert_eq!(slots.wake_holes(|k| k.holds(3, |_, _| 9)), (0, 0));
+        assert_eq!(slots.wake_holes(|k| k.holds(3, |_, _| 10)), (1, 0), "epoch move wakes hole-parked slot");
+        assert!(slots.take_stale(13).is_some());
+
+        // 4. Commit outside xmem (untracked address) refuses with `Untracked`.
+        assert_eq!(
+            hole_key(0x2000, 5568, || 3, |_, _| 9, |_, _| 5120, |_| false, &stages_nothing),
+            Err(Refusal::Untracked),
+            "commit outside xmem must refuse with Untracked"
+        );
     }
 
     #[test]

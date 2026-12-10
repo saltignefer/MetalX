@@ -2,7 +2,7 @@
 //! float arithmetic as IEEE 754 (subnormals kept, as a host that does not
 //! flush them), so tests see what a translated operation gives without a GPU.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V, pred};
 
@@ -15,7 +15,7 @@ pub(in crate::emit) fn constant_bits(m: &Module, v: V) -> u64 {
 /// [`constant_bits`], with field `n` of what a call of `name` returns (a
 /// load, say) given by `given(name, n)`.
 pub(in crate::emit) fn constant_bits_given(m: &Module, v: V, given: &dyn Fn(&str, u32) -> u64) -> u64 {
-    eval(m, v, &mut HashMap::new(), given)
+    eval(m, v, &mut FxHashMap::default(), given)
 }
 
 /// The calls one run of `m`'s code makes from the entry, in order, as
@@ -57,7 +57,7 @@ pub(in crate::emit) fn bits_with_results(
 
 /// The float compare predicates (0 to 15) of the compares `v` is computed from.
 pub(in crate::emit) fn float_compares(m: &Module, v: V) -> Vec<u8> {
-    let (mut seen, mut stack, mut preds) = (std::collections::HashSet::new(), vec![v], Vec::new());
+    let (mut seen, mut stack, mut preds) = (crate::fxhash::FxHashSet::default(), vec![v], Vec::new());
     while let Some(v) = stack.pop() {
         let V::Inst(i) = v else { continue };
         if !seen.insert(i) {
@@ -74,7 +74,7 @@ pub(in crate::emit) fn float_compares(m: &Module, v: V) -> Vec<u8> {
     preds
 }
 
-fn eval(m: &Module, v: V, memo: &mut HashMap<u32, u64>, given: &dyn Fn(&str, u32) -> u64) -> u64 {
+fn eval(m: &Module, v: V, memo: &mut FxHashMap<u32, u64>, given: &dyn Fn(&str, u32) -> u64) -> u64 {
     let i = match v {
         V::Const(c) => {
             let (ty, k) = &m.consts[c as usize];

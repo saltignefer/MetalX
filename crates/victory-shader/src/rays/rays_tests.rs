@@ -8,7 +8,7 @@
 //! title would find over every triangle with its own judgment. The DXIL the
 //! emitter makes of the same steps is `emit/rayquery.rs`; it cannot run here.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::abi::{
     self, IMAGE_ROOT, INSTANCE_BASE, INSTANCE_STRIDE, MARK_POINTER, ROOT_POINTER, STUB, STUB_MAGIC,
@@ -236,9 +236,9 @@ impl Scene {
     }
 
     /// The host's images in title memory (C3), as dwords by address.
-    fn memory(&self) -> HashMap<u64, u32> {
-        let mut m = HashMap::new();
-        let image = |m: &mut HashMap<u64, u32>, at: u64, slot: u32, count: u32| {
+    fn memory(&self) -> FxHashMap<u64, u32> {
+        let mut m = FxHashMap::default();
+        let image = |m: &mut FxHashMap<u64, u32>, at: u64, slot: u32, count: u32| {
             for (k, &w) in header(count).iter().enumerate() {
                 m.insert(at + 4 * k as u64, w);
             }
@@ -443,7 +443,7 @@ impl<'s> Thread<'s> {
         }
     }
 
-    fn load(&self, memory: &HashMap<u64, u32>, at: u64) -> u32 {
+    fn load(&self, memory: &FxHashMap<u64, u32>, at: u64) -> u32 {
         let (low, high) = (at as u32, (at >> 32) as u32);
         let offset = low.wrapping_sub(self.state);
         if self.state > abi::GIVEN_ABOVE && high == self.state_high && offset < 64 {
@@ -487,7 +487,7 @@ impl<'s> Thread<'s> {
     }
 
     /// The lifted node test at `at` (the node's address), kind `kind`.
-    fn test(&mut self, memory: &HashMap<u64, u32>, at: u64, kind: u32, ray: &Ray, shared: bool) -> [u32; 4] {
+    fn test(&mut self, memory: &FxHashMap<u64, u32>, at: u64, kind: u32, ray: &Ray, shared: bool) -> [u32; 4] {
         let (low, high) = (at as u32, (at >> 32) as u32);
         let none = [NONE; 4];
         if kind & 6 == 4 {
@@ -536,7 +536,7 @@ impl<'s> Thread<'s> {
 
 /// The lifted node tests of the per-lane family.
 struct Lifted<'s> {
-    memory: HashMap<u64, u32>,
+    memory: FxHashMap<u64, u32>,
     thread: Thread<'s>,
     /// Steps taken, a bound on the walk.
     steps: u32,
@@ -742,7 +742,7 @@ fn shared_popularity_order() {
 /// A console wave of the wave-coherent family with lifted node tests: its
 /// lanes' threads, title memory, the election the scalar loads see.
 struct Wave<'s> {
-    memory: HashMap<u64, u32>,
+    memory: FxHashMap<u64, u32>,
     lanes: Vec<Thread<'s>>,
     elected: u32,
     root: u64,

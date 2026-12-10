@@ -11,11 +11,11 @@ thread_local! {
     /// Plan passed from `schedule_wave64` into `lower_scheduled`.
     static STASHED_PLAN: std::cell::RefCell<Option<DietPlan>> = const { std::cell::RefCell::new(None) };
     /// Branch blocks that failed `check_barrier_diet` on the last lowering attempt.
-    static FAILED_BRANCHES: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+    static FAILED_BRANCHES: std::cell::RefCell<FxHashSet<usize>> = std::cell::RefCell::new(FxHashSet::default());
 }
 
 /// Takes the branch blocks that failed `check_barrier_diet` on the last lowering attempt.
-pub(crate) fn take_failed_branches() -> HashSet<usize> {
+pub(crate) fn take_failed_branches() -> FxHashSet<usize> {
     FAILED_BRANCHES.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
@@ -37,7 +37,7 @@ pub(crate) fn with_plan<R>(plan: DietPlan, f: impl FnOnce() -> R) -> R {
 pub(super) struct DietState {
     pub(super) plan: DietPlan,
     /// Pre-select wave-uniform DXIL i32 value for each `Value` in `plan.uniform_vgprs`.
-    pub(super) uniform_vals: HashMap<Value, V>,
+    pub(super) uniform_vals: FxHashMap<Value, V>,
     /// Parallel scalar phis created for `plan.uniform_vgprs` phis: `(phi_v, ir_block, phi_idx)`.
     pub(super) uniform_phis: Vec<(V, usize, usize)>,
     /// Dedicated back-edge budget alloca for per-half local loops so they never perturb the
@@ -61,13 +61,13 @@ impl DietState {
                 StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
                 _ => 0,
             };
-            wave64_barrier_diet::plan(x.p, x.st, &HashSet::new(), group, false)
+            wave64_barrier_diet::plan(x.p, x.st, &FxHashSet::default(), group, false)
         } else {
             DietPlan::default()
         };
         Self {
             plan,
-            uniform_vals: HashMap::new(),
+            uniform_vals: FxHashMap::default(),
             uniform_phis: Vec::new(),
             local_budget: None,
         }
@@ -190,7 +190,7 @@ impl Lower<'_> {
     /// reconverges at its join without any `dx.op.barrier` or `Ret`, and every local-loop
     /// `host_wide` latch has no `dx.op.barrier` or `Ret` inside its loop body.
     pub(super) fn check_barrier_diet(&self) -> Result<(), Stop> {
-        let mut failed = HashSet::new();
+        let mut failed = FxHashSet::default();
         let mut first_offset = None;
         for &(b, join) in &self.diet.plan.forward_joins {
             let ok = matches!(

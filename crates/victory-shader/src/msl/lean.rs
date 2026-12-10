@@ -23,7 +23,7 @@
 //! those keys hash it. `scripts/formal/direct_msl_lean/check.py` models [`scope`] and the
 //! helpers below.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 /// Whether a `VICTORY_SHADER_DIRECT_MSL_LEAN` value asks for the lean form: `1` or `on`, trimmed
 /// (the GPU backend's reading, `metal_direct_msl_lean::on_for`, the launcher's
@@ -290,7 +290,7 @@ const NAMES_PER_LINE: usize = 16;
 /// `None` when the body has a statement form this does not know, or the analysis passes its
 /// budget: the caller then declares everything at the top, as the plain printer does.
 pub(super) fn scope(body: &str, vars: &[(String, String)]) -> Option<Scoped> {
-    let names: HashMap<&str, u32> = vars
+    let names: FxHashMap<&str, u32> = vars
         .iter()
         .enumerate()
         .map(|(k, (_, name))| (name.as_str(), k as u32))
@@ -483,7 +483,7 @@ struct Occ {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
-    names: &'a HashMap<&'a str, u32>,
+    names: &'a FxHashMap<&'a str, u32>,
     nodes: Vec<NodeInfo>,
     scopes: Vec<ScopeInfo>,
     occ: Vec<Occ>,

@@ -7,7 +7,8 @@
 
 use super::{Cast, Module, Op, Tag, Term, Ty, TypeDef, V, successors};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use crate::fxhash::FxHashMap;
 
 /// The kinds, in the order of [`Census::counts`]. The last, `max_live`, is not a count of
 /// instructions: the most 32-bit registers the module's values hold at one point
@@ -683,7 +684,7 @@ impl Module {
     /// Recompute the peak after an intra-block edit that preserves boundary liveness.
     /// Only values touched walking the block need scratch space, including any new IDs.
     pub(super) fn block_peak(&self, b: usize, before: &Pressure) -> u32 {
-        let mut live = HashMap::new();
+        let mut live = FxHashMap::default();
         let out = before.live_out(b);
         self.peak_from(b, before.live_out_halves[b], |step| {
             let (id, needed) = match step {

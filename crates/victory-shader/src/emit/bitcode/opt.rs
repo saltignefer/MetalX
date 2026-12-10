@@ -116,7 +116,7 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand,
@@ -125,14 +125,17 @@ use super::{
 
 mod int_opt;
 mod local_remat;
+mod poison_bounds;
 mod poison_exact;
 mod remat;
 mod rt_diet;
 mod sink;
 mod spill_shrink;
 mod typed_buf_cse;
+mod zero_sign;
 
 pub(crate) use remat::parse_cap as parse_remat_cap;
+pub(crate) use zero_sign::pass_for as zero_sign_pass_for;
 pub(crate) use remat::{
     V3 as RematV3, cap_for as remat_cap_v2_for, effective_v2 as remat_effective_v2,
     parse_v2 as parse_remat_v2, parse_v3 as parse_remat_v3, v2 as remat_v2, v3 as remat_v3,
@@ -261,13 +264,25 @@ pub const TYPED_BUF_CSE: u32 = 268_435_456;
 /// ([`spill_shrink`]). In neither [`MODULE`] nor [`ALL`]: only `VICTORY_SHADER_PS_OPT_V1` turns it on.
 pub const PS_OPT_SINK: u32 = 536_870_912;
 
+/// Opt-in refinement of [`EXEC_SSA`] (`VICTORY_SHADER_POISON_BOUNDS=1` adds it): [`Module::poison`]
+/// takes a shift amount or lane index whose possible bits keep it in range as defined
+/// ([`poison_bounds`]), so the wave64 lowering's lane shifts and first-lane reads no longer mark
+/// all memory possibly poison. Nothing without [`EXEC_SSA`]; pairs with [`POISON_EXACT`]. The
+/// Metal host only ([`host_passes`]: a SIMD group of 32). In neither [`MODULE`] nor [`ALL`]: only
+/// its own switch turns it on.
+pub const POISON_BOUNDS: u32 = 1_073_741_824;
+
+/// Opt-in (`VICTORY_SHADER_ZERO_SIGN=1` or `on` adds it): a float minimum's or maximum's zero
+/// fixup left out where an operand is never zero or both are never -0 ([`zero_sign`]).
+pub const ZERO_SIGN: u32 = 2_147_483_648;
+
 /// `passes` for a host: [`SPILL_DIET_V2`]'s size-query reuse only where the host's compiler
 /// takes one `getDimensions` serving another (`shared_size_queries`: the Metal host's converter,
 /// `emit::host_shared_size_queries`). AMD's D3D12 compiler crashes making some of those
 /// pipelines (see [`Module::key_with`]), so a D3D12 host keeps every query. The lowering's
 /// class-mask intervals read the switch themselves and stay on for every host.
 pub(crate) fn host_passes(passes: u32, shared_size_queries: bool) -> u32 {
-    if shared_size_queries { passes } else { passes & !(SPILL_DIET_V2 | POISON_EXACT) }
+    if shared_size_queries { passes } else { passes & !(SPILL_DIET_V2 | POISON_EXACT | POISON_BOUNDS) }
 }
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
@@ -470,8 +485,8 @@ fn write_kind(f: &Func) -> WriteKind {
 /// Tracked values of non-escaping thread-private globals (`space == 0`).
 #[derive(Default, Clone)]
 struct PrivateVals {
-    const_vals: HashMap<(u32, Vec<u64>), V>,
-    dyn_vals: HashMap<(u32, V, Ty), V>,
+    const_vals: FxHashMap<(u32, Vec<u64>), V>,
+    dyn_vals: FxHashMap<(u32, V, Ty), V>,
 }
 
 /// Intra-block `dx.op.barrier` tracking for [`BARRIERS`]: eliminates both
@@ -664,8 +679,8 @@ struct NaturalLoop {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: FxHashMap<V, bool>,
+    compares: FxHashMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -832,7 +847,8 @@ impl Module {
                 }
                 if passes & EXEC_SSA != 0 {
                     let (v2, v3) = (passes & EXEC_SSA_V2 != 0, passes & EXEC_SSA_V3 != 0);
-                    changed |= self.guards_ssa(v2, v3, passes & POISON_EXACT != 0);
+                    let exact = passes & POISON_EXACT != 0;
+                    changed |= poison_bounds::with(passes & POISON_BOUNDS != 0, || self.guards_ssa(v2, v3, exact));
                 } else if passes & GUARDS != 0 {
                     changed |= self.guards();
                 }
@@ -860,6 +876,10 @@ impl Module {
             if self.typed_buf_cse() && passes & (FOLD | REUSE) != 0 {
                 self.merge(passes & (FOLD | REUSE | EXEC_SSA));
             }
+        }
+        if passes & ZERO_SIGN != 0 {
+            crate::budget::check();
+            self.zero_sign();
         }
         let mut pressure = None;
         // (after the rounds, before the reads sink: a read whose readers moved down follows them)
@@ -2085,7 +2105,7 @@ impl Module {
             Enter(usize),
             Leave(Vec<Key>),
         }
-        let mut known = HashMap::new();
+        let mut known = FxHashMap::default();
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             crate::budget::tick();
@@ -2215,19 +2235,19 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: FxHashMap<Key, V> = FxHashMap::default();
         // High-pressure programs still reuse immutable view words across stores in one block.
-        let mut local_slot_strides: HashMap<Key, V> = HashMap::new();
+        let mut local_slot_strides: FxHashMap<Key, V> = FxHashMap::default();
         // Base `LOADS` path (when `MEM_FWD` is off): block reads since last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: FxHashMap<Key, V> = FxHashMap::default();
         // `MEM_FWD` alias-aware per-block memory tracking.
-        let mut read_mem: HashMap<Key, V> = HashMap::new();
-        let mut read_lanes: HashMap<Key, V> = HashMap::new();
-        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::new();
-        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::new();
-        let mut unknown_loads: HashMap<V, V> = HashMap::new();
-        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::new();
-        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::new();
+        let mut read_mem: FxHashMap<Key, V> = FxHashMap::default();
+        let mut read_lanes: FxHashMap<Key, V> = FxHashMap::default();
+        let mut shared_const: FxHashMap<(u32, Vec<u64>), V> = FxHashMap::default();
+        let mut shared_dyn: FxHashMap<(u32, V, Ty), V> = FxHashMap::default();
+        let mut unknown_loads: FxHashMap<V, V> = FxHashMap::default();
+        let mut pending_const_stores: FxHashMap<(u32, Vec<u64>), usize> = FxHashMap::default();
+        let mut pending_dyn_stores: FxHashMap<(u32, V, Ty), usize> = FxHashMap::default();
         let mut exit_private: Vec<Option<PrivateVals>> = if mem_fwd {
             vec![None; self.blocks.len()]
         } else {
@@ -2306,7 +2326,7 @@ impl Module {
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -3018,7 +3038,7 @@ impl Module {
         let effects = self.effects();
         let mut tree = self.dominator_tree();
         // Group all backedges `(latch -> header)` by header.
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches_by_header: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
                 if dominates(&tree.idom, s, b) {
@@ -3343,7 +3363,7 @@ impl Module {
         #[derive(Default)]
         struct Sets {
             sets: Vec<Facts>,
-            index: HashMap<Facts, u32>,
+            index: FxHashMap<Facts, u32>,
         }
         impl Sets {
             fn intern(&mut self, (mut set, mut not): Facts) -> Need {
@@ -3401,7 +3421,7 @@ impl Module {
             /// [`EXEC_SSA_V3`]: whether the conjunction `terms` is false in every lane `need`
             /// holds in: a condition `h` it refutes has its every term among `terms` (`g ⇒ h`,
             /// and `h` is false, so `g` is).
-            fn refutes(&self, conj: &HashMap<V, Vec<V>>, need: Need, terms: &[V]) -> bool {
+            fn refutes(&self, conj: &FxHashMap<V, Vec<V>>, need: Need, terms: &[V]) -> bool {
                 let Need::When(k) = need else { return false };
                 self.sets[k as usize].1.iter().any(|h| match conj.get(h) {
                     Some(hs) => hs.iter().all(|t| terms.binary_search(t).is_ok()),
@@ -3422,7 +3442,7 @@ impl Module {
         /// refuses ([`Lit`]).
         fn through(
             m: &Module,
-            conj: &HashMap<V, Vec<V>>,
+            conj: &FxHashMap<V, Vec<V>>,
             sets: &Sets,
             poison: &[bool],
             lit: Lit,
@@ -3453,7 +3473,7 @@ impl Module {
         let tree = self.dominator_tree();
         let n = self.insts.len();
         // The conjuncts of every select's condition.
-        let mut conj: HashMap<V, Vec<V>> = HashMap::new();
+        let mut conj: FxHashMap<V, Vec<V>> = FxHashMap::default();
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 if let Op::Select(g, ..) = self.insts[i as usize].op
@@ -3732,7 +3752,7 @@ impl Module {
     fn poison(&self, exact: bool) -> (Vec<bool>, Vec<bool>) {
         let mut poison = vec![false; self.insts.len()];
         let mut anchors = Vec::new();
-        let mut bounded = std::collections::HashSet::new();
+        let mut bounded = crate::fxhash::FxHashSet::default();
         if exact {
             anchors = vec![false; self.insts.len()];
             for block in &self.blocks {
@@ -3775,11 +3795,13 @@ impl Module {
                     }
                     let makes = match &inst.op {
                         Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, by) => {
-                            !self.below_width(inst.ty, *by)
+                            !self.below_width(inst.ty, *by) && !self.bounded_shift(inst.ty, *by)
                         }
                         Op::Cast(Cast::FpToUi | Cast::FpToSi, _) => !bounded.contains(&i),
                         Op::Call(f, args) => {
-                            self.call_makes_poison(*f, args) && !(exact && self.lane_read_in_range(*f, args))
+                            self.call_makes_poison(*f, args)
+                                && !(exact && self.lane_read_in_range(*f, args))
+                                && !self.bounded_lane_read(*f, args)
                         }
                         _ => false,
                     };
@@ -3966,7 +3988,7 @@ impl Module {
         // What one root is, as terms in order; None: leave it.
         let terms_of = |m: &Module, root: u32| -> Option<Vec<Cond>> {
             let mut leaves: Vec<Cond> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::fxhash::FxHashSet::default();
             let mut stack = vec![V::Inst(root)];
             let mut budget = 256u32;
             while let Some(v) = stack.pop() {
@@ -4056,14 +4078,18 @@ impl Module {
             return false;
         }
         let mut repl: Vec<Option<V>> = vec![None; n];
-        let mut by_block: HashMap<usize, Vec<(u32, Vec<Cond>)>> = HashMap::new();
+        let mut by_block: FxHashMap<usize, Vec<(u32, Vec<Cond>)>> = FxHashMap::default();
         for (b, i, terms) in plans {
             by_block.entry(b).or_default().push((i, terms));
         }
+        // In block order: the new instructions are numbered as they are made, and their
+        // numbers must not follow the hash table's order.
+        let mut by_block: Vec<_> = by_block.into_iter().collect();
+        by_block.sort_unstable_by_key(|&(b, _)| b);
         for (b, plans) in by_block {
             let old = std::mem::take(&mut self.blocks[b].body);
             let mut body = Vec::with_capacity(old.len() + 2 * plans.len());
-            let mut plans: HashMap<u32, Vec<Cond>> = plans.into_iter().collect();
+            let mut plans: FxHashMap<u32, Vec<Cond>> = plans.into_iter().collect();
             for i in old {
                 let Some(terms) = plans.remove(&i) else {
                     body.push(i);
@@ -4151,7 +4177,7 @@ impl Module {
                 mark(c, false);
             }
         }
-        let mut frequency: HashMap<V, usize> = HashMap::new();
+        let mut frequency: FxHashMap<V, usize> = FxHashMap::default();
         let mut plans = vec![Vec::<(u32, Vec<V>)>::new(); self.blocks.len()];
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
@@ -4161,7 +4187,7 @@ impl Module {
                 crate::budget::tick();
                 let mut stack = vec![V::Inst(i)];
                 let mut leaves = Vec::new();
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = crate::fxhash::FxHashSet::default();
                 let mut budget = 256;
                 while let Some(v) = stack.pop() {
                     // Bound DAG expansion as in CHAINS. Leave repeated operands and explicit
@@ -4248,8 +4274,8 @@ impl Module {
         // resulting plan so the committed rewrite cannot exceed the simulated cost.
         let mut repl = vec![None; n];
         let mut prefixes = Vec::new();
-        let mut insertions = HashMap::new();
-        let mut known = HashMap::new();
+        let mut insertions = FxHashMap::default();
+        let mut known = FxHashMap::default();
         enum Step {
             Enter(usize),
             Leave(Vec<(V, V)>),
@@ -5937,6 +5963,29 @@ mod tests {
         }
     }
 
+    /// POISON_EXACT proves in range the conversion of `VICTORY_SHADER_CVT_LEAN`'s
+    /// `v_cvt_u32_f32` (`lower/cvt_lean.rs`): `fptoui(select(uge(bits, 0x4f800000), 0.0, x))`,
+    /// one leaf; one pattern lower, and 2^32 itself would reach it.
+    #[test]
+    fn poison_exact_takes_the_lean_unsigned_conversion() {
+        let lean = |from: u32| {
+            move |m: &mut Module, b: usize, reads: V| {
+                let (i32t, f32t) = (m.int(32), m.float());
+                let (zero, three) = (m.i32(0), m.i32(3));
+                let bits = m.call(b, reads, vec![three, zero]);
+                let a = m.cast(b, Cast::Bitcast, bits, f32t);
+                let from = m.i32(from);
+                let out = m.cmp(b, pred::IUGE, bits, from);
+                let z = m.f32(0);
+                let safe = m.select(b, out, z, a);
+                m.cast(b, Cast::FpToUi, safe, i32t)
+            }
+        };
+        assert!(!poison_exact_reads_through(lean(0x4f80_0000), 0));
+        assert!(poison_exact_reads_through(lean(0x4f80_0000), POISON_EXACT));
+        assert!(!poison_exact_reads_through(lean(0x4f80_0001), POISON_EXACT));
+    }
+
     /// POISON_EXACT: the instructions a bounded conversion rests on keep their operands, so
     /// the bound still holds of the converted value after EXEC-SSA (the bits it tests are a
     /// guarded write read only under its guard).
@@ -7308,6 +7357,38 @@ mod tests {
 
     fn freq_chain(m: &mut Module, b: usize, head: V, tail: &[V]) -> V {
         tail.iter().fold(head, |acc, &v| m.bin(b, Bin::And, acc, v))
+    }
+
+    /// [`CHAINS`] over several blocks numbers the instructions it makes in block order: later
+    /// passes order values by their numbers (the spill colouring, the schedule's saves), so
+    /// the numbers must not follow a hash table's order.
+    #[test]
+    fn chains_number_the_instructions_they_make_in_block_order() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let i32t = m.int(32);
+        let mut blocks = vec![b];
+        blocks.extend((1..12).map(|_| m.new_block()));
+        for (k, &at) in blocks.iter().enumerate() {
+            // three conditions, ANDed last first: out of the order of their definitions
+            let c: Vec<V> = (0..3).map(|i| freq_input(&mut m, at, (3 * k + i) as u32)).collect();
+            let inner = m.bin(at, Bin::And, c[2], c[1]);
+            let all = m.bin(at, Bin::And, inner, c[0]);
+            let value = m.cast(at, Cast::ZExt, all, i32t);
+            let index = m.i32(k as u32);
+            m.call(at, writes, vec![index, value]);
+            match blocks.get(k + 1) {
+                Some(&next) => m.terminate(at, Term::Br(next)),
+                None => m.terminate(at, Term::Ret),
+            }
+        }
+        let before = m.insts.len() as u32;
+        assert!(m.chains());
+        let made: Vec<Vec<u32>> = blocks
+            .iter()
+            .map(|&at| m.blocks[at].body.iter().copied().filter(|&i| i >= before).collect())
+            .collect();
+        assert!(made.iter().all(|new| !new.is_empty()), "a chain rewritten in every block");
+        assert!(made.windows(2).all(|w| w[0].iter().max() < w[1].iter().min()), "{made:?}");
     }
 
     fn freq_fixture(heads: u32, tails: u32) -> Module {

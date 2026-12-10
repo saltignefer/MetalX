@@ -20,9 +20,13 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod active_input;
 #[cfg(windows)]
 mod cursor;
 mod handoff;
+mod record_replay;
+
+pub use active_input::{InputFamily, active_prompt_family};
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -197,13 +201,33 @@ const _: () = assert!(
         && std::mem::offset_of!(MouseState, wheel_x) == 24
 );
 
-#[derive(Default)]
+#[derive(Clone, Debug, PartialEq)]
 struct InputSample {
     pads: [Option<PadState>; PADS],
+    pad_connected: [bool; PADS],
+    pad_families: [InputFamily; PADS],
     keys: Vec<KeyState>,
+    scripted_keys: Vec<u8>,
+    focused: bool,
     mouse: Option<MouseState>,
     look: (f32, f32),
     handoff: handoff::Signal,
+}
+
+impl Default for InputSample {
+    fn default() -> Self {
+        Self {
+            pads: [None; PADS],
+            pad_connected: [false; PADS],
+            pad_families: [InputFamily::default(); PADS],
+            keys: Vec::new(),
+            scripted_keys: Vec::new(),
+            focused: true,
+            mouse: None,
+            look: (0.0, 0.0),
+            handoff: handoff::Signal::default(),
+        }
+    }
 }
 
 /// Host input, or a fake in tests.
@@ -211,6 +235,16 @@ trait Source: Send {
     fn sample(&mut self) -> InputSample;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Dual-input notification of whether mouse capture is currently allowed.
+    fn set_capture_allowed(&mut self, _allowed: bool) {}
+}
+
+fn dual_input_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        victory_flags::flag_var!("VICTORY_INPUT_DUAL")
+            .is_some_and(|v| v.trim() == "1")
+    });
+    *ENABLED
 }
 
 fn fallback(keys: &[KeyState], mouse: u32, look: (f32, f32)) -> PadState {
@@ -431,6 +465,10 @@ struct Slot {
 struct State {
     slots: [Slot; DEVICES],
     handoff: handoff::Phase,
+    active_input: active_input::ActiveInputState,
+    dual_input: bool,
+    active_gamepad: usize,
+    last_capture_allowed: Option<bool>,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -441,6 +479,8 @@ struct State {
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
+    /// Single lock-free active prompt family cell updated by the poll thread.
+    prompt_slot: &'static active_input::PromptSlot,
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
@@ -467,17 +507,38 @@ fn now() -> u64 {
 }
 
 impl Hub {
+    #[cfg(test)]
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        Self::new_with_config(
+            source,
+            active_input::PromptMode::Off,
+            false,
+            Box::leak(Box::new(active_input::PromptSlot::new(None))),
+        )
+    }
+
+    fn new_with_config(
+        source: Box<dyn Source>,
+        mode: active_input::PromptMode,
+        dual_input: bool,
+        prompt_slot: &'static active_input::PromptSlot,
+    ) -> &'static Hub {
+        prompt_slot.store(mode.initial_family());
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
+            prompt_slot,
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
                 handoff: Default::default(),
+                active_input: active_input::ActiveInputState::new(mode, dual_input),
+                dual_input,
+                active_gamepad: FALLBACK,
+                last_capture_allowed: None,
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -496,7 +557,12 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+        let hub = Hub::new_with_config(
+            source,
+            active_input::configured_mode(),
+            dual_input_enabled(),
+            victory_core::global_prompt_slot(),
+        );
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -507,6 +573,11 @@ impl Hub {
         hub
     }
 
+    #[cfg(test)]
+    fn active_prompt_family(&self) -> Option<InputFamily> {
+        self.prompt_slot.load()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
@@ -514,7 +585,22 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let sample = lock(&self.source).sample();
-        let events = self.state().poll(&self.devices, sample);
+        self.poll_sample(sample, now());
+    }
+
+    #[cfg(test)]
+    fn poll_at(&self, now: u64) {
+        let sample = lock(&self.source).sample();
+        self.poll_sample(sample, now);
+    }
+
+    fn poll_sample(&self, sample: InputSample, now: u64) {
+        let (events, capture_allowed) = self
+            .state()
+            .poll_at(&self.devices, self.prompt_slot, sample, now);
+        if let Some(allowed) = capture_allowed {
+            lock(&self.source).set_capture_allowed(allowed);
+        }
         self.deliver(events);
     }
 
@@ -554,34 +640,117 @@ impl Hub {
 }
 
 impl State {
-    fn poll(&mut self, devices: &[Device; DEVICES], sample: InputSample) -> Vec<Event> {
+    fn poll_at(
+        &mut self,
+        devices: &[Device; DEVICES],
+        prompt_slot: &active_input::PromptSlot,
+        sample: InputSample,
+        now: u64,
+    ) -> (Vec<Event>, Option<bool>) {
         let InputSample {
             pads,
+            pad_connected,
+            pad_families,
             keys,
+            scripted_keys,
+            focused,
             mouse,
             look,
             handoff,
         } = sample;
         self.handoff.signal(handoff);
-        let now = now();
+        self.active_input.observe_sample(
+            prompt_slot,
+            &pads,
+            &pad_connected,
+            &pad_families,
+            &keys,
+            &scripted_keys,
+            focused,
+            mouse,
+            now,
+        );
         let mut events = std::mem::take(&mut self.pending);
-        let first_pad = pads.iter().position(Option::is_some).unwrap_or(FALLBACK);
+        let buttons = mouse.map_or(0, |mouse| mouse.buttons);
+        if !self.dual_input {
+            let first_pad = pads.iter().position(Option::is_some).unwrap_or(FALLBACK);
+            let mut update = |index, mut value| {
+                let handoff = match &mut value {
+                    Some(Value::Pad(pad)) if index == first_pad => self.handoff.apply(pad),
+                    _ => None,
+                };
+                self.update(devices, index, value, handoff, now, &mut events);
+            };
+            for (slot, pad) in pads.into_iter().enumerate() {
+                update(slot, pad.map(Value::Pad));
+            }
+            let fallback =
+                (first_pad == FALLBACK).then(|| Value::Pad(fallback(&keys, buttons, look)));
+            update(FALLBACK, fallback);
+            update(KEYBOARD, Some(Value::Keys(keys)));
+            update(MOUSE, mouse.map(Value::Mouse));
+            return (events, None);
+        }
+
+        let active_family = self.active_input.active_family();
+        let active_pad = if active_family == InputFamily::KeyboardMouse {
+            FALLBACK
+        } else if let Some(slot) = self.active_input.active_pad_slot()
+            && pads[slot].is_some()
+        {
+            slot
+        } else {
+            pads.iter().position(Option::is_some).unwrap_or(FALLBACK)
+        };
+        self.active_gamepad = active_pad;
+
         let mut update = |index, mut value| {
             let handoff = match &mut value {
-                Some(Value::Pad(pad)) if index == first_pad => self.handoff.apply(pad),
+                Some(Value::Pad(pad)) if index == active_pad => self.handoff.apply(pad),
                 _ => None,
             };
             self.update(devices, index, value, handoff, now, &mut events);
         };
         for (slot, pad) in pads.into_iter().enumerate() {
-            update(slot, pad.map(Value::Pad));
+            let routed = pad.map(|p| {
+                Value::Pad(if focused && slot == active_pad {
+                    p
+                } else {
+                    PadState::default()
+                })
+            });
+            update(slot, routed);
         }
-        let buttons = mouse.map_or(0, |mouse| mouse.buttons);
-        let fallback = (first_pad == FALLBACK).then(|| Value::Pad(fallback(&keys, buttons, look)));
-        update(FALLBACK, fallback);
-        update(KEYBOARD, Some(Value::Keys(keys)));
-        update(MOUSE, mouse.map(Value::Mouse));
-        events
+        let fallback_state = if focused && active_pad == FALLBACK {
+            fallback(&keys, buttons, look)
+        } else {
+            PadState::default()
+        };
+        update(FALLBACK, Some(Value::Pad(fallback_state)));
+        let routed_keys = if focused && active_pad == FALLBACK {
+            keys
+        } else {
+            Vec::new()
+        };
+        update(KEYBOARD, Some(Value::Keys(routed_keys)));
+        let routed_mouse = if !focused {
+            None
+        } else if active_pad == FALLBACK {
+            mouse.map(Value::Mouse)
+        } else {
+            mouse.map(|mut m| {
+                m.buttons = 0;
+                Value::Mouse(m)
+            })
+        };
+        update(MOUSE, routed_mouse);
+
+        let capture_allowed = focused && active_family == InputFamily::KeyboardMouse;
+        let capture_update = (self.last_capture_allowed != Some(capture_allowed)).then(|| {
+            self.last_capture_allowed = Some(capture_allowed);
+            capture_allowed
+        });
+        (events, capture_update)
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -660,7 +829,16 @@ fn host() -> Box<dyn Source> {
     Box::new(Nothing)
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+fn handoff_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("VICTORY_GAMEINPUT_HANDOFF_DIR").filter(|path| !path.is_empty())
+}
+
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    Hub::start(record_replay::configure_source(
+        host(),
+        handoff_dir().is_some(),
+    ))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -733,6 +911,7 @@ extern "system" fn current_reading(
     let found = if device.is_null() {
         (0..DEVICES)
             .filter(|&i| state.slots[i].connected)
+            .filter(|&i| !state.dual_input || i >= KEYBOARD || i == state.active_gamepad)
             .filter_map(newest)
             .max_by_key(|r| r.timestamp)
     } else {
@@ -1303,6 +1482,17 @@ mod controls {
             self.capture.is_some()
         }
 
+        pub(super) fn release_capture(
+            &mut self,
+            mut cursor_lock: impl FnMut(CursorAction) -> bool,
+        ) {
+            if self.capture.take().is_some() {
+                cursor_lock(CursorAction::Release);
+            }
+            self.last_motion = None;
+            self.captured_buttons = 0;
+        }
+
         pub(super) fn sample(
             &mut self,
             mut frame: Option<MouseFrame>,
@@ -1614,6 +1804,8 @@ mod host {
         sensitivity: Option<f32>,
         automation: Automation,
         handoff: Option<handoff::Files>,
+        dual_input: bool,
+        capture_allowed: bool,
     }
 
     impl Default for Host {
@@ -1636,9 +1828,9 @@ mod host {
                     &std::env::var("VICTORY_AUTO_ACCEPT_SECS").unwrap_or_default(),
                     std::env::var_os("VICTORY_AUTO_ACCEPT_IGNORE_HOST").is_some_and(|v| v == "1"),
                 ),
-                handoff: std::env::var_os("VICTORY_GAMEINPUT_HANDOFF_DIR")
-                    .filter(|path| !path.is_empty())
-                    .map(|path| handoff::Files::new(path.into())),
+                handoff: super::handoff_dir().map(|path| handoff::Files::new(path.into())),
+                dual_input: dual_input_enabled(),
+                capture_allowed: false,
             }
         }
     }
@@ -1682,7 +1874,11 @@ mod host {
             let mouse_window = window
                 .filter(|_| self.sensitivity.is_some() || self.automation.auto_accepting(elapsed));
             let wheel = self.window_hook.poll(mouse_window);
-            let allow_capture = pads.iter().all(Option::is_none);
+            let allow_capture = if self.dual_input {
+                self.capture_allowed
+            } else {
+                pads.iter().all(Option::is_none)
+            };
             let frame = mouse_window.and_then(|(hwnd, _)| {
                 let mut frame = mouse_frame(hwnd, wheel, &held, allow_capture)?;
                 frame.capture_lost = self.mouse.is_captured() && !cursor::owns(hwnd);
@@ -1714,6 +1910,11 @@ mod host {
                     }
                 }
             }
+            let scripted_keys: Vec<u8> = scripted
+                .iter()
+                .copied()
+                .filter(|vk| !held.contains(vk))
+                .collect();
             held.extend(scripted.iter().copied());
             held.sort_unstable();
             held.dedup();
@@ -1737,7 +1938,11 @@ mod host {
                 .collect();
             InputSample {
                 pads,
+                pad_connected: raw_pads.map(|pad| pad.is_some()),
+                pad_families: [InputFamily::Xbox; PADS],
                 keys,
+                scripted_keys,
+                focused: window.is_some(),
                 mouse: mouse.state,
                 look: mouse.look,
                 handoff,
@@ -1751,6 +1956,14 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+        }
+
+        fn set_capture_allowed(&mut self, allowed: bool) {
+            self.capture_allowed = allowed;
+            if !allowed && self.mouse.is_captured() {
+                self.mouse
+                    .release_capture(|action| cursor_lock(std::ptr::null_mut(), action));
+            }
         }
     }
 
@@ -1993,14 +2206,34 @@ mod tests {
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
 
-    #[derive(Default)]
     struct FakeHost {
         pads: [Option<PadState>; PADS],
+        pad_families: [InputFamily; PADS],
         keys: Vec<KeyState>,
+        scripted_keys: Vec<u8>,
+        focused: bool,
         mouse: Option<MouseState>,
         look: (f32, f32),
         gameplay_started: bool,
         rumble: Vec<(usize, u16, u16)>,
+        capture_allowed: Vec<bool>,
+    }
+
+    impl Default for FakeHost {
+        fn default() -> Self {
+            Self {
+                pads: [None; PADS],
+                pad_families: [InputFamily::default(); PADS],
+                keys: Vec::new(),
+                scripted_keys: Vec::new(),
+                focused: true,
+                mouse: None,
+                look: (0.0, 0.0),
+                gameplay_started: false,
+                rumble: Vec::new(),
+                capture_allowed: Vec::new(),
+            }
+        }
     }
 
     struct Fake {
@@ -2014,7 +2247,11 @@ mod tests {
             let host = self.host.lock().unwrap();
             InputSample {
                 pads: self.pad_connections.filter(host.pads),
+                pad_connected: host.pads.map(|pad| pad.is_some()),
+                pad_families: host.pad_families,
                 keys: host.keys.clone(),
+                scripted_keys: host.scripted_keys.clone(),
+                focused: host.focused,
                 mouse: host.mouse,
                 look: host.look,
                 handoff: self.handoff.as_mut().map_or(handoff::Signal::Startup, |handoff| {
@@ -2024,6 +2261,9 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.host.lock().unwrap().rumble.push((slot, low, high));
+        }
+        fn set_capture_allowed(&mut self, allowed: bool) {
+            self.host.lock().unwrap().capture_allowed.push(allowed);
         }
     }
 
@@ -3011,5 +3251,880 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    fn fake_with_prompts(
+        mode: active_input::PromptMode,
+    ) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        fake_with_config(mode, false)
+    }
+
+    fn fake_with_config(
+        mode: active_input::PromptMode,
+        dual_input: bool,
+    ) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::new_with_config(
+            Box::new(Fake {
+                host: Arc::clone(&host),
+                pad_connections: PadConnections::default(),
+                handoff: None,
+            }),
+            mode,
+            dual_input,
+            Box::leak(Box::new(active_input::PromptSlot::new(mode.initial_family()))),
+        );
+        hub.poll_at(0);
+        (hub, host)
+    }
+
+    fn current_any(hub: &Hub, kind: u32) -> Result<*const Reading, HRESULT> {
+        type Current = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
+        let mut out = std::ptr::null();
+        let hr = slot::<Current, _>(&hub.object, 0x20)(
+            &hub.object,
+            kind,
+            std::ptr::null(),
+            &mut out,
+        );
+        result(hr, out)
+    }
+
+    #[test]
+    fn active_input_hub_auto_tracks_transitions_hysteresis_and_lock_free_reads() {
+        let (hub, host) = fake_with_prompts(active_input::PromptMode::Auto);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+        assert_eq!(hub.state().active_input.transition_count(), 0);
+
+        // PlayStation pad connects with A already held: baseline only, no switch.
+        {
+            let mut h = host.lock().unwrap();
+            h.pad_families[0] = InputFamily::PlayStation;
+            h.pads[0] = Some(PadState {
+                buttons: A,
+                ..Default::default()
+            });
+            h.mouse = Some(MouseState {
+                position_x: 50,
+                position_y: 50,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(50_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+        assert_eq!(hub.state().active_input.transition_count(), 0);
+
+        // New B press on PlayStation pad switches Xbox -> PlayStation.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A | B,
+            ..Default::default()
+        });
+        hub.poll_at(100_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 1);
+
+        // Polling again with unchanged state emits no extra transition.
+        hub.poll_at(120_000);
+        assert_eq!(hub.state().active_input.transition_count(), 1);
+
+        // Key press 150 ms later (< 300 ms hysteresis) is blocked.
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll_at(250_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 1);
+
+        // W, tapped inside the hysteresis window, is released by now; 2-count
+        // mouse jitter at >= 300 ms is ignored.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.mouse = Some(MouseState {
+                position_x: 52,
+                position_y: 51,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(400_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 1);
+
+        // Intentional mouse motion (>= 3 counts) switches PlayStation -> KeyboardMouse.
+        host.lock().unwrap().mouse = Some(MouseState {
+            position_x: 56,
+            position_y: 51,
+            ..Default::default()
+        });
+        hub.poll_at(410_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::KeyboardMouse));
+        assert_eq!(hub.state().active_input.transition_count(), 2);
+
+        // Xbox pad connects on slot 1 (baseline) then pulls trigger > 0.3 at +300 ms.
+        {
+            let mut h = host.lock().unwrap();
+            h.pad_families[1] = InputFamily::Xbox;
+            h.pads[1] = Some(PadState {
+                left_trigger: 0.1,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(700_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::KeyboardMouse));
+        assert_eq!(hub.state().active_input.transition_count(), 2);
+
+        host.lock().unwrap().pads[1] = Some(PadState {
+            left_trigger: 0.5,
+            ..Default::default()
+        });
+        hub.poll_at(710_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+        assert_eq!(hub.state().active_input.transition_count(), 3);
+    }
+
+    #[test]
+    fn active_input_hub_off_and_forced_modes_do_not_switch() {
+        for (mode, expected) in [
+            (active_input::PromptMode::Off, None),
+            (
+                active_input::PromptMode::Forced(InputFamily::PlayStation),
+                Some(InputFamily::PlayStation),
+            ),
+            (
+                active_input::PromptMode::Forced(InputFamily::KeyboardMouse),
+                Some(InputFamily::KeyboardMouse),
+            ),
+        ] {
+            let (hub, host) = fake_with_prompts(mode);
+            assert_eq!(hub.active_prompt_family(), expected);
+            host.lock().unwrap().keys = vec![key(b'W')];
+            hub.poll_at(500_000);
+            assert_eq!(hub.active_prompt_family(), expected);
+            assert_eq!(hub.state().active_input.transition_count(), 0);
+        }
+    }
+
+    #[test]
+    fn connected_at_rest_pad_switches_on_very_first_button_press() {
+        let (hub, host) = fake_with_prompts(active_input::PromptMode::Auto);
+        // PlayStation pad connects at exact zeros (filtered by PadConnections::filter,
+        // but pad_connected[0] = true establishes its rest baseline).
+        {
+            let mut h = host.lock().unwrap();
+            h.pad_families[0] = InputFamily::PlayStation;
+            h.pads[0] = Some(PadState::default());
+        }
+        hub.poll_at(50_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+        assert_eq!(hub.state().active_input.transition_count(), 0);
+
+        // Very first button press switches Xbox -> PlayStation immediately.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll_at(100_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 1);
+    }
+
+    #[test]
+    fn hub_excludes_scripted_keys_and_baselines_focus_regain() {
+        let (hub, host) = fake_with_prompts(active_input::PromptMode::Auto);
+        // Scripted ENTER must not switch Xbox -> KeyboardMouse.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys = vec![key(ENTER)];
+            h.scripted_keys = vec![ENTER];
+        }
+        hub.poll_at(50_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+
+        // Window loses focus.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.scripted_keys.clear();
+            h.focused = false;
+        }
+        hub.poll_at(100_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+
+        // Focus regained while Tab is held (Cmd-Tab): baselines without switching.
+        {
+            let mut h = host.lock().unwrap();
+            h.focused = true;
+            h.keys = vec![key(0x09)];
+        }
+        hub.poll_at(150_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+
+        // New key W switches Xbox -> KeyboardMouse.
+        host.lock().unwrap().keys = vec![key(0x09), key(b'W')];
+        hub.poll_at(200_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::KeyboardMouse));
+    }
+
+    #[test]
+    fn dual_input_keeps_fallback_alive_routes_by_active_device_and_clears_held_state() {
+        let (hub, host) = fake_with_config(active_input::PromptMode::Auto, true);
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        // Initial active family is Xbox -> mouse capture disabled.
+        assert_eq!(host.lock().unwrap().capture_allowed, [false]);
+
+        // Connect physical PlayStation pad with A and stick held (baseline only; active stays Xbox).
+        {
+            let mut h = host.lock().unwrap();
+            h.pad_families[0] = InputFamily::PlayStation;
+            h.pads[0] = Some(PadState {
+                buttons: A,
+                left_x: 0.9,
+                right_trigger: 0.8,
+                ..Default::default()
+            });
+            h.mouse = Some(MouseState {
+                position_x: 10,
+                position_y: 10,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(50_000);
+        // FALLBACK stays connected alongside physical pad 0!
+        assert_eq!(
+            log.lock().unwrap()[1..],
+            [(0, STATUS_CONNECTED, 0)],
+            "FALLBACK must stay connected when physical pad connects"
+        );
+        let r0 = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r0).buttons, A);
+        assert_eq!(pad(r0).left_x, 0.9);
+        release(r0);
+        let rfb = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(rfb), PadState::default());
+        release(rfb);
+
+        // Press W + Enter + MOUSE_LEFT while physical pad is STILL holding A/stick/trigger:
+        // switches to KeyboardMouse, zeros physical pad (0 stuck buttons/axes), enables mouse capture!
+        {
+            let mut h = host.lock().unwrap();
+            h.keys = vec![key(b'W'), key(ENTER)];
+            h.mouse = Some(MouseState {
+                buttons: MOUSE_LEFT,
+                position_x: 10,
+                position_y: 10,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(100_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::KeyboardMouse));
+        assert_eq!(host.lock().unwrap().capture_allowed, [false, true]);
+
+        // Physical pad 0 is immediately zeroed (no stuck A, stick, or trigger).
+        let r0 = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r0), PadState::default());
+        release(r0);
+        // FALLBACK delivers KM bindings, and GetCurrentReading(GAMEPAD_KIND, null) picks FALLBACK.
+        let rfb = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(
+            pad(rfb),
+            PadState {
+                buttons: A,
+                left_y: 1.0,
+                right_trigger: 1.0,
+                ..Default::default()
+            }
+        );
+        release(rfb);
+        let r_any = current_any(hub, GAMEPAD_KIND).unwrap();
+        assert_eq!(pad(r_any).left_y, 1.0);
+        assert_eq!(pad(r_any).buttons, A);
+        release(r_any);
+        let rk = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        assert_eq!(key_count(rk), 2);
+        release(rk);
+
+        // 300 ms later, press B on physical PlayStation pad while W + Enter + MOUSE_LEFT are STILL held:
+        // switches to PlayStation, zeros FALLBACK, clears KEYBOARD and MOUSE buttons, releases mouse capture!
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A | B,
+            left_x: -0.75,
+            ..Default::default()
+        });
+        hub.poll_at(400_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(host.lock().unwrap().capture_allowed, [false, true, false]);
+
+        // FALLBACK is immediately neutral (0 stuck buttons/axes/triggers).
+        let rfb = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(rfb), PadState::default());
+        release(rfb);
+        // KEYBOARD has 0 stuck keys.
+        let rk = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        assert_eq!(key_count(rk), 0);
+        release(rk);
+        // MOUSE has 0 stuck buttons.
+        let rm = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        let get_mouse =
+            slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(rm, 0x80);
+        let mut ms = MouseState::default();
+        assert!(get_mouse(rm, &mut ms));
+        assert_eq!(ms.buttons, 0);
+        release(rm);
+        // Physical pad 0 drives GetCurrentReading(GAMEPAD_KIND, null) and direct device read.
+        let r_any = current_any(hub, GAMEPAD_KIND).unwrap();
+        assert_eq!(pad(r_any).buttons, A | B);
+        assert_eq!(pad(r_any).left_x, -0.75);
+        release(r_any);
+    }
+
+    #[test]
+    fn dual_input_focus_loss_clears_all_devices_and_regain_baselines_held_keys() {
+        let (hub, host) = fake_with_config(active_input::PromptMode::Auto, true);
+        // Switch to KeyboardMouse with W held and physical pad connected.
+        {
+            let mut h = host.lock().unwrap();
+            h.pad_families[0] = InputFamily::PlayStation;
+            h.pads[0] = Some(PadState {
+                buttons: A,
+                ..Default::default()
+            });
+            h.keys = vec![key(b'W')];
+            h.mouse = Some(MouseState {
+                buttons: MOUSE_LEFT,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(100_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::KeyboardMouse));
+        assert_eq!(host.lock().unwrap().capture_allowed, [false, true]);
+
+        // Window loses focus while keys and pad buttons are held: zero stuck state everywhere!
+        {
+            let mut h = host.lock().unwrap();
+            h.focused = false;
+            h.mouse = None;
+        }
+        hub.poll_at(150_000);
+        assert_eq!(host.lock().unwrap().capture_allowed, [false, true, false]);
+        let rfb = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(rfb), PadState::default());
+        release(rfb);
+        let r0 = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r0), PadState::default());
+        release(r0);
+        let rk = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        assert_eq!(key_count(rk), 0);
+        release(rk);
+        assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+
+        // Switch to PlayStation while unfocused, then regain focus with Tab held (Cmd-Tab):
+        // must NOT falsely switch back to KeyboardMouse.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A | B,
+            ..Default::default()
+        });
+        hub.poll_at(450_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+
+        {
+            let mut h = host.lock().unwrap();
+            h.focused = true;
+            h.keys = vec![key(0x09)];
+        }
+        hub.poll_at(500_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(host.lock().unwrap().capture_allowed, [false, true, false]);
+    }
+
+    #[test]
+    fn dual_input_works_with_prompt_mode_off_and_opposing_keys_cancel() {
+        let (hub, host) = fake_with_config(active_input::PromptMode::Off, true);
+        assert_eq!(hub.active_prompt_family(), None);
+
+        // Connect physical pad and switch to KM via opposing keys W+S and A+D + I+K + J+L.
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[0] = Some(PadState {
+                buttons: B,
+                ..Default::default()
+            });
+            h.keys = vec![
+                key(b'W'),
+                key(b'S'),
+                key(b'A'),
+                key(b'D'),
+                key(b'I'),
+                key(b'K'),
+                key(b'J'),
+                key(b'L'),
+            ];
+        }
+        hub.poll_at(50_000);
+        // Active switched to KM for routing/capture, while prompt slot stays None (PromptMode::Off).
+        assert_eq!(hub.active_prompt_family(), None);
+        assert_eq!(host.lock().unwrap().capture_allowed, [false, true]);
+        let rfb = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(rfb), PadState::default());
+        release(rfb);
+        let r0 = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r0), PadState::default());
+        release(r0);
+    }
+
+    #[test]
+    fn mouse_tracker_release_capture_immediately_unlocks_and_clears_state() {
+        use controls::CursorAction::{Capture, Recenter, Release};
+        let mut mouse = controls::MouseTracker::default();
+        let start = mouse_at((40, 40));
+        let click = controls::MouseFrame {
+            buttons: MOUSE_LEFT,
+            ..start
+        };
+        let moved = controls::MouseFrame {
+            point: (76, 52),
+            ..mouse_at((60, 60))
+        };
+        mouse.sample(Some(start), Duration::ZERO, Some(1.0), |_| true);
+        let mut actions = Vec::new();
+        mouse.sample(Some(click), Duration::from_millis(8), Some(1.0), |a| {
+            actions.push(a);
+            true
+        });
+        assert_eq!(actions, [Capture(start.bounds)]);
+        actions.clear();
+        let moving = mouse.sample(Some(moved), Duration::from_millis(16), Some(1.0), |a| {
+            actions.push(a);
+            true
+        });
+        assert_eq!(actions, [Recenter((60, 60))]);
+        assert_ne!(moving.look, (0.0, 0.0));
+
+        // Immediate release on switch to gamepad emits Release and clears look/buttons.
+        actions.clear();
+        mouse.release_capture(|a| {
+            actions.push(a);
+            true
+        });
+        assert_eq!(actions, [Release]);
+        // Subsequent release_capture is a no-op.
+        actions.clear();
+        mouse.release_capture(|a| {
+            actions.push(a);
+            true
+        });
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn source_change_to_game_read_latency_is_well_below_poll_interval() {
+        let (hub, host) = fake_with_config(active_input::PromptMode::Auto, true);
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+
+        let started = Instant::now();
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        let reading = current_any(hub, GAMEPAD_KIND).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(pad(reading).buttons, A);
+        release(reading);
+        assert!(
+            elapsed < POLL,
+            "source->read latency {:?} exceeded poll interval {:?}",
+            elapsed,
+            POLL
+        );
+    }
+
+    #[test]
+    fn dual_input_pad_press_held_through_hysteresis_reaches_the_game() {
+        let (hub, host) = fake_with_config(active_input::PromptMode::Off, true);
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.01,
+            ..Default::default()
+        });
+        hub.poll_at(10_000);
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll_at(100_000);
+        assert_eq!(hub.state().active_input.active_family(), InputFamily::KeyboardMouse);
+
+        // A pressed 50 ms after the switch and held: hysteresis holds the
+        // switch back, then lets it through instead of dropping the press.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.pads[0] = Some(PadState {
+                buttons: A,
+                left_x: 0.01,
+                ..Default::default()
+            });
+        }
+        hub.poll_at(150_000);
+        assert_eq!(hub.state().active_input.active_family(), InputFamily::KeyboardMouse);
+        hub.poll_at(400_000);
+        assert_eq!(hub.state().active_input.active_family(), InputFamily::Xbox);
+        let r = current_any(hub, GAMEPAD_KIND).unwrap();
+        assert_eq!(pad(r).buttons, A);
+        release(r);
+    }
+
+    #[test]
+    fn dual_input_never_writes_off_or_forced_prompts() {
+        for (mode, use_keys) in [
+            (active_input::PromptMode::Off, true),
+            (active_input::PromptMode::Forced(InputFamily::Xbox), true),
+            (active_input::PromptMode::Forced(InputFamily::PlayStation), true),
+            (active_input::PromptMode::Forced(InputFamily::KeyboardMouse), false),
+        ] {
+            let (hub, host) = fake_with_config(mode, true);
+            host.lock().unwrap().pads[0] = Some(PadState {
+                left_x: 0.01,
+                ..Default::default()
+            });
+            hub.poll_at(10_000);
+            if use_keys {
+                host.lock().unwrap().keys = vec![key(b'W')];
+            } else {
+                host.lock().unwrap().pads[0] = Some(PadState {
+                    buttons: A,
+                    ..Default::default()
+                });
+            }
+            hub.poll_at(500_000);
+            assert_eq!(hub.state().active_input.transition_count(), 1);
+            assert_eq!(hub.active_prompt_family(), mode.initial_family());
+        }
+    }
+
+    #[test]
+    fn replay_scenario_gamepad_to_keyboard_mouse_to_gamepad_transitions_and_game_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scenario-pad-kbm-pad.vinput");
+        let ps_families = [
+            InputFamily::PlayStation,
+            InputFamily::Xbox,
+            InputFamily::Xbox,
+            InputFamily::Xbox,
+        ];
+        let trace = vec![
+            // t=0: PlayStation pad and mouse establish baseline (no switch).
+            record_replay::RecordedSample {
+                timestamp_us: 0,
+                sample: InputSample {
+                    pads: [Some(PadState::default()), None, None, None],
+                    pad_families: ps_families,
+                    mouse: Some(MouseState {
+                        position_x: 50,
+                        position_y: 50,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            // t=100ms: PlayStation pad presses A -> Xbox -> PlayStation.
+            record_replay::RecordedSample {
+                timestamp_us: 100_000,
+                sample: InputSample {
+                    pads: [
+                        Some(PadState {
+                            buttons: A,
+                            ..Default::default()
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    pad_families: ps_families,
+                    mouse: Some(MouseState {
+                        position_x: 50,
+                        position_y: 50,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            // t=450ms (>=300ms hysteresis): keyboard W + mouse click/move -> PlayStation -> KeyboardMouse.
+            record_replay::RecordedSample {
+                timestamp_us: 450_000,
+                sample: InputSample {
+                    pads: [Some(PadState::default()), None, None, None],
+                    pad_families: ps_families,
+                    keys: vec![key(b'W')],
+                    mouse: Some(MouseState {
+                        buttons: MOUSE_LEFT,
+                        position_x: 62,
+                        position_y: 50,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            // t=800ms (>=300ms hysteresis): PlayStation pad presses B -> KeyboardMouse -> PlayStation.
+            record_replay::RecordedSample {
+                timestamp_us: 800_000,
+                sample: InputSample {
+                    pads: [
+                        Some(PadState {
+                            buttons: B,
+                            ..Default::default()
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    pad_families: ps_families,
+                    keys: Vec::new(),
+                    mouse: Some(MouseState {
+                        buttons: 0,
+                        position_x: 62,
+                        position_y: 50,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        ];
+        record_replay::save_trace_file(&path, &trace).unwrap();
+        let loaded = record_replay::load_trace_file(&path).unwrap();
+
+        let clock_us = Arc::new(AtomicU64::new(0));
+        let clock_ref = Arc::clone(&clock_us);
+        let replay = record_replay::ReplaySource::from_samples(
+            loaded,
+            Box::new(move || clock_ref.load(Ordering::Relaxed)),
+        );
+        let hub = Hub::new_with_config(
+            Box::new(replay),
+            active_input::PromptMode::Auto,
+            false,
+            Box::leak(Box::new(active_input::PromptSlot::new(
+                active_input::PromptMode::Auto.initial_family(),
+            ))),
+        );
+
+        // Baseline at t=0.
+        hub.poll_at(0);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::Xbox));
+        assert_eq!(hub.state().active_input.transition_count(), 0);
+
+        // Phase 1: Gamepad (PlayStation) press A.
+        clock_us.store(100_000, Ordering::Relaxed);
+        hub.poll_at(100_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 1);
+        let r_pad1 = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r_pad1).buttons, A);
+        release(r_pad1);
+
+        // Phase 2: Keyboard + Mouse input.
+        clock_us.store(450_000, Ordering::Relaxed);
+        hub.poll_at(450_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::KeyboardMouse));
+        assert_eq!(hub.state().active_input.transition_count(), 2);
+        let r_key = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let key_count = slot::<extern "system" fn(*const Reading) -> u32, _>(r_key, 0x70);
+        let get_keys =
+            slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r_key, 0x78);
+        assert_eq!(key_count(r_key), 1);
+        let mut got_keys = [KeyState::default(); 2];
+        assert_eq!(get_keys(r_key, 2, got_keys.as_mut_ptr()), 1);
+        assert_eq!(got_keys[0].virtual_key, b'W');
+        release(r_key);
+
+        let r_mouse = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        let get_mouse =
+            slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(r_mouse, 0x80);
+        let mut got_mouse = MouseState::default();
+        assert!(get_mouse(r_mouse, &mut got_mouse));
+        assert_eq!(got_mouse.buttons, MOUSE_LEFT);
+        assert_eq!(got_mouse.position_x, 62);
+        release(r_mouse);
+
+        // Phase 3: Back to Gamepad (PlayStation) press B.
+        clock_us.store(800_000, Ordering::Relaxed);
+        hub.poll_at(800_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 3);
+        let r_pad2 = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r_pad2).buttons, B);
+        release(r_pad2);
+
+        // End-of-stream: next poll releases B cleanly with zero stuck buttons and no spurious switch.
+        clock_us.store(808_000, Ordering::Relaxed);
+        hub.poll_at(808_000);
+        assert_eq!(hub.active_prompt_family(), Some(InputFamily::PlayStation));
+        assert_eq!(hub.state().active_input.transition_count(), 3);
+        let r_neutral = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r_neutral), PadState::default());
+        release(r_neutral);
+    }
+
+    #[test]
+    fn replay_end_of_stream_releases_fallback_pad_buttons_cleanly() {
+        let clock_us = Arc::new(AtomicU64::new(0));
+        let clock_ref = Arc::clone(&clock_us);
+        let replay = record_replay::ReplaySource::from_samples(
+            vec![record_replay::RecordedSample {
+                timestamp_us: 0,
+                sample: InputSample {
+                    keys: vec![key(ENTER)],
+                    ..Default::default()
+                },
+            }],
+            Box::new(move || clock_ref.load(Ordering::Relaxed)),
+        );
+        let hub = Hub::new(Box::new(replay));
+
+        hub.poll_at(0);
+        let held = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(held).buttons, A);
+        release(held);
+
+        clock_us.store(8_000, Ordering::Relaxed);
+        hub.poll_at(8_000);
+        let released = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(released), PadState::default());
+        release(released);
+    }
+
+    #[test]
+    fn record_and_replay_edges_visible_on_next_poll() {
+        const ITERATIONS: usize = 200;
+
+        // 1. ReplaySource -> Hub::poll_at -> game read: every scheduled edge is visible
+        // immediately on the poll at its timestamp (within 1 poll period).
+        let samples: Vec<record_replay::RecordedSample> = (0..ITERATIONS)
+            .map(|i| record_replay::RecordedSample {
+                timestamp_us: (i as u64) * 8_000,
+                sample: InputSample {
+                    pads: [
+                        Some(PadState {
+                            buttons: if i % 2 == 0 { A } else { B },
+                            ..Default::default()
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let clock_us = Arc::new(AtomicU64::new(0));
+        let clock_ref = Arc::clone(&clock_us);
+        let replay = record_replay::ReplaySource::from_samples(
+            samples,
+            Box::new(move || clock_ref.load(Ordering::Relaxed)),
+        );
+        let hub = Hub::new(Box::new(replay));
+
+        for i in 0..ITERATIONS {
+            let ts = (i as u64) * 8_000;
+            let expected = if i % 2 == 0 { A } else { B };
+            if i > 0 {
+                let prev = if (i - 1) % 2 == 0 { A } else { B };
+                let before_ts = ts - 1;
+                clock_us.store(before_ts, Ordering::Relaxed);
+                hub.poll_at(before_ts);
+                let reading = current(hub, GAMEPAD_KIND, 0).unwrap();
+                assert_eq!(pad(reading).buttons, prev);
+                release(reading);
+            }
+            clock_us.store(ts, Ordering::Relaxed);
+            hub.poll_at(ts);
+            let reading = current(hub, GAMEPAD_KIND, 0).unwrap();
+            let got = pad(reading).buttons;
+            release(reading);
+            assert_eq!(got, expected);
+        }
+
+        // 2. RecordingSource -> Hub::poll_at -> game read: every host edge is visible
+        // immediately on the very next poll without buffering delay.
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("edge-visibility-record.vinput");
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let rec_clock = Arc::new(AtomicU64::new(0));
+        let rec_clock_ref = Arc::clone(&rec_clock);
+        let recorder = record_replay::RecordingSource::to_file_with_clock(
+            Box::new(Fake {
+                host: Arc::clone(&host),
+                pad_connections: PadConnections::default(),
+                handoff: None,
+            }),
+            &rec_path,
+            Box::new(move || rec_clock_ref.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+        let rec_hub = Hub::new(Box::new(recorder));
+
+        for i in 0..ITERATIONS {
+            let ts = (i as u64) * 8_000;
+            let expected = if i % 2 == 0 { A } else { B };
+            host.lock().unwrap().pads[0] = Some(PadState {
+                buttons: expected,
+                ..Default::default()
+            });
+            rec_clock.store(ts, Ordering::Relaxed);
+            rec_hub.poll_at(ts);
+            let reading = current(rec_hub, GAMEPAD_KIND, 0).unwrap();
+            let got = pad(reading).buttons;
+            release(reading);
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn recording_source_forwards_set_capture_allowed_under_dual_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("dual-capture-forward.vinput");
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let rec_clock = Arc::new(AtomicU64::new(0));
+        let rec_clock_ref = Arc::clone(&rec_clock);
+        let recorder = record_replay::RecordingSource::to_file_with_clock(
+            Box::new(Fake {
+                host: Arc::clone(&host),
+                pad_connections: PadConnections::default(),
+                handoff: None,
+            }),
+            &rec_path,
+            Box::new(move || rec_clock_ref.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+        let hub = Hub::new_with_config(
+            Box::new(recorder),
+            active_input::PromptMode::Off,
+            true,
+            Box::leak(Box::new(active_input::PromptSlot::new(None))),
+        );
+
+        // Initial poll with pad connected at rest: active family is Xbox -> capture disallowed (false).
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll_at(0);
+        assert_eq!(host.lock().unwrap().capture_allowed, vec![false]);
+
+        // Press W -> switches to KeyboardMouse -> capture allowed (true).
+        host.lock().unwrap().keys = vec![key(b'W')];
+        rec_clock.store(100_000, Ordering::Relaxed);
+        hub.poll_at(100_000);
+        assert_eq!(host.lock().unwrap().capture_allowed, vec![false, true]);
+
+        // Press A on pad after hysteresis -> switches back to Xbox -> capture disallowed (false).
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.pads[0] = Some(PadState {
+                buttons: A,
+                ..Default::default()
+            });
+        }
+        rec_clock.store(500_000, Ordering::Relaxed);
+        hub.poll_at(500_000);
+        assert_eq!(
+            host.lock().unwrap().capture_allowed,
+            vec![false, true, false]
+        );
     }
 }

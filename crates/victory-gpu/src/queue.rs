@@ -593,6 +593,16 @@ struct CommandBatch<T> {
     /// The op indices that open a later command list of the execute,
     /// ascending (`MetalBackend::submit_ops_listed`).
     list_starts: Vec<usize>,
+    /// `VICTORY_METAL_STATE_CONTRACT`: snapshots of this execute's lists, applied
+    /// when this batch reaches GPU submission order in `drain_lines`.
+    #[cfg(windows)]
+    state_contract: Vec<(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)>,
+    /// `VICTORY_METAL_DEPS_CENSUS`: execution-order barrier events aligned to this batch's op indices.
+    #[cfg(windows)]
+    deps_barriers: Vec<crate::backend::metal_deps_census::BarrierEvent>,
+    /// `VICTORY_METAL_DEPS_CENSUS`: per-list dispatch/unexact-compute summaries applied in execution order.
+    #[cfg(windows)]
+    deps_lists: Vec<std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>>,
 }
 
 #[cfg(any(windows, test))]
@@ -603,12 +613,33 @@ enum CommandChunk<T> {
 
 #[cfg(any(windows, test))]
 impl<T> Default for CommandBatch<T> {
-    fn default() -> Self { Self { chunks: Vec::new(), len: 0, list_starts: Vec::new() } }
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+            list_starts: Vec::new(),
+            #[cfg(windows)]
+            state_contract: Vec::new(),
+            #[cfg(windows)]
+            deps_barriers: Vec::new(),
+            #[cfg(windows)]
+            deps_lists: Vec::new(),
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
 impl<T> CommandBatch<T> {
-    fn is_empty(&self) -> bool { self.chunks.is_empty() }
+    fn is_empty(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.chunks.is_empty() && self.state_contract.is_empty() && self.deps_barriers.is_empty() && self.deps_lists.is_empty()
+        }
+        #[cfg(not(windows))]
+        {
+            self.chunks.is_empty()
+        }
+    }
 
     fn range(&mut self, recording: &std::sync::Arc<Vec<T>>, range: std::ops::Range<usize>) {
         if !range.is_empty() {
@@ -1610,28 +1641,158 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// Keep waits and writes at their recording positions. A blocked queue can
 /// resume after another queue submits the GPU work that produces its value.
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn submit_metal(this: This, lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>>) {
+    submit_metal_with_contract(this, lists, Vec::new(), Vec::new());
+}
+
+#[cfg(windows)]
+fn attach_state_contracts(
+    packets: &mut Vec<MetalPacket>,
+    state_contracts: Vec<(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)>,
+) {
+    if state_contracts.is_empty() {
+        return;
+    }
+    if let Some(MetalPacket::Metal(batch, _)) = packets.iter_mut().find(|p| matches!(p, MetalPacket::Metal(..))) {
+        batch.state_contract = state_contracts;
+    } else {
+        packets.push(MetalPacket::Metal(
+            CommandBatch { state_contract: state_contracts, ..CommandBatch::default() },
+            None,
+        ));
+    }
+}
+
+#[cfg(windows)]
+fn execute_state_contracts(
+    titles: &[This],
+) -> Vec<(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)> {
+    if !crate::backend::metal_state_contract::enabled() {
+        return Vec::new();
+    }
+    titles.iter().filter_map(|&list| crate::list::state_contract_snapshot(list)).collect()
+}
+
+#[cfg(windows)]
+fn execute_deps_barriers(
+    titles: &[This],
+) -> Vec<Option<std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>>> {
+    if !crate::backend::metal_deps_census::enabled() {
+        return Vec::new();
+    }
+    titles.iter().map(|&list| crate::list::deps_census_snapshot(list)).collect()
+}
+
+#[cfg(windows)]
+fn run_deps_lists(lists: &[std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>]) {
+    if !crate::backend::metal_deps_census::enabled() || lists.is_empty() {
+        return;
+    }
+    for list in lists {
+        crate::backend::metal_deps_census::note_list_dispatches(list.dispatches, &list.unexact);
+    }
+}
+
+#[cfg(windows)]
+fn run_state_contracts(
+    contracts: &[(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)],
+) {
+    if contracts.is_empty() {
+        return;
+    }
+    let frame = crate::backend::metal_render::recording_frame();
+    for (events, heap) in contracts {
+        let heap = *heap;
+        crate::backend::metal_state_contract::close_list(events, frame, || {
+            crate::backend::metal_state_contract::heap_uav_texture_views(heap)
+        });
+    }
+}
+
+#[cfg(windows)]
+fn submit_metal_with_contract(
+    this: This,
+    lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>>,
+    state_contracts: Vec<(std::sync::Arc<crate::backend::metal_state_contract::ListEvents>, usize)>,
+    deps_barriers: Vec<Option<std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>>>,
+) {
     if crate::backend::metal_shutdown::requested() {
         return;
     }
     if crate::free_run::null_sink() {
         let lists: Vec<_> = lists.into_iter().collect();
-        enqueue_metal_packets(this, null_packets(lists.iter().flat_map(|ops| ops.iter())));
+        let mut packets = null_packets(lists.iter().flat_map(|ops| ops.iter()));
+        attach_state_contracts(&mut packets, state_contracts);
+        enqueue_metal_packets(this, packets);
         return;
     }
-    enqueue_metal_packets(this, metal_packets(lists, waits()));
+    let mut packets = metal_packets_with_deps(lists, waits(), &deps_barriers);
+    attach_state_contracts(&mut packets, state_contracts);
+    enqueue_metal_packets(this, packets);
+}
+
+#[cfg(all(windows, test))]
+fn metal_packets(lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>>, keep_waits: bool) -> Vec<MetalPacket> {
+    metal_packets_with_deps(lists, keep_waits, &[])
+}
+
+/// Whether `metal_packets_with_deps` should attach `deps_lists` / `deps_barriers` to the current
+/// batch slice. False for an empty pre-sync slice (`range_start == range_end && !is_tail`) so an
+/// empty `MetalPacket::Metal` is never emitted before `MetalPacket::Value(wait)`.
+#[inline]
+const fn should_push_deps_range(range_start: usize, range_end: usize, is_tail: bool) -> bool {
+    is_tail || range_start < range_end
 }
 
 #[cfg(windows)]
-fn metal_packets(lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>>, keep_waits: bool) -> Vec<MetalPacket> {
+fn metal_packets_with_deps(
+    lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>>,
+    keep_waits: bool,
+    deps_lists: &[Option<std::sync::Arc<crate::backend::metal_deps_census::ListBarriers>>],
+) -> Vec<MetalPacket> {
     use crate::backend::metal_frame_profile::{self as profile, Counter};
     use crate::backend::metal_render::MetalOp;
     let mut packets = Vec::new();
     let mut commands = CommandBatch::default();
     let profile_draws = profile::enabled();
     let (mut draws, mut meshes) = (0, 0);
-    for ops in lists {
+    for (list_idx, ops) in lists.into_iter().enumerate() {
         commands.begin_list();
+        let deps = deps_lists.get(list_idx).and_then(Option::as_ref);
+        let mut deps_cursor = 0usize;
+        let mut deps_list_pushed = false;
+        let push_deps_range = |commands: &mut CommandBatch<MetalOp>,
+                                   deps_cursor: &mut usize,
+                                   deps_list_pushed: &mut bool,
+                                   batch_offset: usize,
+                                   range_start: usize,
+                                   range_end: usize,
+                                   is_tail: bool| {
+            let Some(deps) = deps else { return };
+            // Never populate `deps_lists` or `deps_barriers` on an empty pre-sync slice
+            // (`start == at`, 0 GPU ops): doing so would make `commands.is_empty()` false
+            // and emit an empty `MetalPacket::Metal` before `MetalPacket::Value(wait)`,
+            // causing `attach_state_contracts` to run before the wait.
+            if !should_push_deps_range(range_start, range_end, is_tail) {
+                return;
+            }
+            if !*deps_list_pushed {
+                commands.deps_lists.push(std::sync::Arc::clone(deps));
+                *deps_list_pushed = true;
+            }
+            while let Some(&ev) = deps.events.get(*deps_cursor) {
+                if !is_tail && ev.op_index > range_end {
+                    break;
+                }
+                let shifted = batch_offset + ev.op_index.saturating_sub(range_start).min(range_end.saturating_sub(range_start));
+                commands.deps_barriers.push(crate::backend::metal_deps_census::BarrierEvent {
+                    op_index: shifted,
+                    ..ev
+                });
+                *deps_cursor += 1;
+            }
+        };
         let mut start = 0;
         for (at, op) in ops.iter().enumerate() {
             if profile_draws && let MetalOp::Draw(draw) = op {
@@ -1643,7 +1804,9 @@ fn metal_packets(lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backe
             if !matches!(op, MetalOp::Wait(_) | MetalOp::Write { .. } | MetalOp::CopyMemory { .. }) {
                 continue;
             }
+            let batch_offset = commands.len;
             commands.range(&ops, start..at);
+            push_deps_range(&mut commands, &mut deps_cursor, &mut deps_list_pushed, batch_offset, start, at, false);
             start = at + 1;
             let sync = match *op {
                 MetalOp::Wait(wait) if keep_waits => MetalPacket::Value(wait),
@@ -1672,7 +1835,9 @@ fn metal_packets(lists: impl IntoIterator<Item = std::sync::Arc<Vec<crate::backe
             }
             packets.push(sync);
         }
+        let batch_offset = commands.len;
         commands.range(&ops, start..ops.len());
+        push_deps_range(&mut commands, &mut deps_cursor, &mut deps_list_pushed, batch_offset, start, ops.len(), true);
     }
     if !commands.is_empty() {
         packets.push(MetalPacket::Metal(commands, None));
@@ -2275,9 +2440,16 @@ fn drain_lines(lines: &std::sync::Mutex<Vec<usize>>, force: Force, mut budget: u
                             }
                         }
                     }
-                    Held::Metal(ops, _) if crate::free_run::null_sink() => run_null_ops(&ops),
+                    Held::Metal(ops, _) if crate::free_run::null_sink() => {
+                        run_state_contracts(&ops.state_contract);
+                        run_null_ops(&ops);
+                    }
                     Held::Metal(ops, prepared) => {
-                        if let Some(m) = crate::backend::metal::backend() {
+                        run_state_contracts(&ops.state_contract);
+                        run_deps_lists(&ops.deps_lists);
+                        if !ops.chunks.is_empty()
+                            && let Some(m) = crate::backend::metal::backend()
+                        {
                             // Compute queues encode on the compute lane (`VICTORY_METAL_ASYNC_COMPUTE_QUEUE`),
                             // but MetalFX upscaling, ray tracing (one bridge fence and
                             // scratch ring) and ambient stand-ins (the helper's cells)
@@ -2285,8 +2457,12 @@ fn drain_lines(lines: &std::sync::Mutex<Vec<usize>>, force: Force, mut budget: u
                             let _lane = crate::backend::metal_async_queue::enter_guest(queue.desc.kind, || {
                                 crate::backend::metal_async_queue::first_private(ops.iter().map(crate::backend::metal_render::MetalOp::private))
                             });
-                            if let Some(serial) = m.submit_ops_listed(&ops.refs(), prepared.as_ref(), ops.list_starts()) {
+                            if let Some(serial) = m.submit_ops_listed_with_deps(&ops.refs(), prepared.as_ref(), ops.list_starts(), &ops.deps_barriers) {
                                 queue.metal_submission.store(serial, Ordering::Relaxed);
+                            }
+                        } else if !ops.deps_barriers.is_empty() {
+                            for &ev in &ops.deps_barriers {
+                                crate::backend::metal_deps_census::apply_barrier(ev);
                             }
                         }
                     }
@@ -2661,6 +2837,26 @@ fn join_lists<T>(lists: impl IntoIterator<Item = std::sync::Arc<Vec<T>>>, barrie
     (ops, barriers)
 }
 
+/// `per_title` (one entry per title list) aligned to `joined`, the lists
+/// [`join_lists`] made of `titles`: the barrier lists it put in get `None`.
+/// `titles` empty (no join happened): `per_title` as is.
+#[cfg(any(windows, test))]
+fn align_to_joined<T, D>(titles: &[std::sync::Arc<Vec<T>>], joined: &[std::sync::Arc<Vec<T>>], per_title: Vec<Option<D>>) -> Vec<Option<D>> {
+    if titles.is_empty() || joined.len() == per_title.len() {
+        return per_title;
+    }
+    let mut per_title = per_title.into_iter();
+    let mut next = 0;
+    joined.iter().map(|list| {
+        if titles.get(next).is_some_and(|title| std::sync::Arc::ptr_eq(title, list)) {
+            next += 1;
+            per_title.next().flatten()
+        } else {
+            None
+        }
+    }).collect()
+}
+
 /// The Metal commands of an execute's lists. With concurrent title compute
 /// (`VICTORY_METAL_CONCURRENT_CS` unset, `1` or `2`) a UAV barrier separates
 /// two lists whose dispatches meet at the boundary inside a run that may be
@@ -2669,11 +2865,26 @@ fn join_lists<T>(lists: impl IntoIterator<Item = std::sync::Arc<Vec<T>>>, barrie
 /// concatenated, as before.
 #[cfg(windows)]
 fn execute_ops(titles: &[This]) -> Vec<std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>> {
+    execute_ops_keeping(titles, None)
+}
+
+/// [`execute_ops`]; `kept`: also each title list's own commands, so a
+/// per-title snapshot can be aligned to the joined lists ([`align_to_joined`]).
+#[cfg(windows)]
+fn execute_ops_keeping(
+    titles: &[This],
+    mut kept: Option<&mut Vec<std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>>>,
+) -> Vec<std::sync::Arc<Vec<crate::backend::metal_render::MetalOp>>> {
     use crate::backend::metal_render::{MetalOp, cs_list_boundary_barriers, cs_may_head_concurrent, note_cs_list_boundary_barriers};
     let commands = titles.iter().map(|&list| crate::list::metal_commands(list));
     if titles.len() < 2 || !cs_list_boundary_barriers() {
         return commands.collect();
     }
+    let commands = commands.inspect(|ops| {
+        if let Some(kept) = kept.as_deref_mut() {
+            kept.push(std::sync::Arc::clone(ops));
+        }
+    });
     let keep_writes = crate::backend::metal_write_in_cs::enabled();
     let (ops, barriers) = join_lists(commands, || MetalOp::UavBarrier(crate::backend::metal_submit_plan::BarrierScope::all()), |op| match op {
         MetalOp::Compute(cmd) => ListEdge::Dispatch { concurrent: cs_may_head_concurrent(cmd) },
@@ -2712,7 +2923,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let titles = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         if !this.is_null() {
-            submit_metal(this, execute_ops(titles));
+            // `VICTORY_METAL_DEPS_CENSUS`: list boundary barriers add lists, so
+            // the per-title snapshots follow the joined lists.
+            let mut kept = Vec::new();
+            let census = crate::backend::metal_deps_census::enabled();
+            let ops = execute_ops_keeping(titles, census.then_some(&mut kept));
+            let contracts = execute_state_contracts(titles);
+            let deps = align_to_joined(&kept, &ops, execute_deps_barriers(titles));
+            submit_metal_with_contract(this, ops, contracts, deps);
         }
         return;
     }
@@ -2720,6 +2938,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(m) = crate::backend::metal::backend() {
         // SAFETY: the title passes `count` lists.
         let titles = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        run_state_contracts(&execute_state_contracts(titles));
         let ops = execute_ops(titles);
         let refs: Vec<_> = ops.iter().flat_map(|ops| ops.iter()).collect();
         let list_starts: Vec<_> = ops.iter().scan(0, |at, list| Some(std::mem::replace(at, *at + list.len()))).skip(1).collect();
@@ -3003,6 +3222,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// 1-based `PresentX` frame number currently being recorded on the title thread.
+#[cfg(windows)]
+pub(crate) fn current_title_frame() -> u64 {
+    FRAMES.load(Ordering::Relaxed).saturating_add(1)
+}
+
 /// Shows the first plane's first resource in our window.
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
@@ -3138,6 +3363,31 @@ extern "system" fn present(
                 if !res.is_null() {
                     resources.push((index, res));
                 }
+            }
+        }
+        if crate::backend::metal_ui_draw_dump::active()
+            || crate::backend::metal_prompt_replace::tracking_plane1()
+        {
+            let plane_id = |slot: usize| -> Option<crate::backend::metal_ui_draw_dump::PlaneIdentity> {
+                let &(_, res) = resources.iter().find(|(s, _)| *s == slot)?;
+                let (guest_address, width, height, dxgi_format) = crate::resource::texture_memory(res)
+                    .map_or((0, 0, 0, 0), |(addr, desc)| {
+                        (addr as u64, desc.width, desc.height, desc.format)
+                    });
+                Some(crate::backend::metal_ui_draw_dump::PlaneIdentity {
+                    resource_key: res as usize,
+                    guest_address,
+                    width,
+                    height,
+                    dxgi_format,
+                })
+            };
+            let p1 = plane_id(1);
+            if crate::backend::metal_ui_draw_dump::active() {
+                crate::backend::metal_ui_draw_dump::on_present(frame, plane_id(0), p1);
+            }
+            if crate::backend::metal_prompt_replace::tracking_plane1() {
+                crate::backend::metal_prompt_replace::on_present(p1);
             }
         }
         if async_metal_submit() {
@@ -3610,6 +3860,27 @@ mod tests {
     }
 
     #[test]
+    fn per_title_snapshots_follow_the_joined_lists() {
+        // E13 review: a list boundary barrier is a list of its own; the
+        // titles' snapshots must stay on their own lists.
+        let titles: Vec<_> = ["dd", "dd", "w", "d"].iter().map(|l| std::sync::Arc::new(l.chars().collect::<Vec<_>>())).collect();
+        let (joined, barriers) = join_lists(titles.iter().cloned(), || 'B', |op| match *op {
+            'd' => ListEdge::Dispatch { concurrent: true },
+            _ => ListEdge::Other,
+        });
+        assert_eq!(barriers, 1);
+        assert_eq!(joined.len(), 5);
+        let aligned = align_to_joined(&titles, &joined, vec![Some(0), Some(1), None, Some(3)]);
+        assert_eq!(aligned, vec![Some(0), None, Some(1), None, Some(3)]);
+        // The same list twice in one execute.
+        let twice = vec![titles[0].clone(), titles[0].clone()];
+        let (joined, _) = join_lists(twice.iter().cloned(), || 'B', |_| ListEdge::Dispatch { concurrent: true });
+        assert_eq!(align_to_joined(&twice, &joined, vec![Some(7), Some(8)]), vec![Some(7), None, Some(8)]);
+        // No join: as is.
+        assert_eq!(align_to_joined::<char, u8>(&[], &joined, vec![Some(1)]), vec![Some(1)]);
+    }
+
+    #[test]
     fn list_boundary_barriers_go_only_where_dispatches_meet() {
         // Modes 1 and 2: between dispatches, also across skin fills and
         // empty lists.
@@ -3709,6 +3980,81 @@ mod tests {
         assert!(std::ptr::eq(a[0], &first[1]));
         assert!(std::ptr::eq(b[0], &first[3]));
         assert!(std::ptr::eq(b[1], &second[0]));
+    }
+
+    #[test]
+    fn should_push_deps_range_skips_empty_pre_wait_slice() {
+        assert!(!should_push_deps_range(0, 0, false));
+        assert!(!should_push_deps_range(5, 5, false));
+        assert!(should_push_deps_range(0, 1, false));
+        assert!(should_push_deps_range(0, 0, true));
+        assert!(should_push_deps_range(2, 5, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn metal_packets_with_deps_no_empty_pre_wait_packet_and_zero_carried_bad() {
+        use crate::backend::metal_deps_census::{BarrierEvent, BarrierKind, ListBarriers};
+        use crate::backend::metal_render::MetalOp;
+        use crate::backend::metal_state_contract::{
+            Access, Counts, Event, ListEvents, RENDER_TARGET, SubresourceRange, Table,
+        };
+        use crate::list::ValueWait;
+        use std::sync::Arc;
+
+        // List starts with `MetalOp::Wait(...)` followed by a GPU op, with both a `ListBarriers`
+        // entry and a `state_contract` list attached.
+        let wait = MetalOp::Wait(ValueWait::new(0x1000, 1, 1, true));
+        let marker = MetalOp::DepthToNative { resource: 7 };
+        let list_ops = Arc::new(vec![wait, marker]);
+
+        let mut deps = ListBarriers::default();
+        deps.dispatches = 1;
+        deps.push_barrier(BarrierEvent {
+            op_index: 0,
+            texture: 42,
+            kind: BarrierKind::Legacy { state_after: RENDER_TARGET, whole: true },
+            range: SubresourceRange::All,
+            simultaneous: false,
+        });
+        let deps = Arc::new(deps);
+
+        // Producer list (before wait completes) leaves texture 42 in SHADER_RESOURCE (0x40),
+        // then consumer list (after wait) reads texture 42 as SRV.
+        let mut producer = ListEvents::default();
+        producer.push(Event::Barrier { texture: 42, whole: true, states: Some((RENDER_TARGET, 0x40)) });
+        let mut consumer = ListEvents::default();
+        consumer.push(Event::Access {
+            resource: 0x100,
+            texture: 42,
+            access: Access::Srv,
+            range: SubresourceRange::All,
+            shader: 0x1,
+        });
+
+        let mut packets = metal_packets_with_deps([list_ops], true, &[Some(deps.clone())]);
+        attach_state_contracts(&mut packets, vec![(Arc::new(consumer), 0)]);
+
+        // Must NOT emit an empty MetalPacket::Metal before MetalPacket::Value(wait)!
+        let [MetalPacket::Value(_), MetalPacket::Metal(batch, None)] = packets.as_slice() else {
+            panic!("expected [Value(wait), Metal(post-wait)], got {} packets", packets.len());
+        };
+        assert_eq!(batch.chunks.len(), 1);
+        assert_eq!(batch.deps_lists.len(), 1);
+        assert_eq!(batch.deps_barriers.len(), 1);
+        assert_eq!(batch.deps_barriers[0].op_index, 0);
+        assert_eq!(batch.state_contract.len(), 1);
+
+        // Simulate execution order: producer runs before wait, then consumer's state_contract runs
+        // on the post-wait MetalPacket -> carried_bad MUST be 0.
+        let mut table = Table::default();
+        let mut counts = Counts::default();
+        table.close_list(&producer, &mut counts);
+        for (list, _) in &batch.state_contract {
+            table.close_list(list, &mut counts);
+        }
+        assert_eq!(counts.carried_checked, 1);
+        assert_eq!(counts.carried_bad, 0);
     }
 
     #[test]

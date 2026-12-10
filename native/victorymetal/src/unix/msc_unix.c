@@ -41,8 +41,13 @@ static struct {
   char deploy_target[16]; /* empty: IRCompilerSetMinimumDeploymentTarget not called */
   IRCompatibilityFlags compat;
   IRDescriptorRangeFlags desc;
+  int serialize; /* VICTORY_MSC_SERIALIZE: one compile at a time unless "0" */
 } msc_opts;
 static pthread_once_t msc_opts_once = PTHREAD_ONCE_INIT;
+/* x86_64 MSC 4.0.3 under Rosetta 2 corrupts metallibs process-wide when compiles
+ * overlap (m3-msc-mt-determinism: 680/1000 truncated, no crash); one at a time is
+ * byte-identical to arm64. */
+static pthread_mutex_t msc_compile_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void msc_opts_bad(const char *var, const char *value) {
   fprintf(stderr, "victorymetal msc: unknown %s=%s, using the default\n", var, value);
@@ -138,9 +143,11 @@ static void msc_opts_read(void) {
     }
   }
 
-  fprintf(stderr, "victorymetal msc: opts gpu_family=%s deploy_target=%s compat_flags=0x%x desc_flags=0x%x\n",
+  v = getenv("VICTORY_MSC_SERIALIZE");
+  msc_opts.serialize = !(v && !strcmp(v, "0"));
+  fprintf(stderr, "victorymetal msc: opts gpu_family=%s deploy_target=%s compat_flags=0x%x desc_flags=0x%x serialize=%d\n",
           msc_opts.gpu_family_name, msc_opts.deploy_target[0] ? msc_opts.deploy_target : "unset",
-          (unsigned)msc_opts.compat, (unsigned)msc_opts.desc);
+          (unsigned)msc_opts.compat, (unsigned)msc_opts.desc, msc_opts.serialize);
 }
 
 static void fail(struct msc_compile_params *p, const char *what, IRError *err) {
@@ -153,9 +160,8 @@ static void fail(struct msc_compile_params *p, const char *what, IRError *err) {
   p->ret = -1;
 }
 
-static NTSTATUS compile(struct msc_compile_params *p, struct msc_stage_in_params *stage_in,
-                        struct msc_geometry_params *geometry) {
-  pthread_once(&msc_opts_once, msc_opts_read);
+static NTSTATUS compile_unlocked(struct msc_compile_params *p, struct msc_stage_in_params *stage_in,
+                                 struct msc_geometry_params *geometry) {
   p->metallib = NULL;
   p->metallib_len = 0;
   p->threadgroup[0] = p->threadgroup[1] = p->threadgroup[2] = 0;
@@ -281,7 +287,12 @@ static NTSTATUS compile(struct msc_compile_params *p, struct msc_stage_in_params
   }
   /* D3D12 semantics: reads past a view give 0, writes past it are dropped
    * (title memory is the GPU's memory here: a stray write is corruption). */
-  IRCompilerSetCompatibilityFlags(compiler, msc_opts.compat);
+  IRCompatibilityFlags compat = msc_opts.compat;
+  if (p->compat_override & MSC_COMPAT_OVERRIDE) {
+    compat = (IRCompatibilityFlags)(p->compat_override & MSC_COMPAT_KNOWN);
+    p->compat_override = 0;
+  }
+  IRCompilerSetCompatibilityFlags(compiler, compat);
   if (geometry && p->stage == IRShaderStageVertex) {
     IRCompilerEnableGeometryAndTessellationEmulation(compiler, true);
     IRCompilerSetInputTopology(compiler, IRInputTopologyTriangle);
@@ -408,6 +419,19 @@ static NTSTATUS compile(struct msc_compile_params *p, struct msc_stage_in_params
   IRCompilerDestroy(compiler);
   IRRootSignatureDestroy(sig);
   return STATUS_SUCCESS;
+}
+
+/* Every MSC call of one compile (root signature to IRCompilerDestroy) under
+ * msc_compile_lock, unless VICTORY_MSC_SERIALIZE=0 (tests). */
+static NTSTATUS compile(struct msc_compile_params *p, struct msc_stage_in_params *stage_in,
+                        struct msc_geometry_params *geometry) {
+  pthread_once(&msc_opts_once, msc_opts_read);
+  if (!msc_opts.serialize)
+    return compile_unlocked(p, stage_in, geometry);
+  pthread_mutex_lock(&msc_compile_lock);
+  NTSTATUS status = compile_unlocked(p, stage_in, geometry);
+  pthread_mutex_unlock(&msc_compile_lock);
+  return status;
 }
 
 NTSTATUS _MSC_Compile(void *args) {

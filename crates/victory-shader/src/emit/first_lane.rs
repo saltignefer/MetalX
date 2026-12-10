@@ -5,7 +5,7 @@
 //! old destination in every active lane.
 //! Ported from OTTCOUTURE/VIctory-macOS 738e3d0 (#552).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::Parts;
 use crate::gfx10::{Fields, Operand};
@@ -13,15 +13,15 @@ use crate::ir::{EXEC, Inst, M0, Reg, VCC, Value};
 
 /// The results (the SGPR value written) of the `v_readfirstlane_b32` reads
 /// of a wave64 program each host half can make by itself (module notes).
-pub(super) fn read_alone(x: &Parts) -> HashSet<Value> {
+pub(super) fn read_alone(x: &Parts) -> FxHashSet<Value> {
     let p = x.p;
     if !x.native.wave64 {
-        return HashSet::new();
+        return FxHashSet::default();
     }
-    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut phi_def: HashMap<Value, (usize, usize)> = HashMap::new();
-    let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-    let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut def: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
+    let mut phi_def: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
+    let mut uses: FxHashMap<Value, Vec<(usize, usize)>> = FxHashMap::default();
+    let mut phi_uses: FxHashMap<Value, Vec<(usize, usize)>> = FxHashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (k, phi) in block.phis.iter().enumerate() {
             phi_def.insert(phi.value, (b, k));
@@ -46,7 +46,7 @@ pub(super) fn read_alone(x: &Parts) -> HashSet<Value> {
         phi_uses,
         params: x.res.params.iter().map(|&(v, _, _)| v).collect(),
     };
-    let mut out = HashSet::new();
+    let mut out = FxHashSet::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for inst in &block.insts {
             if inst.name() != "v_readfirstlane_b32" {
@@ -64,19 +64,19 @@ pub(super) fn read_alone(x: &Parts) -> HashSet<Value> {
 }
 
 /// Values decided (`Some`), and being decided (`None`).
-type Memo = HashMap<Value, Option<bool>>;
+type Memo = FxHashMap<Value, Option<bool>>;
 
 struct Analysis<'a, 'p> {
     x: &'a Parts<'p>,
     /// Where each value is written: (block, instruction).
-    def: HashMap<Value, (usize, usize)>,
+    def: FxHashMap<Value, (usize, usize)>,
     /// Where each phi value is: (block, phi).
-    phi_def: HashMap<Value, (usize, usize)>,
+    phi_def: FxHashMap<Value, (usize, usize)>,
     /// The instructions reading each value.
-    uses: HashMap<Value, Vec<(usize, usize)>>,
+    uses: FxHashMap<Value, Vec<(usize, usize)>>,
     /// The phis taking each value.
-    phi_uses: HashMap<Value, Vec<(usize, usize)>>,
-    params: HashSet<Value>,
+    phi_uses: FxHashMap<Value, Vec<(usize, usize)>>,
+    params: FxHashSet<Value>,
 }
 
 /// Lane masks and other registers a value of the first condition may not be
@@ -104,7 +104,7 @@ impl Analysis<'_, '_> {
             return false;
         };
         !self.on_cycle(b)
-            && self.active_alike(src, exec, &mut HashMap::new())
+            && self.active_alike(src, exec, &mut FxHashMap::default())
             && self.seen_only_inside(result, exec)
     }
 
@@ -183,7 +183,7 @@ impl Analysis<'_, '_> {
                 !special(code)
                     && (0..dwords).all(|k| {
                         inst.read(Reg::S(code + k))
-                            .is_some_and(|s| self.scalar_ok(s, &mut HashMap::new()))
+                            .is_some_and(|s| self.scalar_ok(s, &mut FxHashMap::default()))
                     })
             }
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
@@ -265,7 +265,7 @@ impl Analysis<'_, '_> {
     fn seen_only_inside(&self, result: Value, exec: (Value, Value)) -> bool {
         let inside = self.masks_inside(exec);
         let mut tainted = vec![result];
-        let mut done: HashSet<Value> = HashSet::new();
+        let mut done: FxHashSet<Value> = FxHashSet::default();
         while let Some(t) = tainted.pop() {
             if !done.insert(t) {
                 continue;
@@ -317,12 +317,12 @@ impl Analysis<'_, '_> {
     /// what compares into EXEC, `s_and_saveexec`, ANDs, `s_andn2` and copies
     /// make of them, and phis of them (the greatest such set: around a loop a
     /// phi of masks no wider stays so).
-    fn masks_inside(&self, exec: (Value, Value)) -> HashSet<Value> {
+    fn masks_inside(&self, exec: (Value, Value)) -> FxHashSet<Value> {
         let p = self.x.p;
         // Every SGPR dword value an operation of those kinds writes, by the
         // rule that keeps it inside.
-        let mut rules: HashMap<Value, Vec<Value>> = HashMap::new();
-        let mut any: HashMap<Value, Vec<Value>> = HashMap::new();
+        let mut rules: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+        let mut any: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
         for block in &p.blocks {
             for phi in &block.phis {
                 if matches!(phi.reg, Reg::S(_)) {
@@ -381,7 +381,7 @@ impl Analysis<'_, '_> {
                 }
             }
         }
-        let mut inside: HashSet<Value> = rules.keys().chain(any.keys()).copied().collect();
+        let mut inside: FxHashSet<Value> = rules.keys().chain(any.keys()).copied().collect();
         inside.insert(exec.0);
         inside.insert(exec.1);
         loop {
@@ -431,19 +431,19 @@ impl Analysis<'_, '_> {
 /// iteration. The read's result, `m0`, the compare and the saved EXEC are
 /// seen nowhere outside the loop, so the order and number of iterations,
 /// which differ between the console and the halves, are never seen.
-pub(super) fn index_waterfalls(x: &Parts) -> HashSet<Value> {
+pub(super) fn index_waterfalls(x: &Parts) -> FxHashSet<Value> {
     if !x.native.wave64 {
-        return HashSet::new();
+        return FxHashSet::default();
     }
     index_waterfalls_of(x.p)
 }
 
 /// [`index_waterfalls`] of any program: the results of the `v_readfirstlane_b32` reads that
 /// open a register-index waterfall, whatever the wave size.
-pub(in crate::emit) fn index_waterfalls_of(p: &crate::ir::Program) -> HashSet<Value> {
-    let mut out = HashSet::new();
-    let mut uses: HashMap<Value, Vec<usize>> = HashMap::new();
-    let mut phi_read: HashSet<Value> = HashSet::new();
+pub(in crate::emit) fn index_waterfalls_of(p: &crate::ir::Program) -> FxHashSet<Value> {
+    let mut out = FxHashSet::default();
+    let mut uses: FxHashMap<Value, Vec<usize>> = FxHashMap::default();
+    let mut phi_read: FxHashSet<Value> = FxHashSet::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             phi_read.extend(phi.args.iter().copied());

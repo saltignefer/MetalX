@@ -5,7 +5,9 @@
 //! direct-lane buffer does, instead of being committed at the end of each.
 //!
 //! - `off` (unset, or any value but `shadow` and `1`): nothing changes. Every
-//!   hook is one load of the cached mode.
+//!   hook is one load of the cached mode. Unset on Series S without
+//!   `VICTORY_RT=native` reads as `1` when `VICTORY_METAL_CB_COALESCE_V2=1` is
+//!   active (`metal_async_queue::series_default`).
 //! - `shadow`: every compute-lane buffer is still committed at the end of its
 //!   submission; a model of the open compute buffer counts what `1` would do.
 //! - `1`: keeps the compute-lane buffer open. Needs
@@ -36,7 +38,21 @@
 //!   format upgrades commit it before their own uploads. An upload the
 //!   boundary's slot writes commit is not foreseen: it closes the buffer at
 //!   the lane check, behind that upload (`upload_commit_waits` counts the
-//!   commits held for one).
+//!   commits held for one). The upload then runs before compute work
+//!   encoded ahead of it, which its GPU wait (`wait_async_lane`) is there
+//!   to prevent.
+//! - `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE=1` (E2, with `1`; anything
+//!   else is off): the open compute buffer is lent for the boundary's slot
+//!   writes (`metal_render::LentOpen`). The first upload they commit
+//!   commits it first, before that upload reads the compute lane's boundary
+//!   (`close_lent_for_upload`, [`upload_close`]). The upload then waits for
+//!   it on the GPU, and its commit holds nothing on the CPU: the commit
+//!   order is taken before the test and kept for the commit, so no upload
+//!   falls behind in between. When an upload committed after the buffer
+//!   began still runs, that commit would wait under the heaps lock. In that case the buffer stays lent and
+//!   closes at the lane check as before (`upload_close_skips`). A buffer
+//!   nothing closed goes back to the submission. This needs no new order
+//!   rule: closing earlier is always allowed (`BaseKeepCFree`).
 //! - Shutdown: a keep turns into a commit, as for the direct lane.
 //!
 //! The shadow's buffer closes where `1`'s would: at the same checks, at a
@@ -52,9 +68,13 @@
 //! compute buffer by reason (`would_close_lane_switch`, `_owes`, `_uploads`,
 //! `_waiter`: every other commit of the open buffer, a fence waiter, a wait
 //! for the reserved serial, a settle, a present, a held line's head, age),
-//! `would_be_cbs` (compute-lane buffers begun by a submission) and
-//! `upload_commit_waits` (compute-lane commits held on the CPU for an upload).
-//! The formal model: `scripts/formal/async_queue_rt_sync/check.py` (`KeepC`).
+//! `would_be_cbs` (compute-lane buffers begun by a submission),
+//! `upload_commit_waits` (compute-lane commits held on the CPU for an upload),
+//! `upload_closes` (lent buffers committed before an upload, among
+//! `would_close_uploads`) and `upload_close_skips` (uploads that left a
+//! lent buffer open because one still running was already behind it).
+//! The formal model: `scripts/formal/async_queue_rt_sync/check.py` (`KeepC`,
+//! the `KeepUpload` scenario).
 
 use std::ffi::OsStr;
 use std::sync::Mutex;
@@ -128,6 +148,30 @@ pub(crate) fn start_close(mode: Mode, open: Lane, close: impl FnOnce() -> Option
     close().or_else(|| may_upload().then_some(Close::Uploads))
 }
 
+/// `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE`: defaults on (`true`) when unset
+/// (and `VICTORY_METAL_ASYNC_CB_KEEP=1`, checked by [`lends_for`] /
+/// [`metal::upload_close_on`]); explicit `1` is on, explicit `0` (or any other
+/// value) is off.
+pub(crate) fn parse_upload_close(value: Option<&OsStr>) -> bool {
+    match value {
+        None => true,
+        Some(v) => v.to_str() == Some("1"),
+    }
+}
+
+/// Whether the open buffer of `open` is lent for the boundary's slot writes:
+/// a compute-lane buffer, with `mode` `On` and the upload close on.
+pub(crate) fn lends_for(mode: Mode, upload_close: bool, open: Option<Lane>) -> bool {
+    mode == Mode::On && upload_close && open == Some(Lane::Compute)
+}
+
+/// A lent buffer, at an upload about to commit: it closes for the upload
+/// unless an upload committed after it began still runs, `behind` (then its
+/// commit would wait on the CPU, under the heaps lock).
+pub(crate) fn upload_close(behind: bool) -> Option<Close> {
+    (!behind).then_some(Close::Uploads)
+}
+
 /// What the shadow's open compute buffer would close for at a submission of
 /// `lane`: the compute lane's join target against the wait it began with
 /// (`encoded`), and the newest committed upload against the one it waited for.
@@ -156,7 +200,7 @@ pub(crate) fn shadow_start_close(due: bool, lane: Lane, target: u64, encoded: u6
         .or_else(|| (lane == Lane::Compute && may_upload()).then_some(Close::Uploads))
 }
 
-const COUNTS: usize = 8;
+const COUNTS: usize = 10;
 
 /// The per-frame counts and the model of the open compute buffer.
 pub(crate) struct Tracker {
@@ -195,6 +239,8 @@ enum Count {
     Waiter,
     Cbs,
     UploadWaits,
+    UploadCloses,
+    UploadCloseSkips,
 }
 
 impl Tracker {
@@ -311,14 +357,20 @@ impl Tracker {
         self.add(Count::UploadWaits);
     }
 
+    /// A lent buffer at an upload: committed first (`closed`), or left open.
+    pub(crate) fn upload_close(&self, closed: bool) {
+        self.add(if closed { Count::UploadCloses } else { Count::UploadCloseSkips });
+    }
+
     /// The frame's line, counts reset.
     pub(crate) fn take_line(&self, frame: u64, mode: Mode) -> String {
-        let [packets, keep, lane, owes, uploads, waiter, cbs, upload_waits] =
+        let [packets, keep, lane, owes, uploads, waiter, cbs, upload_waits, upload_closes, upload_close_skips] =
             std::array::from_fn::<u64, COUNTS, _>(|i| self.counts[i].swap(0, Ordering::Relaxed));
         format!(
             "[vm-async-cb-keep] frame={frame} mode={} lane=compute compute_packets={packets} would_keep={keep} \
              would_close_lane_switch={lane} would_close_owes={owes} would_close_uploads={uploads} \
-             would_close_waiter={waiter} would_be_cbs={cbs} upload_commit_waits={upload_waits} open={}",
+             would_close_waiter={waiter} would_be_cbs={cbs} upload_commit_waits={upload_waits} \
+             upload_closes={upload_closes} upload_close_skips={upload_close_skips} open={}",
             mode.name(),
             u8::from(self.is_open()),
         )
@@ -351,17 +403,24 @@ mod metal {
         *MODE.get_or_init(|| {
             let raw = std::env::var_os("VICTORY_METAL_ASYNC_CB_KEEP");
             let bubble_cut = super::super::metal_cb_overlap::bubble_cut_active();
-            let asked = if raw.is_none() && bubble_cut {
+            let coalesce = super::super::metal_cb_coalesce::mode() == super::super::metal_cb_coalesce::Mode::On;
+            // The Series S default goes with an active `VICTORY_METAL_CB_COALESCE_V2=1` only.
+            let series = coalesce
+                && super::super::metal_async_queue::series_default(
+                    raw.as_deref(),
+                    crate::console::current(),
+                    crate::rt::mode(),
+                );
+            let asked = if raw.is_none() && bubble_cut || series {
                 Mode::On
             } else {
                 Mode::parse(raw.as_deref())
             };
-            let coalesce = super::super::metal_cb_coalesce::mode() == super::super::metal_cb_coalesce::Mode::On;
             let mode = asked.effective(coalesce);
             if asked != mode {
                 tracing::info!("VICTORY_METAL_ASYNC_CB_KEEP=1 ignored: it needs VICTORY_METAL_CB_COALESCE_V2=1; compute-lane buffers commit per submission");
             } else if mode != Mode::Off {
-                tracing::info!(mode = mode.name(), auto_bubble_cut = raw.is_none() && bubble_cut, "VICTORY_METAL_ASYNC_CB_KEEP");
+                tracing::info!(mode = mode.name(), auto_bubble_cut = raw.is_none() && bubble_cut, series_default = series, "VICTORY_METAL_ASYNC_CB_KEEP");
             }
             mode
         })
@@ -526,6 +585,47 @@ mod metal {
         super::end_for(Mode::On, lane, super::super::metal_shutdown::requested(), planned)
     }
 
+    /// `VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE`, read once (defaults on when
+    /// unset and `mode() == Mode::On`; explicit `0` keeps it off).
+    fn upload_close_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let env = victory_flags::flag_var_os!("VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE");
+            let on = mode() == Mode::On && super::parse_upload_close(env.as_deref());
+            if on {
+                tracing::info!(
+                    keep = mode().name(),
+                    default = env.is_none(),
+                    "VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE=1"
+                );
+            }
+            on
+        })
+    }
+
+    /// Whether the open buffer of `open` is lent for the boundary's slot
+    /// writes ([`super::lends_for`], with the lanes on).
+    pub(crate) fn lends(open: Option<Lane>) -> bool {
+        open == Some(Lane::Compute) && super::lends_for(mode(), upload_close_on(), open) && async_queue::active()
+    }
+
+    /// A lent buffer, at an upload about to commit on this thread: whether
+    /// it commits first ([`super::upload_close`]; the reason set for its
+    /// commit, counted in `async_q_lane_commits`). When it does, this thread
+    /// holds the commit order for that commit
+    /// (`async_queue::hold_order_for_upload_close`).
+    pub(crate) fn close_for_upload() -> bool {
+        let close = super::upload_close(!async_queue::hold_order_for_upload_close());
+        if let Some(close) = close {
+            async_queue::count_lane_commit();
+            REASON.set(Some(close));
+        }
+        if tracking() {
+            TRACKER.upload_close(close.is_some());
+        }
+        close.is_some()
+    }
+
     /// `order_commit` held a compute-lane commit for an upload.
     pub(crate) fn upload_commit_wait() {
         if tracking() {
@@ -651,7 +751,7 @@ mod tests {
         assert!(!t.is_open());
         assert_eq!(counts(&t), "[vm-async-cb-keep] frame=1 mode=1 lane=compute compute_packets=4 would_keep=4 \
             would_close_lane_switch=1 would_close_owes=0 would_close_uploads=0 would_close_waiter=0 would_be_cbs=1 \
-            upload_commit_waits=0 open=0");
+            upload_commit_waits=0 upload_closes=0 upload_close_skips=0 open=0");
     }
 
     /// Each close reason counts once per open buffer; a close with nothing
@@ -674,7 +774,7 @@ mod tests {
         t.upload_commit_wait();
         assert_eq!(counts(&t), "[vm-async-cb-keep] frame=1 mode=1 lane=compute compute_packets=4 would_keep=3 \
             would_close_lane_switch=0 would_close_owes=1 would_close_uploads=1 would_close_waiter=1 would_be_cbs=4 \
-            upload_commit_waits=1 open=0");
+            upload_commit_waits=1 upload_closes=0 upload_close_skips=0 open=0");
         // Reset by the line.
         assert!(counts(&t).contains("compute_packets=0 "));
     }
@@ -736,5 +836,55 @@ mod tests {
         t.end(Lane::Compute, false, 0, 0, 1, 1);
         t.end(Lane::Compute, true, 5, 9, 1, 1);
         assert_eq!(t.began_with(), (5, 9));
+    }
+
+    #[test]
+    fn upload_close_defaults_on_when_unset_and_respects_explicit_off() {
+        assert!(parse_upload_close(None), "unset defaults on when ASYNC_CB_KEEP=1");
+        assert!(parse_upload_close(Some(OsStr::new("1"))));
+        for off in ["", "0", "off", "on", "shadow", " 1", "2"] {
+            assert!(!parse_upload_close(Some(OsStr::new(off))), "{off:?}");
+        }
+        // Only active alongside `Mode::On`; unset still does nothing when `ASYNC_CB_KEEP` is off/shadow.
+        assert!(lends_for(Mode::On, parse_upload_close(None), Some(Lane::Compute)));
+        assert!(!lends_for(Mode::On, parse_upload_close(Some(OsStr::new("0"))), Some(Lane::Compute)));
+        assert!(!lends_for(Mode::Off, parse_upload_close(None), Some(Lane::Compute)));
+        assert!(!lends_for(Mode::Shadow, parse_upload_close(None), Some(Lane::Compute)));
+    }
+
+    /// Only an open compute-lane buffer under `1` with the upload close on
+    /// is lent: the shadow models no lent buffer, and a direct-lane buffer
+    /// never waits for an upload at its commit.
+    #[test]
+    fn lends_only_an_open_compute_buffer_under_one() {
+        assert!(lends_for(Mode::On, true, Some(Lane::Compute)));
+        assert!(!lends_for(Mode::On, false, Some(Lane::Compute)));
+        assert!(!lends_for(Mode::On, true, Some(Lane::Direct)));
+        assert!(!lends_for(Mode::On, true, None));
+        assert!(!lends_for(Mode::Shadow, true, Some(Lane::Compute)));
+        assert!(!lends_for(Mode::Off, true, Some(Lane::Compute)));
+    }
+
+    /// A lent buffer closes for the upload unless one is already behind it:
+    /// that commit would wait for it on the CPU under the heaps lock.
+    #[test]
+    fn a_lent_buffer_closes_for_an_upload_unless_one_is_behind() {
+        assert_eq!(upload_close(false), Some(Close::Uploads));
+        assert_eq!(upload_close(true), None);
+    }
+
+    /// An upload close counts among the closes for uploads (the commit's
+    /// reason) and on its own; a skip only on its own.
+    #[test]
+    fn upload_closes_and_skips_count_on_the_line() {
+        let t = Tracker::new();
+        t.begin(Lane::Compute);
+        t.end(Lane::Compute, true, 0, 0, 1, 1);
+        t.upload_close(false);
+        t.upload_close(true);
+        t.closed(Close::Uploads);
+        let line = counts(&t);
+        assert!(line.contains(" would_close_uploads=1 "), "{line}");
+        assert!(line.contains(" upload_commit_waits=0 upload_closes=1 upload_close_skips=1 open=0"), "{line}");
     }
 }

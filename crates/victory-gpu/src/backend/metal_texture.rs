@@ -21,7 +21,7 @@ use victory_metal::texture::{Texture, TextureDescriptor};
 
 use super::metal::MetalBackend;
 use super::metal_texture_content::{TexelBox, UnreadyCopies, Validity};
-use super::metal_provisional::{ChangeCounted, MipHole, TextureFacts, TextureWake, UNOBSERVED, WatchedBool, WatchedU32, add_stages, note_staged_levels, observed_after_check, only_the_hole, park_or_refusal, refusal, Refusal};
+use super::metal_provisional::{ChangeCounted, MipHole, TextureFacts, TextureWake, UNOBSERVED, WatchedBool, WatchedU32, add_stages, note_staged_levels, observed_after_check, only_the_hole, only_the_hole_or_dirty, park_or_refusal, refusal, Refusal};
 use super::metal_depth_access::{PassView, sparse_candidates};
 use super::metal_depth_sync::{
     CleanDepthRequest, DepthCopyEncoder, DepthCopyKind, DepthCopyPhase, DepthExits, DepthFreshness, DepthMap, DepthPlaneState, DepthScratch, DepthSubresource,
@@ -207,15 +207,26 @@ impl ProvisionalToken {
     pub(crate) fn park_key(&self, _batch: &TextureUploads<'_>) -> Result<u64, Refusal> {
         if self.observed == UNOBSERVED { return Err(Refusal::Unobserved); }
         let t = self.texture.upgrade().ok_or(Refusal::Gone)?;
-        park_or_refusal(&t.provisional_wake, || self.texture_refusal(&t))
+        let mut seen = None;
+        let parked = park_or_refusal(&t.provisional_wake, || {
+            seen = texture_facts(&t);
+            seen.map_or(Some(Refusal::Busy), |facts| refusal(self.observed, self.levels.0, facts))
+        });
+        if parked == Err(Refusal::Dirty) {
+            note_dirty_refusal(&t, seen);
+        }
+        parked
     }
 
     /// `VICTORY_METAL_EVICTED_FAST`: [`Self::park_key`], and with `holes`
     /// a slot it refuses for its hole alone ([`only_the_hole`]) is parked on
-    /// that hole when [`hole_park_key`] keys it (`Some`). The wake is armed
-    /// before any fact is read, as there, so a change of any after it
-    /// (`keep_refreshing` included) wakes the slot.
-    pub(crate) fn park_key_or_hole(&self, _batch: &TextureUploads<'_>, holes: bool)
+    /// that hole when [`hole_park_key`] keys it (`Some`). With `allow_dirty`
+    /// (`VICTORY_METAL_EVICTED_FAST=2`), `Refusal::Dirty` with a hole
+    /// ([`only_the_hole_or_dirty`]) is also parked on the hole when no
+    /// readable mip needs upload. The wake is armed before any fact is read,
+    /// as there, so a change of any after it (`keep_refreshing` included)
+    /// wakes the slot.
+    pub(crate) fn park_key_or_hole(&self, _batch: &TextureUploads<'_>, holes: bool, allow_dirty: bool)
         -> Result<(u64, Option<super::metal_evicted_fast::HoleKey>), Refusal> {
         if self.observed == UNOBSERVED { return Err(Refusal::Unobserved); }
         let t = self.texture.upgrade().ok_or(Refusal::Gone)?;
@@ -227,13 +238,23 @@ impl ProvisionalToken {
         match parked {
             Ok(texture) => Ok((texture, None)),
             Err(Refusal::MipHole) if holes && seen.is_some_and(|facts| only_the_hole(self.observed, self.levels.0, facts)) => {
-                match hole_park_key(&t) {
+                match hole_park_key(&t, allow_dirty) {
                     Ok(key) => Ok((t.provisional_wake.id(), Some(key))),
                     Err(why) => {
                         super::metal_evicted_fast::note_refusal(why);
                         Err(Refusal::MipHole)
                     }
                 }
+            }
+            Err(Refusal::Dirty) => {
+                if holes && allow_dirty && seen.is_some_and(|facts| only_the_hole_or_dirty(self.observed, self.levels.0, facts)) {
+                    match hole_park_key(&t, true) {
+                        Ok(key) => return Ok((t.provisional_wake.id(), Some(key))),
+                        Err(why) => super::metal_evicted_fast::note_refusal(why),
+                    }
+                }
+                note_dirty_refusal(&t, seen);
+                Err(Refusal::Dirty)
             }
             Err(why) => Err(why),
         }
@@ -269,7 +290,7 @@ fn texture_facts(t: &MetalTexture) -> Option<TextureFacts> {
 /// fact but its hole quiet), staged as the full check stages it: from its
 /// finest requested level, as far as its title memory reads
 /// ([`super::metal_evicted_fast::hole_key`]).
-fn hole_park_key(t: &MetalTexture) -> Result<super::metal_evicted_fast::HoleKey, super::metal_evicted_fast::Refusal> {
+fn hole_park_key(t: &MetalTexture, allow_dirty: bool) -> Result<super::metal_evicted_fast::HoleKey, super::metal_evicted_fast::Refusal> {
     use super::metal_evicted_fast::{Refusal, hole_key};
     let requested = t.requested_mip.load(Ordering::Acquire).max(t.alloc_first_mip);
     if t.memory == 0 || requested >= t.mips { return Err(Refusal::Untracked); }
@@ -280,7 +301,11 @@ fn hole_park_key(t: &MetalTexture) -> Result<super::metal_evicted_fast::HoleKey,
     hole_key(t.memory, needed, victory_core::host_pages::generation, crate::watch::overlap_epoch,
         |at, len| usize::try_from(victory_metal::chunks::committed_extent(at as u64, len as u64)).unwrap_or(usize::MAX),
         |at| victory_core::host_pages::find(at).is_some(),
-        |readable| hole_stages_nothing(t, layout, requested, readable as u64))
+        |readable| if allow_dirty {
+            hole_stages_nothing_dirty(t, layout, requested, readable as u64)
+        } else {
+            hole_stages_nothing(t, layout, requested, readable as u64)
+        })
 }
 
 /// Whether `stage_texture` of `t` from level `requested`, finding
@@ -292,6 +317,56 @@ fn hole_stages_nothing(t: &MetalTexture, layout: &victory_formats::texture::Layo
     let Some(first) = super::metal_detile::readable_mip(layout, requested, readable) else { return true };
     let content = t.content.lock().unwrap_or_else(|e| e.into_inner());
     first >= content.published.first_mip && !content.validity.dirty_from(t.alloc_first_mip)
+}
+
+/// Whether `stage_texture` of `t` from `requested`, finding `readable` bytes
+/// readable, would build an empty upload plan: no level readable, or none
+/// finer than the published one and no subresource at `mip >= first` needing
+/// upload (`needs_upload(mip, slice, false)`).
+fn hole_stages_nothing_dirty(
+    t: &MetalTexture,
+    layout: &victory_formats::texture::Layout,
+    requested: u32,
+    readable: u64,
+) -> bool {
+    if t.keep_refreshing.load(Ordering::Acquire) { return false; }
+    let Some(first) = super::metal_detile::readable_mip(layout, requested, readable) else { return true };
+    let content = t.content.lock().unwrap_or_else(|e| e.into_inner());
+    super::metal_evicted_fast::dirty_hole_stages_nothing(
+        &content.validity,
+        first,
+        content.published.first_mip,
+        t.mips,
+        t.slices,
+    )
+}
+
+fn dirty_hole_would_stage_nothing(t: &MetalTexture) -> bool {
+    let requested = t.requested_mip.load(Ordering::Acquire).max(t.alloc_first_mip);
+    if t.memory == 0 || requested >= t.mips { return false; }
+    let Some(layout) = texture_layout(&t.desc) else { return false };
+    let Some(plane) = layout.planes.first() else { return false };
+    let layout = &plane.layout;
+    let Ok(needed) = usize::try_from(layout.bytes_from(requested)) else { return false };
+    if needed == 0 { return false; }
+    let readable = victory_metal::chunks::committed_extent(t.memory as u64, needed as u64);
+    hole_stages_nothing_dirty(t, layout, requested, readable)
+}
+
+fn note_dirty_refusal(t: &MetalTexture, seen: Option<TextureFacts>) {
+    if !seen.is_some_and(|facts| facts.mip_hole) {
+        return;
+    }
+    use super::metal_lever_telemetry::{Count, add};
+    add(Count::ProvRefusedDirtyHoled, 1);
+    // The layout, `committed_extent` (VirtualQuery) and content lock below run for every
+    // holed `Dirty` refusal (~2.8k/frame on Series S under the base's EVICTED_FAST=1 +
+    // PROVISIONAL_INDEX=1): only the measuring arm pays for them.
+    if super::metal_evicted_fast::mode() == super::metal_evicted_fast::Mode::Shadow
+        && dirty_hole_would_stage_nothing(t)
+    {
+        add(Count::ProvRefusedDirtyWouldStageNothing, 1);
+    }
 }
 
 fn monitor_cpu_texture(eligible: bool, placed: bool, cpu_access: bool, linear: bool, movie_plane: bool, small_atlas: bool) -> bool {
@@ -2377,6 +2452,9 @@ impl TextureUploads<'_> {
     }
 
     fn submit(&mut self, uploads: &mut Vec<TextureUpload>, bytes: u64) -> bool {
+        // An open compute buffer lent for the boundary's slot writes commits
+        // before this upload reads the compute lane's boundary.
+        super::metal_render::close_lent_for_upload(self.backend);
         let order = side_buffer_order(bytes, &mut self.timings.wait);
         let start = Instant::now();
         let encoded = self.backend.encode_texture_uploads(uploads);

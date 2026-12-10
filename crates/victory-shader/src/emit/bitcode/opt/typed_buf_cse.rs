@@ -18,7 +18,7 @@
 //!    join. Never reorders across stores, atomics, barriers, discards, or
 //!    intervening loads, and preserves exact load order inside every arm.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::super::{Bin, Cast, Const, Module, Op, Term, V, for_each_operand, pred};
 use super::{Effect, Tree, remat};
@@ -287,8 +287,8 @@ impl Module {
     /// diamonds sharing the same `VM_SRV_255` offset.
     fn cse_view_class(&mut self, tree: &Tree, effects: &[Effect]) -> bool {
         // Collect all typed-buffer diamonds and their `VM_SRV_255` offset key.
-        let mut diamonds: HashMap<usize, (Diamond, V)> = HashMap::new();
-        let mut off_counts: HashMap<V, usize> = HashMap::new();
+        let mut diamonds: FxHashMap<usize, (Diamond, V)> = FxHashMap::default();
+        let mut off_counts: FxHashMap<V, usize> = FxHashMap::default();
         for &b in &tree.order {
             let Some(d) = self.match_typed_diamond(b, &tree.preds, effects) else {
                 continue;
@@ -315,7 +315,7 @@ impl Module {
         // merges them and shrinks live ranges.
         let high_pressure = !Self::slot_stride_liveness_fits(self.blocks.len(), self.insts.len())
             || self.try_max_live().is_none_or(|m| m > remat::GATE);
-        let allowed_cross: HashSet<V> = if high_pressure {
+        let allowed_cross: FxHashSet<V> = if high_pressure {
             let mut ranked: Vec<(V, usize)> = off_counts
                 .iter()
                 .filter(|&(_, &c)| c >= 2)
@@ -357,7 +357,7 @@ impl Module {
         // Dominator-tree DFS pre-order walk with scoped bindings.
         let mut changed = false;
         // Map `off -> (is_int, is_signed, join_block)` for the nearest dominating diamond.
-        let mut active: HashMap<V, (V, V, usize)> = HashMap::new();
+        let mut active: FxHashMap<V, (V, V, usize)> = FxHashMap::default();
         // Explicit stack: `(block, child_index, undo_entry)`
         enum Frame {
             Enter(usize),
@@ -417,7 +417,7 @@ impl Module {
     /// sharing the same `(is_int, is_signed)` into a single 3-way dispatch.
     fn group_typed_diamonds(&mut self, tree: &Tree, effects: &[Effect]) -> bool {
         let mut merged_any = false;
-        let mut consumed: HashSet<usize> = HashSet::new();
+        let mut consumed: FxHashSet<usize> = FxHashSet::default();
 
         for &b in &tree.order {
             if consumed.contains(&b) {
@@ -511,7 +511,7 @@ impl Module {
         d2: &Diamond,
         effects: &[Effect],
     ) -> Option<(Vec<u32>, Vec<u32>)> {
-        let mut dep_on_p1: HashSet<u32> = self.blocks[d1.join].phis.iter().copied().collect();
+        let mut dep_on_p1: FxHashSet<u32> = self.blocks[d1.join].phis.iter().copied().collect();
         let mut hoist = Vec::new();
         let mut sink = Vec::new();
 
@@ -789,7 +789,7 @@ impl Module {
 
     /// Detects all natural loops in `tree`, sorted innermost-first.
     fn natural_loops(&self, tree: &Tree) -> Vec<NaturalLoop> {
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches_by_header: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for &b in &tree.order {
             for s in term_succs(self.blocks[b].term) {
                 if super::dominates(&tree.idom, s, b) {
@@ -999,14 +999,14 @@ impl Module {
 
         // Identify all typed-buffer `annotateHandle` instructions and provably
         // in-bounds `VM_SRV_255` view-class chain instructions across the module.
-        let mut view_class_insts: HashSet<u32> = HashSet::new();
-        let mut typed_annot_insts: HashSet<u32> = HashSet::new();
-        let mut view_loads: HashSet<u32> = HashSet::new();
-        let mut view_extracts: HashSet<u32> = HashSet::new();
-        let mut view_words: HashSet<u32> = HashSet::new();
-        let mut view_masks: HashSet<u32> = HashSet::new();
-        let mut inst_key: HashMap<u32, OffsetKey> = HashMap::new();
-        let mut chain_load: HashMap<u32, u32> = HashMap::new();
+        let mut view_class_insts: FxHashSet<u32> = FxHashSet::default();
+        let mut typed_annot_insts: FxHashSet<u32> = FxHashSet::default();
+        let mut view_loads: FxHashSet<u32> = FxHashSet::default();
+        let mut view_extracts: FxHashSet<u32> = FxHashSet::default();
+        let mut view_words: FxHashSet<u32> = FxHashSet::default();
+        let mut view_masks: FxHashSet<u32> = FxHashSet::default();
+        let mut inst_key: FxHashMap<u32, OffsetKey> = FxHashMap::default();
+        let mut chain_load: FxHashMap<u32, u32> = FxHashMap::default();
 
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
@@ -1155,8 +1155,8 @@ impl Module {
             // out of this loop to avoid inflating register live ranges. Dependent chain ops
             // (`extract`/`bitcast`/`and`/`cmp`) always follow their already-hoisted load so
             // a 5-field `ResRet.f32` struct is never left live across the loop.
-            let mut hoisted_keys: HashSet<OffsetKey> = HashSet::new();
-            let mut hoisted_loads: HashSet<u32> = HashSet::new();
+            let mut hoisted_keys: FxHashSet<OffsetKey> = FxHashSet::default();
+            let mut hoisted_loads: FxHashSet<u32> = FxHashSet::default();
 
             loop {
                 let mut round_changed = false;
@@ -1240,8 +1240,8 @@ impl Module {
     /// scoped DFS reuse.
     fn cse_view_class_v2(&mut self, tree: &Tree, effects: &[Effect]) -> bool {
         let mut sites: Vec<ClassSite> = Vec::new();
-        let mut by_head: HashMap<usize, usize> = HashMap::new();
-        let mut off_counts: HashMap<OffsetKey, usize> = HashMap::new();
+        let mut by_head: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut off_counts: FxHashMap<OffsetKey, usize> = FxHashMap::default();
 
         for &b in &tree.order {
             if let Some(d) = self
@@ -1302,7 +1302,7 @@ impl Module {
 
         let high_pressure = !Self::slot_stride_liveness_fits(self.blocks.len(), self.insts.len())
             || self.try_max_live().is_none_or(|m| m > remat::GATE);
-        let allowed_cross: HashSet<OffsetKey> = if high_pressure {
+        let allowed_cross: FxHashSet<OffsetKey> = if high_pressure {
             let mut ranked: Vec<(OffsetKey, usize)> = off_counts
                 .iter()
                 .filter(|&(_, &c)| c >= 2)
@@ -1363,7 +1363,7 @@ impl Module {
 
         // Phase A1: Dominator-tree LCA hoisting for sibling branches sharing the
         // same `VM_SRV_255` offset `off`.
-        let mut by_off: HashMap<OffsetKey, Vec<usize>> = HashMap::new();
+        let mut by_off: FxHashMap<OffsetKey, Vec<usize>> = FxHashMap::default();
         for (idx, s) in sites.iter().enumerate() {
             if allowed_cross.contains(&s.off) {
                 by_off.entry(s.off).or_default().push(idx);
@@ -1539,7 +1539,7 @@ impl Module {
         // Phase A2: Dominator-tree DFS pre-order walk with scoped bindings (handles
         // remaining dominated pairs, including adjacent diamonds under high pressure).
         // Map `off -> (Option<is_int>, is_signed, join_block)` for nearest dominating site.
-        let mut active: HashMap<OffsetKey, (Option<V>, V, usize)> = HashMap::new();
+        let mut active: FxHashMap<OffsetKey, (Option<V>, V, usize)> = FxHashMap::default();
         enum FrameV2 {
             Enter(usize),
             Leave(Option<(OffsetKey, Option<(Option<V>, V, usize)>)>),
@@ -1621,7 +1621,7 @@ impl Module {
     /// CBV loads to hoist across adjacent diamonds.
     fn group_typed_diamonds_v2(&mut self, tree: &Tree, effects: &[Effect]) -> bool {
         let mut merged_any = false;
-        let mut consumed: HashSet<usize> = HashSet::new();
+        let mut consumed: FxHashSet<usize> = FxHashSet::default();
 
         for &b in &tree.order {
             if consumed.contains(&b) {
@@ -1769,7 +1769,7 @@ impl Module {
         d2_arms: &[usize],
         effects: &[Effect],
     ) -> Option<(Vec<u32>, Vec<u32>)> {
-        let mut dep_on_p1: HashSet<u32> = self.blocks[d1_join].phis.iter().copied().collect();
+        let mut dep_on_p1: FxHashSet<u32> = self.blocks[d1_join].phis.iter().copied().collect();
         let mut hoist = Vec::new();
         let mut sink = Vec::new();
 

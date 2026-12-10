@@ -19,11 +19,11 @@ pub(crate) fn provisional_levels() -> ProvisionalLevels {
 pub(crate) fn pending_stamps() -> PendingStamps {
     static MODE: OnceLock<PendingStamps> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("VICTORY_METAL_PENDING_STAMPS").ok().as_deref().map(str::trim) {
-            Some("1" | "on") => PendingStamps::On,
-            Some("shadow") => PendingStamps::Shadow,
-            _ => PendingStamps::Off,
-        };
+        let mode = pending_stamps_for(
+            std::env::var("VICTORY_METAL_PENDING_STAMPS").ok().as_deref(),
+            crate::console::current(),
+            crate::rt::mode(),
+        );
         if mode != PendingStamps::Off {
             tracing::info!(?mode, "Metal: stamps published after pending title slot writes (VICTORY_METAL_PENDING_STAMPS)");
         }
@@ -32,7 +32,7 @@ pub(crate) fn pending_stamps() -> PendingStamps {
             // 137 Range-scope stamps that would keep a slot whose buffer address
             // had changed (refresh 81, pure pass 56): a potential GPU fault.
             tracing::warn!(
-                "Metal: VICTORY_METAL_PENDING_STAMPS=1 is parked and unsafe: its shadow found 137 Range-scope stamps holding a slot whose buffer address had changed (pending-stamps-2); use shadow, or leave it unset");
+                "Metal: VICTORY_METAL_PENDING_STAMPS=1 is parked and unsafe: its shadow found 137 Range-scope stamps holding a slot whose buffer address had changed (pending-stamps-2); use shadow, narrow, or leave it unset");
         }
         mode
     })
@@ -112,6 +112,54 @@ pub(super) fn resource_slot_scope(record: &SlotRecord) -> SlotScope {
         _ => {}
     }
     SlotScope::Global
+}
+
+/// Read-only scope kind for `hs_pend_inv_*` diagnostics when stamps are off:
+/// avoids `texture_at(create=true)` and `PLACED_TEXTURES` locking.
+pub(super) fn diagnostic_slot_scope(record: &SlotRecord) -> SlotScope {
+    use crate::descriptor::View;
+    let Some((view, address)) = record.resolve() else { return SlotScope::Global; };
+    if address.is_some() {
+        return SlotScope::Texture(0, 0);
+    }
+    match view {
+        View::Shader(..) | View::Unordered(..) if record.facts().buffer.is_none() => {
+            SlotScope::Texture(0, 0)
+        }
+        View::Placed(_, _, desc) if desc[1] != 1 && super::metal_views::placed_address(desc) != 0 => {
+            SlotScope::Texture(0, 0)
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => SlotScope::Static,
+        _ => SlotScope::Global,
+    }
+}
+
+/// Class-0 (`hs_pend_invalidated`) breakdown by the stamp scope kind a pending
+/// write would get (`resource_slot_scope`, buffer range, or pure-pass pool),
+/// with the unchanged (`same`) sub-count.
+pub(super) fn count_pending_inv_scope(
+    scope: SlotScope,
+    pure: bool,
+    has_guest_range: bool,
+    same: bool,
+) {
+    use super::metal_frame_profile::Counter as C;
+    let pair = if pure || matches!(scope, SlotScope::Pool(..)) {
+        Some((C::HsPendInvPool, C::HsPendInvPoolSame))
+    } else {
+        match scope {
+            SlotScope::Texture(..) => Some((C::HsPendInvTex, C::HsPendInvTexSame)),
+            SlotScope::Static => Some((C::HsPendInvStatic, C::HsPendInvStaticSame)),
+            SlotScope::Range(..) => Some((C::HsPendInvRange, C::HsPendInvRangeSame)),
+            SlotScope::Pool(..) => Some((C::HsPendInvPool, C::HsPendInvPoolSame)),
+            SlotScope::Global if has_guest_range => Some((C::HsPendInvRange, C::HsPendInvRangeSame)),
+            SlotScope::Global => None,
+        }
+    };
+    if let Some((all, unchanged)) = pair {
+        super::metal_frame_profile::count(all, 1);
+        super::metal_frame_profile::count(unchanged, u64::from(same));
+    }
 }
 
 fn same_binding_eligible(old: DescriptorEntry, resolved: &ResolvedSlot) -> Option<[u32; 2]> {

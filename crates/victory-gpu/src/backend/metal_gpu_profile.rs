@@ -49,6 +49,19 @@
 //! Its `excl_us` are the same sweep shares the `r_ms`/`c_ms`/`b_ms` columns
 //! sum, so per kind they add up to that column times `frames` by
 //! construction.
+//!
+//! ## Per-hash GPU timing by `VICTORY_AB` side (differing shaders only)
+//!
+//! When `VICTORY_AB` is active with a shader lever and
+//! `VICTORY_METAL_GPU_PROFILE` is enabled, compute programs paired with
+//! `differ == true` are isolated into single-dispatch compute encoders and
+//! timed separately for side A and side B ([`AbGpuTracker`]). Non-differing
+//! programs (`differ == false`, including `a_vs_a=true` controls) are left
+//! untouched so the rest of the frame is not distorted. Both sides are
+//! profiled identically, so any single-dispatch encoder isolation distortion
+//! cancels out when comparing side B against side A. Every N frames and at
+//! run end (`flush`), one `[vm-ab-gpu]` line per differing hash and one
+//! `[vm-ab-gpu-total]` summary line are logged.
 #![cfg(any(windows, test))]
 
 use std::collections::HashMap;
@@ -61,7 +74,7 @@ use std::fmt::Write;
 mod dispatch_census;
 
 use victory_metal::gpu_profile::{
-    AttachSummary, COUNTER_ERROR, Calibration, EncoderClass, EncoderMeta, Kind, PlaneKey, PlaneUse, Resolved, Traffic,
+    AbDispatchSample, AttachSummary, COUNTER_ERROR, Calibration, EncoderClass, EncoderMeta, Kind, PlaneKey, PlaneUse, Resolved, Traffic,
 };
 
 /// Passes listed per window.
@@ -189,7 +202,7 @@ pub(crate) fn plane_bytes(pixel: u32, aspect: u8) -> u32 {
 }
 
 /// A short name of a Metal pixel format for the `att=` column.
-fn format_name(pixel: u32) -> String {
+pub(crate) fn format_name(pixel: u32) -> String {
     let name = match pixel {
         10 => "R8",
         20 => "R16",
@@ -323,7 +336,7 @@ fn encoder_span(meta: &EncoderMeta, mut pair: impl FnMut(usize) -> Option<(u64, 
             let len = |p: Option<(u64, u64)>| p.map_or(0, |(s, e)| e - s);
             Some(Span { start, end, vertex: len(vertex), fragment: len(fragment) })
         }
-        Kind::Compute | Kind::Blit => {
+        Kind::Compute | Kind::Blit | Kind::Accel => {
             let (start, end) = pair(base)?;
             Some(Span { start, end, vertex: 0, fragment: 0 })
         }
@@ -450,7 +463,13 @@ impl Window {
 
     /// [`Self::add`], also listing each sampled encoder with `origin`
     /// when it is `Some` (`VICTORY_METAL_GPU_PROFILE_ALL_GROUPS`).
+    #[cfg(test)]
     pub(crate) fn add_from(&mut self, cb: &Resolved, clock: &Clock, origin: Option<Origin>) {
+        self.add_from_ab(cb, clock, origin, None);
+    }
+
+    /// [`Self::add_from`], also recording differing `VICTORY_AB` dispatch timings into `ab_gpu`.
+    pub(crate) fn add_from_ab(&mut self, cb: &Resolved, clock: &Clock, origin: Option<Origin>, mut ab_gpu: Option<&mut AbGpuTracker>) {
         self.cbs += 1;
         self.encoders += cb.encoders.len() as u64 + u64::from(cb.raw_encoders);
         self.raw_encoders += u64::from(cb.raw_encoders);
@@ -490,7 +509,15 @@ impl Window {
                 tracing::info!("[vm-gpuprof-dispatch] frame={} hash={:016x} ordinal={} groups={:?} threads={:?} duration_ns={duration_ns:?}",
                     sample.frame, meta.head, sample.ordinal, sample.groups, sample.threads);
             }
+            if let (Some(sample), Some(span)) = (meta.ab_sample, span)
+                && let Some(ab_gpu) = ab_gpu.as_deref_mut()
+            {
+                ab_gpu.record(meta.head, sample, span.end - span.start);
+            }
             if let Some(span) = span {
+                if meta.kind == Kind::Compute && meta.class == EncoderClass::Rt {
+                    crate::rt_gpu_sanitize::note_gpu_ns(span.end - span.start);
+                }
                 entry.inclusive_ns = entry.inclusive_ns.saturating_add(span.end - span.start);
                 entry.vertex_ns = entry.vertex_ns.saturating_add(span.vertex);
                 entry.fragment_ns = entry.fragment_ns.saturating_add(span.fragment);
@@ -537,12 +564,16 @@ impl Window {
         let mb = |bytes: u64| per(bytes as f64) / (1024.0 * 1024.0);
         let intervals: Vec<_> = self.spans.iter().map(|(_, s)| (s.start, s.end)).collect();
         let (exclusive, busy) = sweep(&intervals);
-        let mut by_kind = [0.0f64; 3];
+        let mut by_kind = [0.0f64; 4];
         for ((index, _), excl) in self.spans.iter().zip(&exclusive) {
             let entry = &mut self.entries[*index];
             entry.1.exclusive_ns += excl;
             by_kind[entry.0.kind as usize - 1] += excl;
         }
+        // `VICTORY_METAL_CCS_MEMBERS` ranks its heads by this window's compute time.
+        super::metal_ccs_hazards::members::note_costs(
+            self.entries.iter().filter(|(key, _)| key.kind == Kind::Compute).map(|(key, entry)| (key.head, ms(entry.exclusive_ns))),
+        );
         let inclusive: u64 = self.spans.iter().map(|(_, s)| s.end - s.start).sum();
         let span = sweep(&self.cb_spans).1;
         let overlap = if busy == 0 { 0.0 } else { inclusive as f64 / busy as f64 };
@@ -552,7 +583,7 @@ impl Window {
             head,
             "[vm-gpuprof] frame={frame} frames={} cbs={:.1} encoders={:.1} sampled={:.1} raw={:.1} \
              union_busy_ms={:.3} span_ms={:.3} bubble_ms={:.3} gap_ms={:.3} overlap={:.3} \
-             r_ms={:.3} c_ms={:.3} b_ms={:.3} load_mb={:.2} store_mb={:.2} resolve_mb={:.2} copy_mb={:.2} \
+             r_ms={:.3} c_ms={:.3} b_ms={:.3} a_ms={:.3} load_mb={:.2} store_mb={:.2} resolve_mb={:.2} copy_mb={:.2} \
              mergeable_mb={:.2} skipped_cbs={skipped_cbs} calib_drift={} stale_pairs={}",
             self.frames,
             per(self.cbs as f64),
@@ -567,6 +598,7 @@ impl Window {
             ms(by_kind[Kind::Render as usize - 1]),
             ms(by_kind[Kind::Compute as usize - 1]),
             ms(by_kind[Kind::Blit as usize - 1]),
+            ms(by_kind[Kind::Accel as usize - 1]),
             mb(self.traffic.load),
             mb(self.traffic.store),
             mb(self.traffic.resolve),
@@ -604,7 +636,7 @@ impl Window {
                 Kind::Compute => {
                     let _ = write!(line, " dispatches={:.1}", per(entry.dispatches as f64));
                 }
-                Kind::Blit => {}
+                Kind::Blit | Kind::Accel => {}
             }
             if let Some(attach) = &key.attach {
                 let _ = write!(line, " att={}", attach_text(attach));
@@ -645,7 +677,7 @@ fn encoder_line(frame: u64, index: usize, record: &EncoderRecord, exclusive_ns: 
             }
         }
         Kind::Compute => { let _ = write!(line, " dispatches={} helpers={}", record.dispatches, record.helpers); }
-        Kind::Blit => {}
+        Kind::Blit | Kind::Accel => {}
     }
     let _ = write!(line, " excl_us={:.3} incl_us={:.3}", exclusive_ns / 1e3, inclusive_ns as f64 / 1e3);
     line
@@ -723,12 +755,125 @@ fn dropped_tokens<'a>(list: &'a str, rule: &HashList) -> Vec<(&'a str, Dropped)>
     dropped
 }
 
+// --- per-hash AB GPU timing (differing shaders only) ---
+
+/// Maximum samples retained per side per hash for exact/reservoir p50 computation.
+const AB_P50_RESERVOIR: usize = 65_536;
+
+/// Whether a compute dispatch should be isolated for `VICTORY_AB` per-hash GPU profiling.
+/// Only paired programs whose two sides differ (`ab_differ == true`) are isolated; non-differing
+/// programs (including `a_vs_a=true` controls), zero grids and ambient or RT-probe dispatches are
+/// left untouched. Indirect dispatches are isolated too: their encoder also runs the argument
+/// translation (the same on both sides), and they add 0 to `groups_a`/`groups_b`.
+pub(crate) fn ab_wants_dispatch(
+    ab_side: Option<u8>,
+    ab_differ: bool,
+    zero_grid: bool,
+    has_ambient: bool,
+    has_rt_probe: bool,
+) -> bool {
+    ab_side.is_some() && ab_differ && !zero_grid && !has_ambient && !has_rt_probe
+}
+
+#[derive(Clone, Debug, Default)]
+struct AbSideStats {
+    n: u64,
+    ns_sum: u64,
+    groups: u64,
+    samples_ns: Vec<u64>,
+}
+
+impl AbSideStats {
+    fn add(&mut self, duration_ns: u64, groups: u64) {
+        self.n = self.n.saturating_add(1);
+        self.ns_sum = self.ns_sum.saturating_add(duration_ns);
+        self.groups = self.groups.saturating_add(groups);
+        if self.samples_ns.len() < AB_P50_RESERVOIR {
+            self.samples_ns.push(duration_ns);
+        } else {
+            // Deterministic reservoir replacement so memory stays bounded on very long runs.
+            let mut z = self.n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let slot = (z ^ (z >> 31)) % self.n;
+            if (slot as usize) < self.samples_ns.len() {
+                self.samples_ns[slot as usize] = duration_ns;
+            }
+        }
+    }
+
+    fn p50_us(&self) -> f64 {
+        if self.samples_ns.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = self.samples_ns.clone();
+        sorted.sort_unstable();
+        let mid = sorted.len() / 2;
+        let ns = if sorted.len() % 2 == 1 {
+            sorted[mid] as f64
+        } else {
+            (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
+        };
+        ns / 1e3
+    }
+}
+
+/// Cumulative per-hash, per-side GPU timing for differing `VICTORY_AB` compute shaders.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AbGpuTracker {
+    by_hash: HashMap<u64, [AbSideStats; 2]>,
+}
+
+impl AbGpuTracker {
+    pub(crate) fn record(&mut self, hash: u64, sample: AbDispatchSample, duration_ns: u64) {
+        let entry = self.by_hash.entry(hash).or_default();
+        entry[usize::from(sample.side & 1)].add(duration_ns, sample.groups);
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        if self.by_hash.is_empty() {
+            return Vec::new();
+        }
+        let mut items: Vec<(u64, &[AbSideStats; 2])> = self.by_hash.iter().map(|(&h, s)| (h, s)).collect();
+        items.sort_by(|(ha, sa), (hb, sb)| {
+            let ta = sa[0].ns_sum.saturating_add(sa[1].ns_sum);
+            let tb = sb[0].ns_sum.saturating_add(sb[1].ns_sum);
+            tb.cmp(&ta).then_with(|| ha.cmp(hb))
+        });
+        let mut out = Vec::with_capacity(items.len() + 1);
+        let (mut total_a_n, mut total_a_ns, mut total_b_n, mut total_b_ns) = (0u64, 0u64, 0u64, 0u64);
+        for (hash, [a, b]) in items {
+            total_a_n = total_a_n.saturating_add(a.n);
+            total_a_ns = total_a_ns.saturating_add(a.ns_sum);
+            total_b_n = total_b_n.saturating_add(b.n);
+            total_b_ns = total_b_ns.saturating_add(b.ns_sum);
+            out.push(format!(
+                "[vm-ab-gpu] hash={hash:016x} a_n={} a_us_sum={:.3} a_us_p50={:.3} b_n={} b_us_sum={:.3} b_us_p50={:.3} groups_a={} groups_b={}",
+                a.n,
+                a.ns_sum as f64 / 1e3,
+                a.p50_us(),
+                b.n,
+                b.ns_sum as f64 / 1e3,
+                b.p50_us(),
+                a.groups,
+                b.groups,
+            ));
+        }
+        out.push(format!(
+            "[vm-ab-gpu-total] a_n={total_a_n} a_us={:.3} b_n={total_b_n} b_us={:.3}",
+            total_a_ns as f64 / 1e3,
+            total_b_ns as f64 / 1e3,
+        ));
+        out
+    }
+}
+
 // --- the process-wide profile (Windows backend) ---
 
 #[cfg(windows)]
 pub(crate) use live::{
-    claim_dispatch, completed, enable, frame, mark, note, note_copy, note_dispatch, note_helpers, note_kept_copies, note_render, note_title, scope,
-    wants_dispatch,
+    claim_ab_dispatch, claim_dispatch, completed, enable, flush, frame, mark, note, note_ab_dispatch, note_copy, note_dispatch,
+    note_helpers, note_kept_copies, note_render, note_sanitize, note_title, scope, wants_dispatch,
 };
 
 #[cfg(windows)]
@@ -736,11 +881,11 @@ mod live {
     use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use victory_metal::gpu_profile::{self as vm, AttachSummary, Calibration, DispatchSample, EncoderClass, Mode};
+    use victory_metal::gpu_profile::{self as vm, AbDispatchSample, AttachSummary, Calibration, DispatchSample, EncoderClass, Mode};
     use victory_metal::render::RenderPassDesc;
     use victory_metal::{CommandBuffer, Device};
 
-    use super::{Attachment, Clock, Window};
+    use super::{AbGpuTracker, Attachment, Clock, Window};
     use crate::backend::metal_texture::MetalTexture;
     use crate::backend::metal::{ComputeGrid, MetalCmd};
 
@@ -772,8 +917,38 @@ mod live {
             && selection.claimed.load(Ordering::Relaxed) < selection.limit)
     }
 
+    fn wants_ab_dispatch(cmd: &MetalCmd) -> bool {
+        super::ab_wants_dispatch(
+            cmd.pso.ab_side,
+            cmd.pso.ab_differ,
+            matches!(cmd.grid, ComputeGrid::Direct(groups) if groups.contains(&0)),
+            cmd.ambient.is_some(),
+            cmd.rt_probe.is_some(),
+        )
+    }
+
     pub(crate) fn wants_dispatch(cb: &CommandBuffer, cmd: &MetalCmd) -> bool {
-        cb.has_gpu_profile() && dispatch_selection(cmd).is_some()
+        cb.has_gpu_profile() && (dispatch_selection(cmd).is_some() || wants_ab_dispatch(cmd))
+    }
+
+    pub(crate) fn claim_ab_dispatch(cb: &CommandBuffer, cmd: &MetalCmd) -> Option<AbDispatchSample> {
+        if !cb.has_gpu_profile() || !wants_ab_dispatch(cmd) {
+            return None;
+        }
+        let side = cmd.pso.ab_side?;
+        let groups = match cmd.grid {
+            ComputeGrid::Direct([x, y, z]) => u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z)),
+            ComputeGrid::Indirect { .. } => 0,
+        };
+        Some(AbDispatchSample { side, groups })
+    }
+
+    pub(crate) fn note_ab_dispatch(cb: &CommandBuffer, mark: Option<usize>, sample: AbDispatchSample) {
+        cb.gpu_profile_annotate(mark, |m| {
+            if m.kind == vm::Kind::Compute && m.dispatches == 1 {
+                m.ab_sample = Some(sample);
+            }
+        });
     }
 
     pub(crate) fn claim_dispatch(cb: &CommandBuffer, cmd: &MetalCmd, frame: u64) -> Option<DispatchSample> {
@@ -799,6 +974,7 @@ mod live {
     #[derive(Default)]
     struct State {
         window: Window,
+        ab_gpu: AbGpuTracker,
         first: Option<Calibration>,
         latest: Option<Calibration>,
         clock: Option<Clock>,
@@ -846,13 +1022,17 @@ mod live {
             return;
         }
         let Some(resolved) = cb.take_gpu_profile() else { return };
+        if crate::ab::active() && resolved.gpu_start_ns != 0 && resolved.gpu_end_ns > resolved.gpu_start_ns {
+            crate::ab::note_gpu_span(resolved.gpu_start_ns, resolved.gpu_end_ns);
+        }
         let mut state = state();
         if state.clock.is_none() {
             state.calibrate(0);
         }
         let clock = state.clock.unwrap_or(Clock { gpu0: 0, ns0: 0, ns_per_tick: 1.0 });
         let origin = super::all_groups().then_some(super::Origin { serial, recording_frame });
-        state.window.add_from(&resolved, &clock, origin);
+        let State { window, ab_gpu, .. } = &mut *state;
+        window.add_from_ab(&resolved, &clock, origin, Some(ab_gpu));
     }
 
     /// Warns once per process about each token the [`super::HASH_LISTS`] drop.
@@ -879,7 +1059,7 @@ mod live {
         if vm::configured().is_none() {
             return;
         }
-        let lines = {
+        let (mut lines, ab_gpu) = {
             let mut state = state();
             state.window.add_frame();
             if state.window.frames() < every() {
@@ -888,9 +1068,24 @@ mod live {
             if frame.saturating_sub(state.calibrated_at) >= super::CALIBRATE_FRAMES || state.latest.is_none() {
                 state.calibrate(frame);
             }
-            state.window.finish(frame, vm::take_skipped_cbs())
+            // (a copy: the p50 sorts run after the lock the completion worker takes is dropped)
+            let ab_gpu = state.ab_gpu.clone();
+            (state.window.finish(frame, vm::take_skipped_cbs()), ab_gpu)
         };
+        lines.extend(ab_gpu.lines());
         for line in lines {
+            tracing::info!("{line}");
+        }
+    }
+
+    /// Run-end flush: emits final `[vm-ab-gpu]` and `[vm-ab-gpu-total]` lines if any differing
+    /// `VICTORY_AB` compute dispatches were profiled.
+    pub(crate) fn flush() {
+        if vm::configured().is_none() {
+            return;
+        }
+        let ab_gpu = state().ab_gpu.clone();
+        for line in ab_gpu.lines() {
             tracing::info!("{line}");
         }
     }
@@ -986,6 +1181,20 @@ mod live {
             m.pixel = pixel;
             m.draws = draws as u32;
             m.dispatches = dispatches as u32;
+        });
+    }
+
+    /// Marks the sanitize compute encoder made since `mark` with its class and
+    /// dispatch count so GPU timestamps resolve into `[vm-rt-gpu-sanitize]`.
+    pub(crate) fn note_sanitize(cb: &CommandBuffer, mark: Option<usize>, dispatches: u64) {
+        if mark.is_none() {
+            return;
+        }
+        cb.gpu_profile_annotate(mark, |m| {
+            if m.kind == vm::Kind::Compute {
+                m.class = EncoderClass::Rt;
+                m.dispatches = u32::try_from(dispatches).unwrap_or(u32::MAX);
+            }
         });
     }
 
@@ -1278,6 +1487,26 @@ mod tests {
         assert_eq!((window.frames(), window.cbs, window.spans.len()), (0, 0, 0));
     }
 
+    /// Acceleration structure encoders are their own kind: `a_ms` and
+    /// `a:` lines, class as the scope set it.
+    #[test]
+    fn accel_encoders_have_their_own_column() {
+        let clock = ns_clock();
+        let us = |v: u64| v * 1_000;
+        let mut window = Window::default();
+        let accel = |base| EncoderMeta { kind: Kind::Accel, base: Some(base), class: EncoderClass::Rt, ..EncoderMeta::default() };
+        window.add(
+            &resolved(us(1_000), us(2_000), vec![accel(0), accel(2)], [1_000, 1_300, 1_400, 1_500].map(us).to_vec(), 0),
+            &clock,
+        );
+        window.add_frame();
+        let lines = window.finish(9, 0);
+        for field in ["a_ms=0.400", "b_ms=0.000", "c_ms=0.000", "r_ms=0.000", "sampled=2.0"] {
+            assert!(lines[0].split(' ').any(|f| f == field), "{field} in {}", lines[0]);
+        }
+        assert!(lines[1].starts_with("[vm-gpuprof-top] #1 a:0000000000000000 class=Rt ms_excl=0.400 ms_incl=0.400 n=2.0"), "{}", lines[1]);
+    }
+
     #[test]
     fn all_groups_lists_every_sampled_encoder_with_its_exclusive_share() {
         let clock = ns_clock();
@@ -1504,5 +1733,114 @@ mod tests {
         assert_eq!(every_frames(Some("2")), 2);
         assert_eq!(every_frames(Some("0")), 1);
         assert_eq!(every_frames(Some("x")), 120);
+    }
+
+    #[test]
+    fn ab_gpu_profile_filters_out_non_differing_and_ordinary_programs() {
+        // Non-differing paired shader (differ == false, including a_vs_a=true): NEVER isolated.
+        assert!(!ab_wants_dispatch(Some(0), false, false, false, false));
+        assert!(!ab_wants_dispatch(Some(1), false, false, false, false));
+        // Ordinary / excluded / VICTORY_AB-off shader (ab_side == None): NEVER isolated.
+        assert!(!ab_wants_dispatch(None, false, false, false, false));
+        assert!(!ab_wants_dispatch(None, true, false, false, false));
+        // Zero-grid or helper-bearing dispatches: NEVER isolated.
+        assert!(!ab_wants_dispatch(Some(0), true, true, false, false));
+        assert!(!ab_wants_dispatch(Some(0), true, false, true, false));
+        assert!(!ab_wants_dispatch(Some(1), true, false, false, true));
+        // Differing paired shader on side A or side B: isolated identically on both sides.
+        assert!(ab_wants_dispatch(Some(0), true, false, false, false));
+        assert!(ab_wants_dispatch(Some(1), true, false, false, false));
+    }
+
+    #[test]
+    fn ab_gpu_tracker_accumulates_per_side_and_formats_lines() {
+        let mut tracker = AbGpuTracker::default();
+        assert!(tracker.lines().is_empty(), "no lines emitted when no differing dispatches ran");
+
+        let clock = Clock { gpu0: 0, ns0: 0, ns_per_tick: 1.0 };
+        let mut window = Window::default();
+        let h1 = 0x0a4e_9523_aa00_1122u64;
+        let h2 = 0x11ee_b27c_0000_0000u64;
+        let make_compute = |base: u32, hash: u64, ab_sample: Option<AbDispatchSample>| EncoderMeta {
+            kind: Kind::Compute,
+            class: EncoderClass::Title,
+            base: Some(base),
+            head: hash,
+            dispatches: 1,
+            ab_sample,
+            ..EncoderMeta::default()
+        };
+        let resolved = Resolved {
+            gpu_start_ns: 1_000,
+            gpu_end_ns: 100_000,
+            samples: vec![
+                1_000, 11_000, // h1 A: 10 us
+                12_000, 42_000, // h1 A: 30 us
+                43_000, 63_000, // h1 A: 20 us -> p50 = 20 us, sum = 60 us
+                64_000, 74_000, // h1 B: 10 us
+                75_000, 95_000, // h1 B: 20 us -> p50 = 15 us, sum = 30 us
+                95_000, 96_000, // non-differing: ignored by tracker
+                96_000, 98_000, // h2 A: 2 us
+                98_000, 99_500, // h2 B: 1.5 us
+            ],
+            encoders: vec![
+                make_compute(0, h1, Some(AbDispatchSample { side: 0, groups: 120 })),
+                make_compute(2, h1, Some(AbDispatchSample { side: 0, groups: 120 })),
+                make_compute(4, h1, Some(AbDispatchSample { side: 0, groups: 120 })),
+                make_compute(6, h1, Some(AbDispatchSample { side: 1, groups: 120 })),
+                make_compute(8, h1, Some(AbDispatchSample { side: 1, groups: 120 })),
+                // Non-differing shader has ab_sample == None and must NOT appear in AbGpuTracker.
+                make_compute(10, 0xdead_beef_0000_0001, None),
+                make_compute(12, h2, Some(AbDispatchSample { side: 0, groups: 64 })),
+                make_compute(14, h2, Some(AbDispatchSample { side: 1, groups: 64 })),
+            ],
+            raw_encoders: 0,
+        };
+        window.add_from_ab(&resolved, &clock, None, Some(&mut tracker));
+
+        let lines = tracker.lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "[vm-ab-gpu] hash=0a4e9523aa001122 a_n=3 a_us_sum=60.000 a_us_p50=20.000 b_n=2 b_us_sum=30.000 b_us_p50=15.000 groups_a=360 groups_b=240"
+        );
+        assert_eq!(
+            lines[1],
+            "[vm-ab-gpu] hash=11eeb27c00000000 a_n=1 a_us_sum=2.000 a_us_p50=2.000 b_n=1 b_us_sum=1.500 b_us_p50=1.500 groups_a=64 groups_b=64"
+        );
+        assert_eq!(
+            lines[2],
+            "[vm-ab-gpu-total] a_n=4 a_us=62.000 b_n=3 b_us=31.500"
+        );
+    }
+
+    #[test]
+    fn rt_compute_encoder_timestamps_accumulate_into_sanitize_gpu_us() {
+        let clock = Clock { gpu0: 0, ns0: 0, ns_per_tick: 1.0 };
+        let mut window = Window::default();
+        let before = crate::rt_gpu_sanitize::cost_snapshot();
+        let resolved = Resolved {
+            gpu_start_ns: 1_000,
+            gpu_end_ns: 250_000,
+            samples: vec![
+                1_000, 26_000,   // RT Compute (sanitize): 25 us
+                30_000, 80_000,  // RT Accel (BLAS/TLAS): ignored
+                90_000, 130_000, // Title Compute: ignored
+                140_000, 215_000, // RT Compute (sanitize): 75 us
+            ],
+            encoders: vec![
+                EncoderMeta { kind: Kind::Compute, class: EncoderClass::Rt, base: Some(0), dispatches: 12, ..EncoderMeta::default() },
+                EncoderMeta { kind: Kind::Accel, class: EncoderClass::Rt, base: Some(2), ..EncoderMeta::default() },
+                EncoderMeta { kind: Kind::Compute, class: EncoderClass::Title, base: Some(4), ..EncoderMeta::default() },
+                EncoderMeta { kind: Kind::Compute, class: EncoderClass::Rt, base: Some(6), dispatches: 8, ..EncoderMeta::default() },
+            ],
+            raw_encoders: 0,
+        };
+        window.add_from_ab(&resolved, &clock, None, None);
+        let delta = crate::rt_gpu_sanitize::cost_snapshot().delta(&before);
+        assert_eq!(delta.gpu_ns, 100_000);
+        assert_eq!(delta.gpu_us(), 100);
+        assert_eq!(delta.gpu_samples, 2);
+        assert_eq!(delta.pass_gpu_us(), 50);
     }
 }

@@ -182,6 +182,8 @@ pub(crate) mod metal_async_queue;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_async_cb_keep;
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_fgraph_probe;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_fence_sites;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_rt_ordered_settle;
@@ -389,6 +391,18 @@ pub(crate) mod metal_host_relief;
 // `VICTORY_MEM_CENSUS`: the process's memory by owner, one line every 5 s (observation only).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_mem_census;
+// `VICTORY_METAL_STATE_CONTRACT`: the title's resource-state contract where accesses are exact
+// (`[vm-state-contract]`, observation only).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_state_contract;
+// `VICTORY_METAL_DEPS_CENSUS`: E13 pass dependency freedom window, attachment undefined load/store,
+// and compute unexact / read-only hop census (observation only).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_deps_census;
+// `VICTORY_METAL_BARRIER_ACCESS_CENSUS`: E12 Part A census of enhanced barrier accesses and
+// indirect-dispatch write-protection intervals (`[vm-barrier-access]`, observation only).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_barrier_access;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_picture;
@@ -414,6 +428,8 @@ pub mod metal_pool;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_pure_slots;
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_pure_fixed_laps;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_pure_write_fast;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_pure_page_cache;
@@ -429,6 +445,7 @@ pub(crate) mod metal_decommit;
 pub(crate) mod metal_record_prep2;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_cbv_wt;
+pub(crate) mod metal_pool_write_resolve;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_hs_pending_fast;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -452,6 +469,10 @@ pub(crate) mod metal_tbdr_plane_census;
 // #5969 L7-A `VICTORY_METAL_TBDR_TRIM_COLOR`: draw passes drop color attachments no draw writes.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_tbdr_trim_color;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_ui_draw_dump;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod metal_prompt_replace;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod metal_pure_texture;
 #[cfg(any(windows, test))]

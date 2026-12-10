@@ -972,11 +972,27 @@ pub fn inverse_3x4(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
     })
 }
 
+/// Where element `(r, c)` of a world-to-object 3x4 (rows of `[R⁻¹ | T]`)
+/// lies in an instance node, as the console builder writes it
+/// (`LoadInstances`): the translation column first, `T` at +64, +68, +72,
+/// then `R⁻¹` row by row at +76, +88, +100. The title computes
+/// `o'x = [+64] + [+76]·ox + [+80]·oy + [+84]·oz`, `y` from +68 and +88..,
+/// `z` from +72 and +100...
+pub const fn node_w2o_offset(r: usize, c: usize) -> usize {
+    if c == 3 { 64 + 4 * r } else { 76 + 12 * r + 4 * c }
+}
+
+/// An instance node's world-to-object 3x4 ([`node_w2o_offset`]).
+pub fn node_w2o(node: &[u8]) -> [[f32; 4]; 3] {
+    std::array::from_fn(|r| std::array::from_fn(|c| f32::from_bits(get32(node, node_w2o_offset(r, c)))))
+}
+
 /// The RDNA2 instance node the title's candidate handler reads (C3):
 /// +48 id | mask<<24, +52 contribution | flags<<24, +56 the root pointer
 /// and +60 the base>>8 of the bottom level (`blas_base`: its stub, whose
-/// root is empty), +64..+112 world to object. +0..+48 is not read by any of
-/// the 64 trace programs (M0 census) and stays zero.
+/// root is empty), +64..+112 world to object ([`node_w2o_offset`]).
+/// +0..+48 is not read by any of the 64 trace programs (M0 census) and
+/// stays zero.
 pub fn instance_node(desc: &InstanceDesc, blas_base: u64) -> [u8; INSTANCE_STRIDE] {
     let mut node = [0u8; INSTANCE_STRIDE];
     put32(
@@ -994,7 +1010,7 @@ pub fn instance_node(desc: &InstanceDesc, blas_base: u64) -> [u8; INSTANCE_STRID
     let w2o = inverse_3x4(&desc.transform);
     for r in 0..3 {
         for c in 0..4 {
-            put32(&mut node, 64 + 16 * r + 4 * c, w2o[r][c].to_bits());
+            put32(&mut node, node_w2o_offset(r, c), w2o[r][c].to_bits());
         }
     }
     node
@@ -1226,8 +1242,13 @@ impl GeometryDesc {
     /// The last vertex only needs its position bytes, even for interleaved attributes.
     #[cfg(any(windows, test))]
     pub(crate) fn vertex_bytes(&self) -> Option<u64> {
+        self.vertex_bytes_for(self.vertex_count)
+    }
+
+    /// [`Self::vertex_bytes`] of `count` vertices (`None` for none).
+    pub fn vertex_bytes_for(&self, count: u32) -> Option<u64> {
         let (stride, width) = Self::vertex_layout(self.vertex_format, self.vertex_stride)?;
-        Some(u64::from(self.vertex_count.checked_sub(1)?) * u64::from(stride) + u64::from(width))
+        Some(u64::from(count.checked_sub(1)?) * u64::from(stride) + u64::from(width))
     }
 
     /// What makes two builds fit the same Metal object: everything but the
@@ -1412,6 +1433,34 @@ pub struct NativeAs {
     /// Every write of this entry's stub was dropped: nothing in title
     /// memory names it, so the next [`Registry::sweep`] drops it.
     pub stub_lost: bool,
+    /// Bottom: what its chain of refits started from ([`BuildNote`]).
+    pub(crate) note: BuildNote,
+}
+
+/// A bottom level's last full build and the refits since (the frame
+/// profile's `rt_refit_*` fields, the `[vm-rt-blas-summary]` history): kept
+/// on its entry and carried to the address an update not in place writes,
+/// as the Metal object's tree is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuildNote {
+    /// Refits since that build.
+    pub refits: u32,
+    /// The plan frame of that build.
+    pub frame: u64,
+    /// That build was planned before the first 3D frame.
+    pub pre3d: bool,
+    /// RT probe: one of its Float3 geometries' used vertices was a box of
+    /// one point (vertices the GPU had not written yet).
+    pub flat: bool,
+    /// RT probe: it kept a geometry with poisoned used vertices (not built
+    /// empty).
+    pub poison: bool,
+    /// RT probe: each Float3 geometry's used-vertex box at that build
+    /// (index, [`crate::rt_xbox_decode::box_bits`]).
+    pub boxes: Arc<[(usize, [u32; 6])]>,
+    /// RT probe: the last refit's box diagonal against the build's, ×100
+    /// (0: none measured).
+    pub ratio: u32,
 }
 
 impl NativeAs {
@@ -1603,6 +1652,7 @@ impl Registry {
             built: false,
             stub_visible: false,
             stub_lost: false,
+            note: BuildNote::default(),
         }))
     }
 
@@ -1675,6 +1725,7 @@ impl Registry {
             entry.geometry_flags = source.geometry_flags;
             entry.rehydrated = source.rehydrated;
             entry.compact_room = source.compact_room;
+            entry.note = source.note;
             entry.generation = generation.max(source.generation.wrapping_add(1));
         }
         true
@@ -2191,13 +2242,12 @@ mod tests {
         assert_eq!(get32(&node, 52), 0x0600_0042);
         assert_eq!(get32(&node, 56), ROOT_POINTER);
         assert_eq!(get32(&node, 60), 0x0712_3456);
-        let w2o: [[f32; 4]; 3] = std::array::from_fn(|r| {
-            std::array::from_fn(|c| f32::from_bits(get32(&node, 64 + 16 * r + 4 * c)))
-        });
-        // World point of object point (1, 1, 1) maps back.
+        // World point of object point (1, 1, 1) maps back, read as the title
+        // does: o' = [+64 + 4r] + Σ [+76 + 12r + 4c]·o_c.
         let p = [12.0f32, 2.0, 3.5];
+        let at = |off: usize| f32::from_bits(get32(&node, off));
         let back: [f32; 3] = std::array::from_fn(|r| {
-            w2o[r][0] * p[0] + w2o[r][1] * p[1] + w2o[r][2] * p[2] + w2o[r][3]
+            at(64 + 4 * r) + at(76 + 12 * r) * p[0] + at(80 + 12 * r) * p[1] + at(84 + 12 * r) * p[2]
         });
         for v in back {
             assert!((v - 1.0).abs() < 1e-6, "{back:?}");
@@ -2216,6 +2266,34 @@ mod tests {
         let pending = metal_instance(&desc, None);
         assert_eq!(get32(&pending, 52), 0);
         assert_eq!(get64(&pending, 64), 0);
+    }
+
+    /// The console's world-to-object layout (`LoadInstances`): T at +64,
+    /// +68, +72, then R⁻¹'s rows at +76, +88, +100. For a rotation, a
+    /// non-uniform scale and a translation, `o' = T + R⁻¹·o` read from those
+    /// offsets is the inverse of `transform`, for any world point.
+    #[test]
+    fn instance_node_world_to_object_is_t_then_rows() {
+        let offsets: Vec<usize> = (0..3).flat_map(|r| (0..4).map(move |c| node_w2o_offset(r, c))).collect();
+        assert_eq!(offsets, [76, 80, 84, 64, 88, 92, 96, 68, 100, 104, 108, 72]);
+        // Rotation by 90° about Z, scale (2, 3, 0.5), translation (10, -4, 7).
+        let transform = [[0.0, -3.0, 0.0, 10.0], [2.0, 0.0, 0.0, -4.0], [0.0, 0.0, 0.5, 7.0]];
+        let node = instance_node(&InstanceDesc { transform, ..InstanceDesc::default() }, 0x1000);
+        let at = |off: usize| f32::from_bits(get32(&node, off));
+        let inv = inverse_3x4(&transform);
+        assert_eq!([at(64), at(68), at(72)], [inv[0][3], inv[1][3], inv[2][3]], "T first");
+        assert_eq!([at(76), at(80), at(84)], [inv[0][0], inv[0][1], inv[0][2]], "R⁻¹ row 0");
+        assert_eq!([at(100), at(104), at(108)], [inv[2][0], inv[2][1], inv[2][2]], "R⁻¹ row 2");
+        assert_eq!(node_w2o(&node), inv);
+        for o in [[1.0f32, 2.0, 3.0], [-5.5, 0.25, 100.0], [0.0; 3]] {
+            let world: [f32; 3] = std::array::from_fn(|r| transform[r][0] * o[0] + transform[r][1] * o[1] + transform[r][2] * o[2] + transform[r][3]);
+            let back: [f32; 3] = std::array::from_fn(|r| {
+                at(64 + 4 * r) + at(76 + 12 * r) * world[0] + at(80 + 12 * r) * world[1] + at(84 + 12 * r) * world[2]
+            });
+            for k in 0..3 {
+                assert!((back[k] - o[k]).abs() < 1e-4, "{o:?} -> {world:?} -> {back:?}");
+            }
+        }
     }
 
     #[test]

@@ -838,7 +838,7 @@ pub(super) mod wave_first {
     //! Only the fragment printer asks, and only under `with_fragment_wave_first` (the GPU
     //! backend's `VICTORY_SHADER_DIRECT_MSL_PS_WF=1`): the DXIL path never runs this file.
 
-    use std::collections::{HashMap, HashSet};
+    use crate::fxhash::{FxHashMap, FxHashSet};
 
     use crate::emit::bitcode::view::{ConstView, OpView};
     use crate::emit::bitcode::{Module, Term, V};
@@ -864,9 +864,9 @@ pub(super) mod wave_first {
 
     /// The instructions of `m` (in blocks reached from the entry) that are first-lane reads of a
     /// value proven uniform (module notes).
-    pub(super) fn uniform_first_reads(m: &Module) -> HashSet<u32> {
+    pub(super) fn uniform_first_reads(m: &Module) -> FxHashSet<u32> {
         let Some(cfg) = Cfg::new(m) else {
-            return HashSet::new();
+            return FxHashSet::default();
         };
         let div = divergence(m, &cfg);
         cfg.insts
@@ -879,7 +879,7 @@ pub(super) mod wave_first {
     /// The reached blocks' edges, natural loops and instructions.
     struct Cfg {
         succs: Vec<Vec<usize>>,
-        block_of: HashMap<u32, usize>,
+        block_of: FxHashMap<u32, usize>,
         /// Phis and body instructions of reached blocks, in block order.
         insts: Vec<u32>,
         /// Each natural loop's blocks (header first).
@@ -904,7 +904,7 @@ pub(super) mod wave_first {
                 }
                 succs[b] = next;
             }
-            let mut block_of = HashMap::new();
+            let mut block_of = FxHashMap::default();
             let mut insts = Vec::new();
             for b in (0..n).filter(|&b| reached[b]) {
                 for &i in m.view_phis(b).iter().chain(m.view_body(b)) {
@@ -923,7 +923,7 @@ pub(super) mod wave_first {
                 }
             };
             let mut loops = Vec::new();
-            let mut back = HashSet::new();
+            let mut back = FxHashSet::default();
             for t in (0..n).filter(|&b| reached[b]) {
                 for &h in &succs[t] {
                     if dominates(h, t) {
@@ -968,13 +968,13 @@ pub(super) mod wave_first {
 
         /// The predecessors of `p` lanes that leave `d` by `s` may enter `p` from, before they
         /// reach `p` (by any path that does not pass `p`).
-        fn entries(&self, d: usize, s: usize, p: usize) -> HashSet<usize> {
-            let mut out = HashSet::new();
+        fn entries(&self, d: usize, s: usize, p: usize) -> FxHashSet<usize> {
+            let mut out = FxHashSet::default();
             if s == p {
                 out.insert(d);
                 return out;
             }
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             let mut stack = vec![s];
             while let Some(x) = stack.pop() {
                 if !seen.insert(x) {
@@ -1050,8 +1050,8 @@ pub(super) mod wave_first {
 
     /// The divergent values and branches (by block) of `m`.
     struct Divergence {
-        values: HashSet<u32>,
-        branches: HashSet<usize>,
+        values: FxHashSet<u32>,
+        branches: FxHashSet<usize>,
     }
 
     fn divergence(m: &Module, cfg: &Cfg) -> Divergence {
@@ -1059,10 +1059,10 @@ pub(super) mod wave_first {
             matches!(m.view_inst(i).1, OpView::AtomicRmw(..) | OpView::CmpXchg(..))
                 || dx_op(m, i).is_some_and(|op| WRITES.contains(&op))
         });
-        let mut d = Divergence { values: HashSet::new(), branches: HashSet::new() };
+        let mut d = Divergence { values: FxHashSet::default(), branches: FxHashSet::default() };
         // Whether a divergent branch splits lanes onto incoming edges of phi block `p` with other
         // values: (branch block, phi) -> answer, as the graph and the values never change.
-        let mut split: HashMap<(usize, u32), bool> = HashMap::new();
+        let mut split: FxHashMap<(usize, u32), bool> = FxHashMap::default();
         loop {
             let before = (d.values.len(), d.branches.len());
             let loops_apart: Vec<bool> = cfg

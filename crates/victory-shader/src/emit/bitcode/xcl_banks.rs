@@ -32,7 +32,8 @@
 //! - Any surprise (a read that does not see its own publication, an unknown read, a changed
 //!   shape) leaves the module untouched. The lowering is then made again without the banks
 //!   (`Stop::Unbank`), as it is where no completion goes.
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use super::opt::Effect;
 use super::wave_xcl::{ExchangeSite, XclOutcome};
@@ -193,16 +194,16 @@ struct Plan<'a> {
     m: &'a Module,
     banks: Banks,
     groups: Vec<Group>,
-    store_gep: HashMap<u32, usize>,
-    read_gep: HashMap<u32, usize>,
+    store_gep: FxHashMap<u32, usize>,
+    read_gep: FxHashMap<u32, usize>,
     /// The reads of exchanges the dead pass removed: unused, so they order nothing.
-    dead_gep: HashSet<u32>,
+    dead_gep: FxHashSet<u32>,
     /// The pointers of lane reads through the first exchange dword.
-    client_gep: HashSet<u32>,
+    client_gep: FxHashSet<u32>,
     /// Each lane read's one store and one load, as (pointer, instruction): no other
     /// instruction may use a lane read's pointer.
-    client_use: HashSet<(u32, u32)>,
-    finish: HashMap<u32, usize>,
+    client_use: FxHashSet<(u32, u32)>,
+    finish: FxHashMap<u32, usize>,
     barrier: Option<u32>,
 }
 
@@ -274,7 +275,7 @@ impl Plan<'_> {
     /// are gone. Records each write of a bank that pending reads of it reach, as (reading
     /// group, writing group or [`UNKNOWN`]): the reading group needs its completion, or the
     /// two need different banks. `None`: the module surprises.
-    fn walk(&self, b: usize, mut st: State, kept: &HashSet<usize>, need: &mut BTreeSet<(usize, usize)>) -> Option<State> {
+    fn walk(&self, b: usize, mut st: State, kept: &FxHashSet<usize>, need: &mut BTreeSet<(usize, usize)>) -> Option<State> {
         for &id in &self.m.blocks[b].body {
             let op = &self.m.insts[id as usize].op;
             if let Some(mode) = self.mode(op) {
@@ -346,7 +347,7 @@ impl Plan<'_> {
 
     /// What [`Plan::walk`] records over the whole CFG, given the completions already kept;
     /// `None` to give up. (Ordered, so the colouring and the module are the same every run.)
-    fn needed(&self, kept: &HashSet<usize>) -> Option<BTreeSet<(usize, usize)>> {
+    fn needed(&self, kept: &FxHashSet<usize>) -> Option<BTreeSet<(usize, usize)>> {
         let reached = self.m.reached();
         let n = self.m.blocks.len();
         let mut incoming: Vec<Option<State>> = vec![None; n];
@@ -392,7 +393,7 @@ impl Module {
             return Banked::default();
         };
         // Start with every completion gone; keep the ones some path needs, until stable.
-        let mut kept: HashSet<usize> = HashSet::new();
+        let mut kept: FxHashSet<usize> = FxHashSet::default();
         // Completions whose window holds anything but the exchange's own reads stay.
         for g in 0..plan.groups.len() {
             if !self.window_is_clean(g, &plan) {
@@ -481,9 +482,9 @@ impl Module {
                     continue;
                 }
                 let mut queue = VecDeque::from([start]);
-                let mut queued = HashSet::from([start]);
+                let mut queued = FxHashSet::from_iter([start]);
                 while let Some(g) = queue.pop_front() {
-                    let taken: HashSet<usize> = next[g].iter().filter_map(|&h| colour[h]).collect();
+                    let taken: FxHashSet<usize> = next[g].iter().filter_map(|&h| colour[h]).collect();
                     colour[g] = Some(match banks.compact {
                         Some(m) if plan.groups[g].members > m as usize => banks.count as usize,
                         _ => (0..banks.count as usize).find(|c| !taken.contains(c)).unwrap_or(0),
@@ -510,7 +511,7 @@ impl Module {
             let Some(need) = plan.needed(&kept) else {
                 return Banked::default();
             };
-            let need: HashSet<usize> = need.into_iter().map(|(x, _)| x).collect();
+            let need: FxHashSet<usize> = need.into_iter().map(|(x, _)| x).collect();
             if need.is_subset(&kept) {
                 break;
             }
@@ -519,9 +520,9 @@ impl Module {
         let groups = plan.groups;
         let dead_gep = plan.dead_gep;
         let stride = banks.stride;
-        let mut offset: HashMap<u32, u32> = HashMap::new();
+        let mut offset: FxHashMap<u32, u32> = FxHashMap::default();
         // (compact: the store's and the reads' new place, by bank and members)
-        let mut moved_to: HashMap<u32, (u32, Option<u32>)> = HashMap::new();
+        let mut moved_to: FxHashMap<u32, (u32, Option<u32>)> = FxHashMap::default();
         for g in groups.iter().filter(|g| g.bank != 0 || banks.compact.is_some()) {
             if banks.compact.is_some() {
                 if g.bank < banks.count as usize {
@@ -536,7 +537,7 @@ impl Module {
             }
         }
         let finishes = groups.iter().enumerate().filter(|(g, _)| !kept.contains(g)).count();
-        let remove: HashSet<u32> = groups.iter().enumerate()
+        let remove: FxHashSet<u32> = groups.iter().enumerate()
             .filter(|(g, _)| !kept.contains(g))
             .map(|(_, x)| x.finish)
             .collect();
@@ -573,7 +574,7 @@ impl Module {
 
     /// The groups, their banks and accesses, or `None` where the module is not as recorded.
     fn bank_plan(&self, sites: &[ExchangeSite], outcome: &XclOutcome, banks: Banks, clients: &[(V, V)]) -> Option<Plan<'_>> {
-        let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
+        let mut at: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
         for (b, block) in self.blocks.iter().enumerate() {
             for (p, &id) in block.body.iter().enumerate() {
                 at.insert(id, (b, p));
@@ -585,14 +586,14 @@ impl Module {
                 Op::Gep(_, base, idx) if *base == banks.lds && idx.len() == 2).then_some(id),
             _ => None,
         };
-        let mut batch_of: HashMap<usize, usize> = HashMap::new();
+        let mut batch_of: FxHashMap<usize, usize> = FxHashMap::default();
         for (n, batch) in outcome.batches.iter().enumerate() {
             for &s in batch {
                 batch_of.insert(s, n);
             }
         }
         let mut members: Vec<Vec<usize>> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         for s in 0..sites.len() {
             if outcome.dead.contains(&s) || !seen.insert(s) {
                 continue;
@@ -626,22 +627,22 @@ impl Module {
         if groups.is_empty() {
             return None;
         }
-        let mut store_gep = HashMap::new();
-        let mut read_gep = HashMap::new();
+        let mut store_gep = FxHashMap::default();
+        let mut read_gep = FxHashMap::default();
         for (g, x) in groups.iter().enumerate() {
             store_gep.insert(x.store_gep, g);
             for &r in &x.reads {
                 read_gep.insert(r, g);
             }
         }
-        let mut dead_gep = HashSet::new();
+        let mut dead_gep = FxHashSet::default();
         for &s in &outcome.dead {
             for ptr in [sites[s].lo_ptr, sites[s].hi_ptr] {
                 dead_gep.insert(gep_on_lds(ptr)?);
             }
         }
-        let mut client_gep = HashSet::new();
-        let mut client_use = HashSet::new();
+        let mut client_gep = FxHashSet::default();
+        let mut client_use = FxHashSet::default();
         for &(store, load) in clients {
             let (s, l) = (gep_on_lds(store)?, gep_on_lds(load)?);
             let (writer, reader) = self.lane_read(s, l, barrier, &at)?;
@@ -703,7 +704,7 @@ impl Module {
     /// meeting (a group barrier with a shared-memory fence) right before the load's pointer,
     /// then comes the load, then another meeting. That load and that store are the only uses of the pointers allowed
     /// (`Module::bank_plan`), so a second load cannot read a bank another exchange reused.
-    fn lane_read(&self, store: u32, load: u32, barrier: Option<u32>, at: &HashMap<u32, (usize, usize)>) -> Option<(u32, u32)> {
+    fn lane_read(&self, store: u32, load: u32, barrier: Option<u32>, at: &FxHashMap<u32, (usize, usize)>) -> Option<(u32, u32)> {
         let index = |id: u32| match &self.insts[id as usize].op {
             Op::Gep(_, _, idx) => Some(idx[1]),
             _ => None,
@@ -737,7 +738,7 @@ impl Module {
     }
 
     /// The instructions an effect or a branch depends on.
-    fn effect_live(&self) -> HashSet<u32> {
+    fn effect_live(&self) -> FxHashSet<u32> {
         let effects = self.effects();
         let reached = self.reached();
         let mut work = Vec::new();
@@ -756,7 +757,7 @@ impl Module {
                 work.push(i);
             }
         }
-        let mut live = HashSet::new();
+        let mut live = FxHashSet::default();
         while let Some(id) = work.pop() {
             if live.insert(id) {
                 super::for_each_operand(&self.insts[id as usize].op, |v| if let V::Inst(i) = v { work.push(i); });

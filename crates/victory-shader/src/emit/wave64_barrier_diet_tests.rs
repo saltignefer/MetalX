@@ -1,8 +1,8 @@
 //! Unit tests for `VICTORY_SHADER_WAVE64_BARRIER_DIET` (W12-264).
 
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet;
 
-use super::{Mode, deviates_only_idle, parse, plan, with_mode};
+use super::{Mode, deviates_only_idle, no_live_out_scalars, parse, plan, with_mode};
 use crate::emit::bitcode::{Attr, Module, Term};
 use crate::emit::wave64_tests::{emit_on_wave32, native};
 use crate::{ir, structure};
@@ -14,11 +14,11 @@ const S_CBRANCH_EXECZ: u32 = 0xBF88_0000;
 const S_BRANCH: u32 = 0xBF82_0000;
 
 /// Helper: build IR + wide-structured CFG for a 64-thread wave64 compute shader.
-fn build_wide(words: &[u32]) -> (crate::native::NativeProgram, ir::Program, structure::Structured, HashSet<usize>) {
+fn build_wide(words: &[u32]) -> (crate::native::NativeProgram, ir::Program, structure::Structured, FxHashSet<usize>) {
     let nat = native(words);
     let p = ir::build(&nat.code, nat.wave64, nat.vgprs).expect("ir::build");
     let st0 = structure::structure(&p).expect("structure");
-    let wide: HashSet<usize> = st0
+    let wide: FxHashSet<usize> = st0
         .wave_any
         .iter()
         .enumerate()
@@ -834,3 +834,88 @@ fn a2_local_loop_rejects_reentering_lane_from_outer_mask() {
         dp.loop_exits
     );
 }
+
+/// The fixed point over every block that `no_live_out_scalars` ran before it
+/// followed the values to their users through an index.
+fn no_live_out_scalars_by_scan(p: &ir::Program, region: &[usize]) -> Result<(), &'static str> {
+    let inside: FxHashSet<usize> = region.iter().copied().collect();
+    let is_exec = |r: ir::Reg| matches!(r, ir::Reg::S(n) if n == ir::EXEC || n == ir::EXEC + 1);
+    let scalar = |r: ir::Reg| !matches!(r, ir::Reg::V(_)) && !is_exec(r);
+    let mut tainted: FxHashSet<ir::Value> = FxHashSet::default();
+    for &r in region {
+        let block = &p.blocks[r];
+        tainted.extend(block.phis.iter().filter(|phi| scalar(phi.reg)).map(|phi| phi.value));
+        for i in &block.insts {
+            tainted.extend(i.writes.iter().filter(|w| scalar(w.0)).map(|w| w.1));
+        }
+    }
+    loop {
+        let mut grew = false;
+        for (r, block) in p.blocks.iter().enumerate() {
+            if inside.contains(&r) {
+                continue;
+            }
+            for phi in &block.phis {
+                if scalar(phi.reg)
+                    && !tainted.contains(&phi.value)
+                    && phi.args.iter().any(|a| tainted.contains(a))
+                {
+                    tainted.insert(phi.value);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (r, block) in p.blocks.iter().enumerate() {
+        if inside.contains(&r) {
+            continue;
+        }
+        if block.insts.iter().any(|i| i.reads.iter().any(|(_, v)| tainted.contains(v))) {
+            return Err("a scalar of the region read past it");
+        }
+        let joins = |phi: &ir::Phi| phi.args.iter().any(|a| tainted.contains(a));
+        if block.phis.iter().any(|phi| is_exec(phi.reg) && joins(phi)) {
+            return Err("a scalar of the region joined into EXEC");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_live_out_scalars_through_the_user_index_matches_the_scan() {
+    let mut words = vec![
+        sop2(0, 4, 5, 6),
+        v_readfirstlane(7, 1),
+        s_and_saveexec_vcc(8),
+        s_mov_b64_s_from_exec(10),
+    ];
+    words.extend(v_mbcnt_lo(2, 4, 128));
+    words.push(S_BARRIER);
+    words.push(0xBF81_0000); // s_endpgm
+    let templates: Vec<ir::Inst> =
+        ir::random::decode(&words, true).blocks.into_iter().flat_map(|b| b.insts).collect();
+    let mut rng = ir::random::Rng::new(0xd1e7);
+    let mut seen = [0usize; 3];
+    for _ in 0..4000 {
+        let values = 4 + rng.below(28) as u32;
+        let p = ir::random::program(&mut rng, &templates, true, 8, values);
+        let users = ir::Users::new(&p);
+        for _ in 0..4 {
+            let region: Vec<usize> = (0..p.blocks.len()).filter(|_| rng.below(3) == 0).collect();
+            let want = no_live_out_scalars_by_scan(&p, &region);
+            let got = no_live_out_scalars(&p, &users, &region);
+            assert_eq!(got, want, "region {region:?} of {p:#?}");
+            seen[match want {
+                Ok(()) => 0,
+                Err(e) if e.contains("read") => 1,
+                Err(_) => 2,
+            }] += 1;
+        }
+    }
+    // (every answer occurs often enough to compare)
+    assert!(seen.iter().all(|&n| n > 200), "ok, read past, joined into EXEC: {seen:?}");
+}
+

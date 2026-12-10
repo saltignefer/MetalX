@@ -1601,6 +1601,9 @@ const CALLER_LEVERS: &[&str] = &[
     "VICTORY_SHADER_APPLE9_ATOMIC64_NO_ROV",
     "VICTORY_SHADER_F16_NEAREST_NATIVE",
     "VICTORY_SHADER_RT_DYNAMIC_FLAGS",
+    "VICTORY_SHADER_RT_M2_PROVE_V2",
+    "VICTORY_SHADER_RT_M2_FORCE",
+    "VICTORY_SHADER_RT_FIRST_HIT",
     "VICTORY_METAL_REFRESH_FAST",
     "VICTORY_METAL_BRIDGE_DIET",
     "VICTORY_METAL_BRIDGE_DIET_POOL",
@@ -1683,6 +1686,16 @@ const CALLER_LEVERS: &[&str] = &[
     "VICTORY_SHADER_RT_OPT",
     // W12-165
     "VICTORY_METAL_CCS_CONST_WINDOW",
+    // heap-index census П2 (0|1): `[vm-ccs-members]` log lines only
+    "VICTORY_METAL_CCS_MEMBERS",
+    // heap-index census П3 (0|1): `[vm-state-contract]` log lines only
+    "VICTORY_METAL_STATE_CONTRACT",
+    // E12 Part A (0|1): `[vm-barrier-access]` log lines only
+    "VICTORY_METAL_BARRIER_ACCESS_CENSUS",
+    // E12 Part B (0|shadow|1): hoist indirect dispatch translations protected by enhanced barriers
+    "VICTORY_METAL_INDIRECT_ACCESS_HOIST",
+    // E13 (0|1): pass dependency census (`[vm-deps-pass]`, `[vm-deps]`, `[vm-att-*-census]`, `[vm-unexact-census]`)
+    "VICTORY_METAL_DEPS_CENSUS",
     // W12-162
     "VICTORY_METAL_BRIDGE_ENCODE_FAST",
     // W12-159
@@ -1750,12 +1763,18 @@ const CALLER_LEVERS: &[&str] = &[
     "VICTORY_METAL_DIRECT_INDIRECT_COMPUTE",
     // W12-229
     "VICTORY_METAL_ASYNC_CB_KEEP",
+    // E2: an open compute-lane buffer commits before a boundary slot-write upload
+    "VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE",
     // W12-199
     "VICTORY_SHADER_MESH_ALIKE",
     // W12-195
     "VICTORY_SHADER_RT_DIET",
     // W12-170
     "VICTORY_SHADER_POISON_EXACT",
+    // the six-instruction `v_cvt_u32_f32` (`emit/lower/cvt_lean.rs`; `OFF_UNLESS_ON_LEVERS`)
+    "VICTORY_SHADER_CVT_LEAN",
+    // 0a5ecfee: lane bounds for EXEC-SSA's poison analysis (`OFF_UNLESS_ON_LEVERS`)
+    "VICTORY_SHADER_POISON_BOUNDS",
     // W12-201
     "VICTORY_SHADER_DIRECT_MSL_CS",
     "VICTORY_SHADER_DIRECT_MSL_CS_HASHES",
@@ -1807,6 +1826,10 @@ const CALLER_LEVERS: &[&str] = &[
     "VICTORY_SHADER_TYPED_BUF_CSE",
     // W12-318: lossless typed-buffer v2 loop/LCA CSE (`OFF_UNLESS_ON_LEVERS`)
     "VICTORY_SHADER_TYPED_BUF_V2",
+    // 0a4e-9523: proven float min/max zero fixups left out (`OFF_UNLESS_ON_LEVERS`)
+    "VICTORY_SHADER_ZERO_SIGN",
+    // Register-index waterfalls as each lane's own index (`OFF_UNLESS_ON_LEVERS`)
+    "VICTORY_SHADER_OWN_INDEX_WATERFALL",
     // W12-284: a mode lever (`MODE_LEVERS`)
     "VICTORY_SHADER_AGX_SPILL_UNIFORM",
     // W12-283: a mode lever (`MODE_LEVERS`)
@@ -1906,8 +1929,52 @@ const CALLER_LEVERS: &[&str] = &[
     "VICTORY_RT_GPU_PROBE",
     // every native ray-tracing structure resident in a lifted dispatch's encoder (0|1; runtime-only)
     "VICTORY_RT_USE_HEAPS",
+    // poisoned used vertices of title Float3 geometry built empty for native RT (0|1; runtime-only)
+    "VICTORY_RT_GUARD_BAD_VF6",
+    // a GPU pass before native RT builds counts (count) or collapses (1) bad Float3 triangles into
+    // a staging copy (0|count|1; runtime-only)
+    "VICTORY_RT_GPU_SANITIZE_VF6",
+    // bottom-level updates built afresh instead of refit for native RT (0|1|vf6; runtime-only)
+    "VICTORY_RT_REFIT_AS_REBUILD",
     // the console builder's geometry encodings decoded on the CPU for native RT (0|1; runtime-only)
     "VICTORY_RT_XBOX_DECODE",
+    // direct-list compute passes on a second Metal queue, a ceiling probe (off|all|heads; runtime-only)
+    "VICTORY_METAL_FGRAPH_PROBE",
+    // when a direct buffer waits for the probe's side buffer (free|cb; runtime-only)
+    "VICTORY_METAL_FGRAPH_PROBE_JOIN",
+    // which compute passes stay on the direct CB in the frame graph probe (off|default|min; runtime-only)
+    "VICTORY_METAL_FGRAPH_PROBE_KEEP",
+    // extra indirect-arg synchronization for the frame graph probe (off|args; runtime-only)
+    "VICTORY_METAL_FGRAPH_PROBE_SYNC",
+    // E1: indirect mesh records (x, 0, 0) run as (x, 1, 1) (0|1; runtime-only)
+    "VICTORY_METAL_MESH_ZERO_AXIS",
+    // E5-a (0|shadow|narrow|1): which pending slot writes publish a freshness stamp (runtime-only)
+    "VICTORY_METAL_PENDING_STAMPS",
+    // E7: how metal-refresh-ahead waits for metal-submit (yield|park|count; runtime-only)
+    "VICTORY_METAL_AHEAD_WAIT",
+    // E6: pure-pass miss reasons by record type and key-indexed pool buffer resolve at
+    // `create_cbv` / `create_placed_*` (0|count|shadow|1; runtime-only)
+    "VICTORY_METAL_POOL_WRITE_RESOLVE",
+    // E3: the programs MSC converts with its bounds check on top of VICTORY_MSC_COMPAT_FLAGS
+    // (1 = the built-in list|all|a file|16-hex hashes); their MSC and PSO keys change, so it is
+    // in the warm stamp (never RUNTIME_ONLY; `all` is no on value, so not OFF_UNLESS_ON)
+    "VICTORY_MSC_BOUNDS_SHADERS",
+    // E8 Stage 3: simultaneous gamepad + keyboard/mouse routing and dynamic mouse capture (0|1; runtime-only)
+    "VICTORY_INPUT_DUAL",
+    // E8: active input device family tracking and prompt selection (auto|xbox|playstation|keyboard; runtime-only)
+    "VICTORY_INPUT_PROMPTS",
+    // E8 Stage 5b: Plane 1 UI button-prompt glyph census and external fingerprint map (runtime-only)
+    "VICTORY_INPUT_PROMPTS_CENSUS",
+    "VICTORY_INPUT_PROMPTS_MAP",
+    // E8 Stage 4: record timestamped InputSample stream to a file outside the repo (runtime-only)
+    "VICTORY_INPUT_RECORD",
+    // E8 Stage 4: replay timestamped InputSample stream from a file outside the repo (runtime-only)
+    "VICTORY_INPUT_REPLAY",
+    // E8 Stage 5a: Plane 1 UI draw diagnostic dumper (dir outside repo + 1-based present number; runtime-only)
+    "VICTORY_METAL_UI_DRAW_DUMP",
+    "VICTORY_METAL_UI_DRAW_DUMP_FRAME",
+    // E11: pure_pass fixed-part lap diagnostics (runtime-only)
+    "VICTORY_METAL_PURE_FIXED_LAPS",
 ];
 
 /// The [`CALLER_LEVERS`] that only change how a run measures or schedules itself, never a
@@ -1950,6 +2017,8 @@ const RUNTIME_ONLY_LEVERS: &[&str] = &[
     "VICTORY_METAL_DIRECT_INDIRECT_COMPUTE",
     // W12-229: command buffer commits of the async compute lane only
     "VICTORY_METAL_ASYNC_CB_KEEP",
+    // E2: when the kept compute buffer commits around an upload only
+    "VICTORY_METAL_ASYNC_CB_KEEP_UPLOAD_CLOSE",
     // W12-243: slot stamp layout and heaps lock scheduling only
     "VICTORY_METAL_DEFERRED_ORDINARY_V3",
     // W12-244: how often the compute encoder planner collects, not what
@@ -2065,9 +2134,61 @@ const RUNTIME_ONLY_LEVERS: &[&str] = &[
     "VICTORY_RT_GPU_PROBE",
     // (0|1): useResource steps in an encoder and a log line, never a shader or key
     "VICTORY_RT_USE_HEAPS",
+    // (0|1): which geometries an acceleration-structure build gives Metal (a poisoned one
+    // empty) and a counter, never a shader, pipeline or key
+    "VICTORY_RT_GUARD_BAD_VF6",
+    // (0|count|1): a helper dispatch before a structure build, which vertex bytes the build reads
+    // (a sanitized copy in RT staging), counters and log lines, never a shader, pipeline or key
+    "VICTORY_RT_GPU_SANITIZE_VF6",
+    // (0|1|vf6): whether a bottom-level update is a refit or a build and a counter, never a
+    // shader, pipeline or key
+    "VICTORY_RT_REFIT_AS_REBUILD",
     // (0|1): which geometry bytes an acceleration-structure build reads (CPU-decoded into RT
     // staging) and log lines, never a shader, pipeline or key
     "VICTORY_RT_XBOX_DECODE",
+    // (off|all|heads, free|cb, off|default|min, off|args): which queue a direct list's compute
+    // pass is encoded for, an event join, keep policy, indirect-arg sync and a log line, never a
+    // shader, pipeline or key
+    "VICTORY_METAL_FGRAPH_PROBE",
+    "VICTORY_METAL_FGRAPH_PROBE_JOIN",
+    "VICTORY_METAL_FGRAPH_PROBE_KEEP",
+    "VICTORY_METAL_FGRAPH_PROBE_SYNC",
+    // (0|1): `[vm-ccs-members]` log lines (programs of the planned compute encoders), never a shader or key
+    "VICTORY_METAL_CCS_MEMBERS",
+    // (0|1): `[vm-state-contract]` log lines (resource states against exact accesses), never a shader or key
+    "VICTORY_METAL_STATE_CONTRACT",
+    // E12 Part A (0|1): `[vm-barrier-access]` log lines (enhanced barrier access census), never a shader or key
+    "VICTORY_METAL_BARRIER_ACCESS_CENSUS",
+    // E12 Part B (0|shadow|1): indirect dispatch translation hoisting under enhanced barriers (runtime-compiled shadow kernel only), never a shader or key
+    "VICTORY_METAL_INDIRECT_ACCESS_HOIST",
+    // E13 (0|1): pass dependency / attachment undefined / unexact compute census log lines only, never a shader or key
+    "VICTORY_METAL_DEPS_CENSUS",
+    // E1 (0|1): a word of the indirect translator's options (its own runtime-compiled
+    // kernel, in no cache), never a title shader, pipeline or key
+    "VICTORY_METAL_MESH_ZERO_AXIS",
+    // E5-a (0|shadow|narrow|1): pending-write freshness stamps only, never a shader, pipeline or key
+    "VICTORY_METAL_PENDING_STAMPS",
+    // W12-159 / E5-b (0|shadow|1|2): provisional-slot hole parking only, never a shader, pipeline or key
+    "VICTORY_METAL_EVICTED_FAST",
+    // E7 (yield|park|count): how metal-refresh-ahead waits for metal-submit and its wait counters, never a shader or key
+    "VICTORY_METAL_AHEAD_WAIT",
+    // E6 (0|count|shadow|1): pure-pass miss counters and key-indexed pool resolve cache, never a shader or key
+    "VICTORY_METAL_POOL_WRITE_RESOLVE",
+    // E8 Stage 3 (0|1): simultaneous gamepad + keyboard/mouse routing and dynamic mouse capture, never a shader or key
+    "VICTORY_INPUT_DUAL",
+    // E8 (auto|xbox|playstation|keyboard): active input device family tracking and prompt selection, never a shader or key
+    "VICTORY_INPUT_PROMPTS",
+    // E8 Stage 5b: Plane 1 UI button-prompt glyph census (0|1) and external fingerprint map (<path> outside repo), never a shader or key
+    "VICTORY_INPUT_PROMPTS_CENSUS",
+    "VICTORY_INPUT_PROMPTS_MAP",
+    // E8 Stage 4 (<path>): input stream record/replay outside the repo, never a shader or key
+    "VICTORY_INPUT_RECORD",
+    "VICTORY_INPUT_REPLAY",
+    // E8 Stage 5a: diagnostic Plane 1 UI draw dumper (outside-repo dir + present frame), never a shader or key
+    "VICTORY_METAL_UI_DRAW_DUMP",
+    "VICTORY_METAL_UI_DRAW_DUMP_FRAME",
+    // E11 (0|1): `[vm-pure-fixed]` / `[vm-pure-fixed-ahead]` per-frame lap diagnostics only, never a shader or key
+    "VICTORY_METAL_PURE_FIXED_LAPS",
 ];
 
 /// Whether `name` is one of the [`RUNTIME_ONLY_LEVERS`].
@@ -2104,6 +2225,8 @@ const OFF_UNLESS_ON_LEVERS: &[&str] = &[
     "VICTORY_SHADER_DMSL_BOUNDS_V2",
     // W12-316 (`crates/victory-gpu/src/backend/metal_direct_msl_bounds_v3.rs`, `on_for`)
     "VICTORY_SHADER_DMSL_BOUNDS_V3",
+    // `crates/victory-shader/src/emit/mod.rs`, `cvt_lean_for`
+    "VICTORY_SHADER_CVT_LEAN",
     // W12-266 (`crates/victory-shader/src/emit/mod.rs`, `typed_buf_cse_for`)
     "VICTORY_SHADER_TYPED_BUF_CSE",
     // W12-315 (`crates/victory-shader/src/emit/mod.rs`, `wave64_opt_v2_for`)
@@ -2112,6 +2235,12 @@ const OFF_UNLESS_ON_LEVERS: &[&str] = &[
     "VICTORY_SHADER_PS_OPT_V1",
     // W12-318 (`crates/victory-shader/src/emit/mod.rs`, `typed_buf_v2_for`)
     "VICTORY_SHADER_TYPED_BUF_V2",
+    // (`crates/victory-shader/src/emit/mod.rs`, `poison_bounds_for`)
+    "VICTORY_SHADER_POISON_BOUNDS",
+    // (`crates/victory-shader/src/emit/mod.rs`, `zero_sign_for`)
+    "VICTORY_SHADER_ZERO_SIGN",
+    // (`crates/victory-shader/src/emit/own_index_waterfall.rs`, `on_for`)
+    "VICTORY_SHADER_OWN_INDEX_WATERFALL",
 ];
 
 /// Whether `value` is on for an [`OFF_UNLESS_ON_LEVERS`] lever: `1` or `on`, trimmed.
@@ -2125,6 +2254,10 @@ fn lever_on(value: &std::ffi::OsStr) -> bool {
 const ONE_ONLY_LEVERS: &[&str] = &[
     // W12-199: `victory_shader::emit::mesh_alike`
     "VICTORY_SHADER_MESH_ALIKE",
+    // RT M2: `victory_shader::emit::set_rt_m2` proves V2 on `1` only
+    "VICTORY_SHADER_RT_M2_PROVE_V2",
+    // RT first hit: `victory_shader::emit::set_rt_first_hit` proves first hits on `1` only
+    "VICTORY_SHADER_RT_FIRST_HIT",
 ];
 
 /// The [`CALLER_LEVERS`] a build reads as one of a few named modes, every other value off
@@ -2266,13 +2399,23 @@ fn agx_vec_ballot_mode(value: &std::ffi::OsStr) -> Option<&'static str> {
     }
 }
 
+/// The [`CALLER_LEVERS`] with custom warm-stamp normalization returning an owned stamp
+/// (e.g. off spellings -> `None`, built-in aliases -> canonical token, custom values -> escaped).
+const CUSTOM_STAMP_LEVERS: &[(&str, fn(&std::ffi::OsStr) -> Option<String>)] = &[
+    // E3: `victory-gpu` `msc_bounds::List::parse`
+    ("VICTORY_MSC_BOUNDS_SHADERS", msc_bounds_stamp),
+];
+
 /// What `value` of lever `name` puts in the warm stamp: `None` when it names the
 /// caches of the lever unset (an off value of an [`OFF_UNLESS_ON_LEVERS`],
-/// [`ONE_ONLY_LEVERS`] or [`MODE_LEVERS`] lever), `1` for an on value of one of the first
-/// two, the mode for one of the last, else the value as set (escaped).
+/// [`ONE_ONLY_LEVERS`], [`MODE_LEVERS`] or [`CUSTOM_STAMP_LEVERS`] lever), `1` for an on
+/// value of one of the first two, the mode for one of the last, else the value as set (escaped).
 fn stamp(name: &str, value: &std::ffi::OsStr) -> Option<String> {
     if let Some((_, mode)) = MODE_LEVERS.iter().find(|(lever, _)| *lever == name) {
         return mode(value).map(str::to_owned);
+    }
+    if let Some((_, custom)) = CUSTOM_STAMP_LEVERS.iter().find(|(lever, _)| *lever == name) {
+        return custom(value);
     }
     if ONE_ONLY_LEVERS.contains(&name) {
         return (value == "1").then(|| "1".to_owned());
@@ -2281,6 +2424,19 @@ fn stamp(name: &str, value: &std::ffi::OsStr) -> Option<String> {
         return Some(value.as_encoded_bytes().escape_ascii().to_string());
     }
     lever_on(value).then(|| "1".to_owned())
+}
+
+/// `VICTORY_MSC_BOUNDS_SHADERS` as the build reads it (`victory-gpu` `msc_bounds::List::parse`,
+/// trimmed, any case): its off values build what unset does, so they stamp as unset; the
+/// built-in list's spellings stamp as `1`; `all` as `all`; a file or a hash list as set.
+fn msc_bounds_stamp(value: &std::ffi::OsStr) -> Option<String> {
+    let Some(text) = value.to_str() else { return None };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "none" => None,
+        "1" | "on" | "default" => Some("1".to_owned()),
+        "all" => Some("all".to_owned()),
+        _ => Some(value.as_encoded_bytes().escape_ascii().to_string()),
+    }
 }
 
 /// The [`CALLER_LEVERS`] a build reads only while an [`OFF_UNLESS_ON_LEVERS`] switch is on
@@ -2908,6 +3064,18 @@ mod tests {
                 "{case:?}"
             );
             assert_eq!(begin(&readiness(case, &lean)), Begin::WarmThenPlay, "{case:?}");
+        }
+    }
+
+    /// `VICTORY_AB` and `VICTORY_AB_SHADER_HASHES` are extra variables, not caller levers: the
+    /// sweep drops `VICTORY_AB` from the caller's environment, and the list alone does nothing.
+    /// As extras both reach Warm and Play alike and name the cache directory, so a Warm fills
+    /// the side translations a Play under the same pair reads.
+    #[test]
+    fn ab_and_its_shader_hashes_travel_as_extra_variables() {
+        for (name, value) in [("VICTORY_AB", "VICTORY_SHADER_REMAT_V3::remat"), ("VICTORY_AB_SHADER_HASHES", "top:20")] {
+            assert!(!CALLER_LEVERS.contains(&name), "{name}");
+            assert_eq!(extra_env_issue(name, value), None, "{name}");
         }
     }
 

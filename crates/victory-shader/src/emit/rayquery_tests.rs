@@ -272,7 +272,7 @@ fn the_title_form_is_lifted_and_answers_from_a_ray_query() {
     let l = &b.lowered;
     assert_eq!(l.rt.lifted, 1, "{:?}", l.rt);
     assert!(l.rt.refused.is_empty(), "{:?}", l.rt);
-    let calls: std::collections::HashMap<_, _> = query_calls(l).into_iter().collect();
+    let calls: crate::fxhash::FxHashMap<_, _> = query_calls(l).into_iter().collect();
     // One query for the program, one trace and one step for the node test,
     // a commit; the candidate's instance, geometry and primitive (the last
     // two for the global load, the only one), distance, facing and weights.
@@ -674,7 +674,7 @@ fn census_counts_shared() {
 fn a_wave_coherent_program_elects_an_instance_for_the_wave() {
     let b = build(Form::SharedWave, true);
     let l = &b.lowered;
-    let calls: std::collections::HashMap<_, _> = query_calls(l).into_iter().collect();
+    let calls: crate::fxhash::FxHashMap<_, _> = query_calls(l).into_iter().collect();
     // One query; per node test a trace, a step, a commit and the election
     // (the instance index's minimum, the root's address high and low).
     assert_eq!(calls["dx.op.allocateRayQuery"], 1);
@@ -735,6 +735,7 @@ const OPAQUE_PATH: SiteFlags = SiteFlags {
     mask: 0xa0,
     first_hit: true,
     opaque_path: true,
+    mask_value: None,
 };
 
 #[test]
@@ -774,6 +775,47 @@ fn the_opaque_path_traces_with_the_site_s_flags_and_shows_the_committed_hit() {
     }
 }
 
+/// `VICTORY_SHADER_RT_M2_PROVE_V2`'s run-time mask: the trace's mask is the
+/// value's low byte, the site's flags as they are; a value the lowering has
+/// no register of traces M1's query.
+#[test]
+fn a_run_time_mask_traces_the_values_low_byte() {
+    use super::bitcode::const_eval_tests::constant_bits_given;
+    for form in [Form::SharedWave, Form::Mixed] {
+        // A value made before the traversal: the first scalar input.
+        let p = build_with(form, RtMode::On, Lanes::One, Some(Some(OPAQUE_PATH))).expect("lowers").p;
+        let &(_, value) = p.inputs.iter().find(|i| matches!(i.0, ir::Reg::S(_))).expect("a scalar input");
+        let flags = SiteFlags {
+            mask: 0xff,
+            mask_value: Some(value),
+            ..OPAQUE_PATH
+        };
+        let b = build_with(form, RtMode::On, Lanes::One, Some(Some(flags))).expect("lowers");
+        let l = &b.lowered;
+        let traced = 0x10 | ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        assert_eq!(op_codes_arg(l, "dx.op.rayQuery_TraceRayInline", FLAGS), vec![traced; l.rt.lifted as usize]);
+        for (_, args) in l.module.calls("dx.op.rayQuery_TraceRayInline") {
+            for given in [0x1234_56a5u64, 0xffff_ff00, 0x7f] {
+                let mask = constant_bits_given(&l.module, args[MASK], &|_, _| given) as u32;
+                assert_eq!(mask, given as u32 & 0xff, "{given:#x}");
+            }
+        }
+        // Without a register of the value: M1's query, every instance.
+        let flags = SiteFlags {
+            mask_value: Some(ir::Value(u32::MAX - 1)),
+            ..flags
+        };
+        let b = build_with(form, RtMode::On, Lanes::One, Some(Some(flags))).expect("lowers");
+        let l = &b.lowered;
+        assert_eq!(op_codes_arg(l, "dx.op.rayQuery_TraceRayInline", MASK), vec![0xff; l.rt.lifted as usize]);
+        let m1 = op_codes_arg(l, "dx.op.rayQuery_TraceRayInline", FLAGS)
+            .into_iter()
+            .chain(op_codes_arg(l, "dx.op.allocateRayQuery", 1))
+            .fold(0, |all, f| all | f);
+        assert_eq!(m1 & crate::rays::flags::ray::FORCE_NON_OPAQUE, crate::rays::flags::ray::FORCE_NON_OPAQUE);
+    }
+}
+
 #[test]
 fn the_committed_hit_s_indices_are_read_only_past_its_triangle_hit_test() {
     use super::bitcode::Term;
@@ -789,7 +831,7 @@ fn the_committed_hit_s_indices_are_read_only_past_its_triangle_hit_test() {
             .into_iter()
             .map(|(blk, args)| (blk, constant_bits(m, args[0]) as u32))
             .collect();
-        let status: std::collections::HashSet<usize> = codes.iter().filter(|c| c.1 == op::COMMITTED_STATUS).map(|c| c.0).collect();
+        let status: crate::fxhash::FxHashSet<usize> = codes.iter().filter(|c| c.1 == op::COMMITTED_STATUS).map(|c| c.0).collect();
         assert!(!status.is_empty());
         let terms = m.terms();
         // A query that committed nothing has no committed instance: each
@@ -1111,7 +1153,7 @@ fn direct_msl_refuses_ray_flags_it_does_not_print() {
         Form::Mixed,
         RtMode::On,
         Lanes::One,
-        Some(Some(SiteFlags { ray_flags: 0x100 | 0x200, mask: 0xff, first_hit: false, opaque_path: true })),
+        Some(Some(SiteFlags { ray_flags: 0x100 | 0x200, mask: 0xff, first_hit: false, opaque_path: true, mask_value: None })),
     )
     .expect("lowers");
     let k = crate::msl::with_options(crate::msl::Options { rays: true, ..Default::default() }, || {

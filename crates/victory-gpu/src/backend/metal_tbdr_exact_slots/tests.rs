@@ -114,8 +114,10 @@ fn mode_parse_and_telemetry_format() {
         shadow_readback_checked: 128,
         shadow_readback_skipped: 3,
         unknown_why: [0; WHY_COUNT],
+        cbv_taint: [0, 0, 0, 5, 0, 0, 0, 2, 0, 0],
     };
     let line = snap.format_line(Mode::Shadow);
+    assert!(line.ends_with(" cbv_taint=persistent_alias_unbounded:5,flight_range:2"), "{line}");
     assert!(line.contains("mode=shadow"), "{line}");
     assert!(line.contains("tbdr_exact_merges=42"), "{line}");
     assert!(line.contains("tbdr_exact_mb_saved=1024.00"), "{line}");

@@ -129,18 +129,30 @@ pub(crate) struct PrepCell {
     wrappers: AtomicU64,
     retires: AtomicU64,
     table: AtomicU64,
-    /// Table stride (low 32 bits), and bit 32 when `sampled` is set.
+    /// Table stride (low 32 bits), bit 32 when `sampled` is set, and bits 33..34 for clamp flags.
     stride: AtomicU64,
     sampled: AtomicU64,
 }
 
 const SAMPLED: u64 = 1 << 32;
+const CLAMPS_SHIFT: u32 = 33;
+const CLAMPS_MASK: u64 = 0x3;
 
 fn packed([i, generation]: [u32; 2]) -> u64 {
     u64::from(i) | (u64::from(generation) << 32)
 }
 
 impl PrepCell {
+    /// Whether no answer has ever been written to this cell.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seq.load(Ordering::Relaxed) == 0
+    }
+
+    /// Best-effort check whether this cell currently stores `key` (for open-addressing probe).
+    pub(crate) fn has_key(&self, key: [u32; 2]) -> bool {
+        self.seq.load(Ordering::Relaxed) != 0 && self.key.load(Ordering::Relaxed) == packed(key)
+    }
+
     /// Whether the cell already holds `key`'s answer, resolved with no
     /// section retired since `retires`: a sibling list prepared it.
     pub(crate) fn holds(&self, key: [u32; 2], retires: u64) -> bool {
@@ -153,6 +165,12 @@ impl PrepCell {
 
     /// Writes `answer`; false (nothing written) while another thread writes.
     pub(crate) fn write(&self, answer: &Prepared) -> bool {
+        self.write_with_clamps(answer, 0)
+    }
+
+    /// Writes `answer` with 2-bit clamp flags (`bit 0 = past`, `bit 1 = cut`);
+    /// false (nothing written) while another thread writes.
+    pub(crate) fn write_with_clamps(&self, answer: &Prepared, clamps: u8) -> bool {
         let seq = self.seq.load(Ordering::Relaxed);
         if seq & 1 == 1 || self.seq.compare_exchange(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return false;
@@ -168,7 +186,10 @@ impl PrepCell {
         self.wrappers.store(answer.pool_memory.wrappers, Ordering::Relaxed);
         self.retires.store(answer.retires, Ordering::Relaxed);
         self.table.store(answer.table.0, Ordering::Relaxed);
-        self.stride.store(u64::from(answer.table.1) | if answer.sampled.is_some() { SAMPLED } else { 0 }, Ordering::Relaxed);
+        let stride_word = u64::from(answer.table.1)
+            | if answer.sampled.is_some() { SAMPLED } else { 0 }
+            | ((u64::from(clamps) & CLAMPS_MASK) << CLAMPS_SHIFT);
+        self.stride.store(stride_word, Ordering::Relaxed);
         self.sampled.store(answer.sampled.unwrap_or(0), Ordering::Relaxed);
         self.seq.store(seq + 2, Ordering::Release);
         true
@@ -176,6 +197,11 @@ impl PrepCell {
 
     /// The answer for `key`, read whole.
     pub(crate) fn read(&self, key: [u32; 2]) -> Result<Prepared, Miss> {
+        self.read_with_clamps(key).map(|(answer, _)| answer)
+    }
+
+    /// The answer for `key` and its 2-bit clamp flags, read whole.
+    pub(crate) fn read_with_clamps(&self, key: [u32; 2]) -> Result<(Prepared, u8), Miss> {
         let seq = self.seq.load(Ordering::Acquire);
         if seq == 0 || seq & 1 == 1 { return Err(Miss::Empty); }
         if self.key.load(Ordering::Relaxed) != packed(key) { return Err(Miss::Key); }
@@ -194,9 +220,10 @@ impl PrepCell {
             table: (self.table.load(Ordering::Relaxed), stride as u32),
             sampled: (stride & SAMPLED != 0).then(|| self.sampled.load(Ordering::Relaxed)),
         };
+        let clamps = ((stride >> CLAMPS_SHIFT) & CLAMPS_MASK) as u8;
         fence(Ordering::Acquire);
         if self.seq.load(Ordering::Relaxed) != seq { return Err(Miss::Empty); }
-        Ok(answer)
+        Ok((answer, clamps))
     }
 }
 

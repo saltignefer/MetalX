@@ -131,6 +131,12 @@ impl FastAs {
 pub(crate) trait GuestMemory {
     fn read(&self, va: u64, len: usize) -> Option<Vec<u8>>;
 
+    /// The bytes the run's recorded window at `va` holds (`None`: none
+    /// known): a decoded geometry's plan never asks Metal for more.
+    fn window_room(&self, _va: u64) -> Option<u64> {
+        None
+    }
+
     /// Reads 4 little-endian bytes at `va` without heap allocation when
     /// overridden (canary checks in [`RtState::sweep`]).
     fn read_u32(&self, va: u64) -> Option<u32> {
@@ -256,6 +262,76 @@ pub(crate) struct RunReport {
     /// Compacting copies whose instance nodes did not all fit the room the
     /// compacted size gave: the nodes past it are not written.
     pub truncated_copies: u32,
+    /// `VICTORY_RT_XBOX_DECODE`: geometries whose plan named more vertices
+    /// than the recorded window holds ([`GuestMemory::window_room`]): built
+    /// empty, so a refit of them becomes a build (the shape changed).
+    pub past_window: u32,
+    /// Bottom-level updates `VICTORY_RT_REFIT_AS_REBUILD` built afresh.
+    pub refit_rebuilds: u32,
+    /// Builds and refits by level, and what the refits started from.
+    pub as_ops: AsOps,
+}
+
+/// One run's builds and refits by level and what its bottom-level updates
+/// came to: the frame profile's `rt_blas_*`, `rt_tlas_*`, `rt_upd_built_*`
+/// and `rt_refit_*` fields (`metal_rt_bridge` adds them to the plan's
+/// frame). Builds, refits, reasons and chains count what the run gave the
+/// encoder; `refit_src_*`, `refit_blown` and `refit_ratio_max` count at
+/// the plan against the registry before the run, so an update the run
+/// defers, or one whose source the same run builds first, is in them too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AsOps {
+    pub blas_builds: u64,
+    /// The triangles of those builds (an emptied geometry has none).
+    pub blas_build_tris: u64,
+    /// Of those, builds the title made without `ALLOW_UPDATE` (static
+    /// geometry, streamed in) and their triangles.
+    pub blas_static_builds: u64,
+    pub blas_static_build_tris: u64,
+    pub blas_refits: u64,
+    pub blas_refit_tris: u64,
+    pub tlas_builds: u64,
+    pub tlas_refits: u64,
+    /// The instances of the refit top levels.
+    pub tlas_refit_inst: u64,
+    /// Bottom-level updates (`PERFORM_UPDATE`) given as builds, by why
+    /// ([`UpdBuilt`]).
+    pub upd_built_nosrc: u64,
+    pub upd_built_norefit: u64,
+    pub upd_built_shape: u64,
+    pub upd_built_policy: u64,
+    /// Bottom-level updates with a source to refit (whether or not
+    /// `VICTORY_RT_REFIT_AS_REBUILD` builds them) whose last full build was
+    /// flat or kept poisoned vertices (RT probe), or was planned before the
+    /// first 3D frame ([`rt::BuildNote`]).
+    pub refit_src_flat: u64,
+    pub refit_src_poison: u64,
+    pub refit_src_pre3d: u64,
+    /// RT probe: of those, the ones with a geometry's box past
+    /// [`crate::rt_xbox_decode::REFIT_BLOWUP_FACTOR`] times its build's, and
+    /// the largest diagonal ratio (×100).
+    pub refit_blown: u64,
+    pub refit_ratio_max: u64,
+    /// The longest chain of refits since a full build a refit of the run
+    /// made, and the refits whose chain is 64 or more.
+    pub refit_chain_max: u64,
+    pub refit_chain_ge64: u64,
+}
+
+/// A refit's chain this long or longer counts `rt_refit_chain_ge64`.
+pub(crate) const LONG_CHAIN: u32 = 64;
+
+/// Why a bottom-level update was given as a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdBuilt {
+    /// No built bottom level at its source.
+    NoSource,
+    /// The source was made without `Refit`.
+    NoRefit,
+    /// Another shape: geometries, usage, or one emptied or back.
+    Shape,
+    /// `VICTORY_RT_REFIT_AS_REBUILD`.
+    Policy,
 }
 
 /// What the AS encoders were given, lifetime totals (the RT stats line):
@@ -438,6 +514,10 @@ pub(crate) struct RtState {
     extra_vertex_formats: bool,
     /// `VICTORY_RT_XBOX_DECODE` ([`crate::rt_xbox_decode`]) as made.
     xbox_decode: bool,
+    /// `VICTORY_RT_GUARD_BAD_VF6` ([`crate::rt_xbox_decode::guard_enabled`]) as made.
+    guard_bad_vf6: bool,
+    /// `VICTORY_RT_REFIT_AS_REBUILD`: which bottom-level updates are builds.
+    refit_as_rebuild: crate::rt_xbox_decode::RefitAsRebuild,
     /// #5981 `VICTORY_METAL_ASYNC_AS_ENCODE`: the pass whose daemon answer
     /// is not read yet ([`Self::settle_async`]).
     as_pending: Option<AsPending>,
@@ -446,6 +526,12 @@ pub(crate) struct RtState {
     /// [`metal_as_async::standin_scratch`]: a top level's refit takes
     /// build-sized scratch (the daemon's stand-in is a full build).
     standin_scratch: bool,
+    /// `VICTORY_RT_GPU_PROBE` ([`crate::rt_gpu_probe::on`]) as made.
+    probe: bool,
+    /// The frame the next run plans for, and whether a 3D frame came
+    /// before it ([`Self::set_plan`]): a build's [`rt::BuildNote`].
+    plan_frame: u64,
+    in_3d: bool,
 }
 
 /// A pass taken with a ticket: what its run registered past the prefix it
@@ -604,6 +690,8 @@ enum Planned {
         /// `VICTORY_RT_XBOX_DECODE`: what the plan decoded, by geometry
         /// index, for [`RtState::run_bottom`] to stage.
         staged: Vec<(usize, crate::rt_xbox_decode::Decoded)>,
+        /// What the plan saw of the build for its [`rt::BuildNote`].
+        seen: Seen,
     },
     Top {
         target: Target,
@@ -613,6 +701,17 @@ enum Planned {
     /// committed GPU work before the read gave up. Deferred.
     Unsettled,
     Copy,
+}
+
+/// What a bottom level's plan saw for [`RtState::run_bottom`]: why an
+/// update is not a refit, and under the RT probe the used-vertex boxes,
+/// whether a poisoned geometry is kept and a refit's growth.
+#[derive(Default)]
+struct Seen {
+    why: Option<UpdBuilt>,
+    boxes: Vec<(usize, crate::rt_xbox_decode::Aabb)>,
+    poison: bool,
+    ratio: u32,
 }
 
 /// The item a run makes for an address: its kind, and the shape (bottom)
@@ -847,10 +946,22 @@ impl RtState {
             built_bottoms: HashSet::new(),
             extra_vertex_formats: rt::extra_vertex_formats(),
             xbox_decode: crate::rt_xbox_decode::enabled(),
+            guard_bad_vf6: crate::rt_xbox_decode::guard_enabled(),
+            refit_as_rebuild: crate::rt_xbox_decode::refit_as_rebuild(),
             as_pending: None,
             as_late: AsLate::default(),
             standin_scratch: metal_as_async::standin_scratch(),
+            probe: crate::rt_gpu_probe::on(),
+            plan_frame: 0,
+            in_3d: false,
         }
+    }
+
+    /// The frame the next run plans for, and whether a 3D frame came before.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_plan(&mut self, frame: u64, in_3d: bool) {
+        self.plan_frame = frame;
+        self.in_3d = in_3d;
     }
 
     /// `slots` scratch rings of the bytes [`Self::new`] gave one; one as
@@ -896,6 +1007,27 @@ impl RtState {
     #[cfg(test)]
     fn with_xbox_decode(mut self, xbox_decode: bool) -> Self {
         self.xbox_decode = xbox_decode;
+        self
+    }
+
+    /// `VICTORY_RT_GUARD_BAD_VF6`; the environment's as made.
+    #[cfg(test)]
+    fn with_guard_bad_vf6(mut self, guard: bool) -> Self {
+        self.guard_bad_vf6 = guard;
+        self
+    }
+
+    /// `VICTORY_RT_REFIT_AS_REBUILD`; the environment's as made.
+    #[cfg(test)]
+    fn with_refit_as_rebuild(mut self, mode: crate::rt_xbox_decode::RefitAsRebuild) -> Self {
+        self.refit_as_rebuild = mode;
+        self
+    }
+
+    /// `VICTORY_RT_GPU_PROBE`; the environment's as made.
+    #[cfg(test)]
+    fn with_probe(mut self, probe: bool) -> Self {
+        self.probe = probe;
         self
     }
 
@@ -1020,6 +1152,7 @@ impl RtState {
                         shape,
                         refit_from,
                         staged,
+                        seen,
                     },
                 ) => {
                     self.run_bottom(
@@ -1028,7 +1161,7 @@ impl RtState {
                         &target,
                         (geometries, staged),
                         (usage, shape),
-                        refit_from,
+                        (refit_from, seen),
                         &made,
                         &mut phases,
                         (&mut uploads, &mut writes),
@@ -1335,11 +1468,14 @@ impl RtState {
             commands
                 .iter()
                 .filter_map(|c| match c {
-                    Command::Build(Build { inputs: rt::Inputs::Geometry(g), .. }) => Some(g),
+                    Command::Build(build @ Build { inputs: rt::Inputs::Geometry(g), .. }) => Some((g, build.is_update())),
                     _ => None,
                 })
-                .flatten()
-                .map(|g| GeometryDesc::classify_xbox(g, self.extra_vertex_formats, self.typeless_index, true))
+                .flat_map(|(g, update)| g.iter().map(move |g| (g, update)))
+                .map(|(g, update)| {
+                    let (d, skip) = GeometryDesc::classify_xbox(g, self.extra_vertex_formats, self.typeless_index, true);
+                    (crate::rt_xbox_decode::for_build(d, g, update), skip)
+                })
                 .filter(|(d, skip)| skip.is_none() && d.xbox.on && d.triangle_count != 0)
                 .map(|(d, _)| d)
                 .collect()
@@ -1380,6 +1516,8 @@ impl RtState {
                         .iter()
                         .map(|g| {
                             let (desc, skip) = GeometryDesc::classify_xbox(g, self.extra_vertex_formats, self.typeless_index, self.xbox_decode);
+                            // An update reads format 53 from `IB` as given (`ReloadTriangles`).
+                            let desc = crate::rt_xbox_decode::for_build(desc, g, build.is_update());
                             match skip {
                                 Some(skip) => {
                                     report.skipped_geometries += 1;
@@ -1423,7 +1561,23 @@ impl RtState {
                             match result {
                                 None => {}
                                 Some(Ok(d)) => {
-                                    crate::rt_xbox_decode::note_decoded(&geometries[i], &d);
+                                    crate::rt_xbox_decode::note_decoded(&geometries[i], &d, &|va, len| memory.read(va, len));
+                                    // Formula A: Metal's vertex window (or
+                                    // the staged vertices) holds `max_idx + 1`.
+                                    if let Some(used) = d.used {
+                                        geometries[i].vertex_count = used;
+                                    }
+                                    // The title's vertices past the recorded window: Metal
+                                    // would not be given them (the indices moved since).
+                                    let g = &geometries[i];
+                                    if d.vertices.is_none()
+                                        && memory.window_room(g.vertex_va).is_some_and(|room| g.vertex_bytes().is_none_or(|b| b > room))
+                                    {
+                                        report.past_window += 1;
+                                        geometries[i] = geometries[i].emptied();
+                                        emptied = true;
+                                        continue;
+                                    }
                                     if d.vertices.is_some() || d.indices.is_some() {
                                         staged.push((i, d));
                                     }
@@ -1436,9 +1590,12 @@ impl RtState {
                             }
                         }
                     }
-                    if crate::rt_gpu_probe::on() {
-                        Self::probe_suspects(build.dest, geometry, &geometries, emptied, memory);
-                    }
+                    let probe = self.probe;
+                    let (boxes, poison) = if probe || self.guard_bad_vf6 {
+                        Self::scan_vf6(build.dest, geometry, &mut geometries, &mut staged, emptied, self.guard_bad_vf6, probe, memory)
+                    } else {
+                        (Vec::new(), false)
+                    };
                     let usage = self.bottom_usage(build, !planned_bottoms.insert(build.dest));
                     let shape = shape_of(&geometries, usage);
                     let source = if build.source == 0 {
@@ -1446,12 +1603,42 @@ impl RtState {
                     } else {
                         build.source
                     };
-                    let refit_from = (build.is_update()
-                        && self
-                            .registry
-                            .bottom(source)
-                            .is_some_and(|e| e.refit && e.shape == shape))
-                    .then_some(source);
+                    let mut seen = Seen { boxes, poison, ..Seen::default() };
+                    let found = build.is_update().then(|| self.registry.bottom(source));
+                    seen.why = match found {
+                        Some(None) => Some(UpdBuilt::NoSource),
+                        Some(Some(e)) if !e.refit => Some(UpdBuilt::NoRefit),
+                        Some(Some(e)) if e.shape != shape => Some(UpdBuilt::Shape),
+                        _ => None,
+                    };
+                    let refit_src = found.flatten().filter(|e| e.refit && e.shape == shape);
+                    let refit_from = refit_src.map(|_| source);
+                    // What the update starts from, and under the probe its
+                    // boxes against its last full build's, whether or not
+                    // the lever builds it afresh. A lever build starts a new
+                    // note, so past the first update that arm compares with
+                    // the previous update, not with the title's build.
+                    if let Some(e) = refit_src {
+                        let ops = &mut report.as_ops;
+                        ops.refit_src_pre3d += u64::from(e.note.pre3d);
+                        if probe {
+                            ops.refit_src_flat += u64::from(e.note.flat);
+                            ops.refit_src_poison += u64::from(e.note.poison);
+                            let growth = crate::rt_xbox_decode::refit_growth(build.dest, source, &e.note.boxes, &seen.boxes);
+                            ops.refit_blown += u64::from(growth.blown);
+                            ops.refit_ratio_max = ops.refit_ratio_max.max(u64::from(growth.ratio));
+                            seen.ratio = growth.ratio;
+                        }
+                    }
+                    let refit_from = refit_from.filter(|_| {
+                        let rebuild = self.refit_as_rebuild.rebuilds(geometry);
+                        if rebuild {
+                            report.refit_rebuilds += 1;
+                            crate::rt_xbox_decode::note_refit_rebuild();
+                            seen.why = Some(UpdBuilt::Policy);
+                        }
+                        !rebuild
+                    });
                     let target = match prior {
                         Some((Kind::Bottom, fit, item)) if fit == shape => Target::Item(item),
                         // Something else of this run is there by then.
@@ -1474,6 +1661,7 @@ impl RtState {
                         shape,
                         refit_from,
                         staged,
+                        seen,
                     });
                 }
                 rt::Inputs::Instances { .. } => {
@@ -1710,26 +1898,65 @@ impl RtState {
         (self.registry.refs(found.0) == 1).then_some(found)
     }
 
-    /// `VICTORY_RT_GPU_PROBE`: what the bottom level at `dest` holds that
-    /// could poison a trace ([`crate::rt_gpu_probe::mark`]): a geometry the
-    /// decoder refused (`emptied`), or a Float3 geometry Metal reads from the
-    /// title with a NaN, infinite or huge vertex (read now, on the CPU,
-    /// within [`crate::rt_xbox_decode::DIAG_READ`]; logged as `poison`).
-    fn probe_suspects(dest: u64, raw: &[rt::Geometry], geometries: &[GeometryDesc], emptied: bool, memory: &dyn GuestMemory) {
+    /// `VICTORY_RT_GPU_PROBE` or `VICTORY_RT_GUARD_BAD_VF6` (`guard`): the
+    /// used vertices of each Float3 geometry Metal reads from the title
+    /// (read now, on the CPU, [`crate::rt_xbox_decode::poison_scan`]; format
+    /// 53's indices from `staged`). A NaN, infinite or huge one is logged
+    /// (`poison`) and counts the build once (`rt_blas_bad_refs`); `guard`
+    /// builds that geometry empty (its staging dropped), until a build that
+    /// finds it clean. The probe marks what the bottom level at `dest` holds
+    /// that could poison a trace ([`crate::rt_gpu_probe::mark`]): a geometry
+    /// the decoder refused or the guard emptied (`emptied`), a poisoned one.
+    /// Returns the used-vertex boxes and whether a poisoned geometry is kept
+    /// (not built empty).
+    #[allow(clippy::too_many_arguments)]
+    fn scan_vf6(
+        dest: u64,
+        raw: &[rt::Geometry],
+        geometries: &mut [GeometryDesc],
+        staged: &mut Vec<(usize, crate::rt_xbox_decode::Decoded)>,
+        emptied: bool,
+        guard: bool,
+        probe: bool,
+        memory: &dyn GuestMemory,
+    ) -> (Vec<(usize, crate::rt_xbox_decode::Aabb)>, bool) {
         let mut flags = if emptied { crate::rt_gpu_probe::EMPTIED } else { 0 };
-        for (g, desc) in raw.iter().zip(geometries) {
+        let mut bad = false;
+        let mut kept = false;
+        let mut boxes = Vec::new();
+        for (i, (g, desc)) in raw.iter().zip(geometries.iter_mut()).enumerate() {
             let rt::Shape::Triangles(t) = &g.shape else { continue };
             if t.vertex_format != rt::dxgi::R32G32B32_FLOAT {
                 continue;
             }
-            let Some(scan) = crate::rt_xbox_decode::poison_scan(desc, &|va, len| memory.read(va, len)) else { continue };
-            if scan.poisoned() {
-                flags |= crate::rt_gpu_probe::POISON;
-                let class = format!("vf{}/s{:#x}/if{}", t.vertex_format, t.vertex_stride as u32, t.index_format);
-                crate::rt_xbox_decode::note_poison(dest, &class, &scan);
+            let indices = staged.iter().find(|(k, _)| *k == i).and_then(|(_, d)| d.indices.as_deref());
+            let Some(scan) = crate::rt_xbox_decode::poison_scan(desc, &|va, len| memory.read(va, len), indices) else { continue };
+            if let Some(bounds) = scan.bounds {
+                boxes.push((i, bounds));
+            }
+            if !scan.poisoned() {
+                continue;
+            }
+            bad = true;
+            flags |= crate::rt_gpu_probe::POISON;
+            let class = format!("vf{}/s{:#x}/if{}", t.vertex_format, t.vertex_stride as u32, t.index_format);
+            crate::rt_xbox_decode::note_poison(dest, &class, &scan);
+            if guard {
+                *desc = desc.emptied();
+                staged.retain(|(k, _)| *k != i);
+                crate::rt_xbox_decode::note_guarded();
+                flags |= crate::rt_gpu_probe::EMPTIED;
+            } else {
+                kept = true;
             }
         }
-        crate::rt_gpu_probe::mark(dest, flags);
+        if bad {
+            crate::rt_xbox_decode::note_bad_ref();
+        }
+        if probe {
+            crate::rt_gpu_probe::mark(dest, flags);
+        }
+        (boxes, kept)
     }
 
     /// [`Self::defer`] for a build staging did not hold: `request` bytes
@@ -1843,7 +2070,7 @@ impl RtState {
         target: &Target,
         (mut geometries, staged): (Vec<GeometryDesc>, Vec<(usize, crate::rt_xbox_decode::Decoded)>),
         (usage, shape): (u16, u64),
-        refit_from: Option<u64>,
+        (refit_from, seen): (Option<u64>, Seen),
         made: &Made,
         phases: &mut Vec<Phase>,
         (uploads, writes): (&mut Vec<(u64, Vec<u8>)>, &mut Vec<Write>),
@@ -1862,8 +2089,9 @@ impl RtState {
             self.registry
                 .bottom(va)
                 .filter(|e| e.refit && e.shape == shape)
-                .map(|e| e.object)
+                .map(|e| (e.object, e.note.clone()))
         });
+        let (source, source_note) = source.unzip();
         let wanted = Wanted {
             kind: Kind::Bottom,
             instances: 0,
@@ -1917,6 +2145,8 @@ impl RtState {
         }
         let phase = phases.last_mut().expect("a phase");
         phase.bottom_dsts.insert(object);
+        let tris: u64 = geometries.iter().map(|g| u64::from(g.triangle_count)).sum();
+        let note = self.bottom_note(build, source_note, seen, tris, report);
         phase.bottom.push(match source {
             Some(src) => {
                 report.refits += 1;
@@ -1946,6 +2176,7 @@ impl RtState {
             .expect("bound above");
         let rt::Inputs::Geometry(guest) = &build.inputs else { unreachable!("bottom build") };
         entry.geometry_flags = guest.iter().map(|g| g.flags as u8).collect();
+        entry.note = note;
         entry.rehydrated = build.rehydrate;
         entry.compact_room = build.inputs.compact_room(prebuild, self.compact);
         let stub = rt::Stub {
@@ -1964,6 +2195,53 @@ impl RtState {
             report,
         );
         Self::postbuild(build, entry.compact_room, writes);
+    }
+
+    /// Counts a bottom level given to the encoder (`tris` triangles): a
+    /// refit of a source whose note is `source`, or a build. Returns its
+    /// entry's [`rt::BuildNote`]: the source's, one refit longer, or a new
+    /// chain from this build.
+    fn bottom_note(&self, build: &Build, source: Option<rt::BuildNote>, seen: Seen, tris: u64, report: &mut RunReport) -> rt::BuildNote {
+        let ops = &mut report.as_ops;
+        if let Some(mut note) = source {
+            ops.blas_refits += 1;
+            ops.blas_refit_tris += tris;
+            note.refits = note.refits.saturating_add(1);
+            if self.probe {
+                note.ratio = seen.ratio;
+            }
+            ops.refit_chain_max = ops.refit_chain_max.max(u64::from(note.refits));
+            ops.refit_chain_ge64 += u64::from(note.refits >= LONG_CHAIN);
+            return note;
+        }
+        ops.blas_builds += 1;
+        ops.blas_build_tris += tris;
+        if build.flags & rt::build_flags::ALLOW_UPDATE == 0 {
+            ops.blas_static_builds += 1;
+            ops.blas_static_build_tris += tris;
+        }
+        if build.is_update() {
+            // A source the plan found and the run did not is gone.
+            match seen.why.unwrap_or(UpdBuilt::NoSource) {
+                UpdBuilt::NoSource => ops.upd_built_nosrc += 1,
+                UpdBuilt::NoRefit => ops.upd_built_norefit += 1,
+                UpdBuilt::Shape => ops.upd_built_shape += 1,
+                UpdBuilt::Policy => ops.upd_built_policy += 1,
+            }
+        }
+        rt::BuildNote {
+            refits: 0,
+            frame: self.plan_frame,
+            pre3d: !self.in_3d,
+            flat: self.probe && crate::rt_xbox_decode::flat(&seen.boxes),
+            poison: self.probe && seen.poison,
+            boxes: if self.probe {
+                seen.boxes.iter().map(|&(i, b)| (i, crate::rt_xbox_decode::box_bits(b))).collect()
+            } else {
+                Arc::default()
+            },
+            ratio: 0,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2077,8 +2355,11 @@ impl RtState {
         });
         if refit {
             report.refits += 1;
+            report.as_ops.tlas_refits += 1;
+            report.as_ops.tlas_refit_inst += u64::from(n);
         } else {
             report.builds += 1;
+            report.as_ops.tlas_builds += 1;
         }
 
         let entry = self
@@ -2376,7 +2657,7 @@ mod tests {
         let mut pool = HeapPool::new(256 << 20, 1 << 30);
         pool.grow(&mut Worker);
         // The decoder as its tests say, not as the environment does.
-        let mut state = RtState::new(pool, 3 << 20, 3 << 20, Compact::Min, 4).with_xbox_decode(false);
+        let mut state = RtState::new(pool, 3 << 20, 3 << 20, Compact::Min, 4).with_xbox_decode(false).with_guard_bad_vf6(false).with_probe(false);
         state.begin_frame();
         state
     }
@@ -4406,6 +4687,23 @@ mod tests {
         assert_eq!(image[0x180], 0);
     }
 
+    /// `VICTORY_RT_REFIT_AS_REBUILD`: a refittable update is a build (and
+    /// counted) under `1` and `vf6` (the fixture's geometry is Float3), a
+    /// refit as made.
+    #[test]
+    fn refit_as_rebuild_builds_the_update_afresh() {
+        use crate::rt_xbox_decode::RefitAsRebuild;
+        for (mode, want) in [(RefitAsRebuild::Off, (0, 1, 0)), (RefitAsRebuild::All, (1, 0, 1)), (RefitAsRebuild::Vf6, (1, 0, 1))] {
+            let mut state = ready().with_refit_as_rebuild(mode);
+            let mut bridge = Bridge::default();
+            let mem = Memory::default();
+            state.run(1, &[bottom(A, build_flags::ALLOW_UPDATE)], &mut bridge, &mem);
+            let update = bottom(A, build_flags::ALLOW_UPDATE | build_flags::PERFORM_UPDATE);
+            let report = state.run(2, &[update], &mut bridge, &mem);
+            assert_eq!((report.builds, report.refits, report.refit_rebuilds), want, "{mode:?}");
+        }
+    }
+
     #[test]
     fn too_many_empty_geometries_leave_a_bounded_unbuilt_stub() {
         let mut state = ready();
@@ -4985,12 +5283,13 @@ mod tests {
     }
 
     /// On: format 16 and 53 are decoded into staging (Float3 at 12, u16
-    /// triples, flipped by the stride's 0x8000), and a geometry an index of
-    /// which reaches `VertexCount` (format 53, and 57 checked in the title)
-    /// is refused and kept empty. Off: as before (format 16 skipped, 57
-    /// given to Metal unchecked).
+    /// triples, flipped by the stride's 0x8000). Formula A: an index at or
+    /// past `VertexCount` is kept (`rt_decode_past_count`), the vertices
+    /// read through `max_idx + 1` (Metal's window for 57); a geometry whose
+    /// used vertices are not readable is refused and kept empty. Off: as
+    /// before (format 16 skipped, 57 given to Metal unchecked).
     #[test]
-    fn xbox_decode_stages_decoded_geometry_and_refuses_bad_indices() {
+    fn xbox_decode_stages_decoded_geometry_and_reads_past_vertex_count() {
         let mut memory = xbox_memory();
         let typed = Triangles {
             index_format: dxgi::R16_UINT,
@@ -5003,8 +5302,10 @@ mod tests {
             ..Triangles::default()
         };
         memory.0.insert(typed.index_va, [0u16, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
-        let command = bottom_of(A, &[xbox_triangles(4), xbox_triangles(3), typed]);
-        let [_, _, _, rejected, ..] = crate::rt_xbox_decode::counters();
+        memory.0.insert(typed.vertex_va, vec![0; 4 * 12]);
+        let unreadable = Triangles { vertex_va: 0x8_4000_0000, ..typed };
+        let command = bottom_of(A, &[xbox_triangles(4), xbox_triangles(3), typed, unreadable]);
+        let [_, _, _, rejected, _, _, _, _, past, ..] = crate::rt_xbox_decode::counters();
 
         let mut state = ready().with_xbox_decode(true);
         let mut bridge = Bridge::default();
@@ -5021,16 +5322,25 @@ mod tests {
         // (0, 1, 2) and (1, 2, 3) of the table past vbase 1, flipped.
         let indices: Vec<u8> = [2u16, 1, 0, 3, 2, 1].iter().flat_map(|i| i.to_le_bytes()).collect();
         assert_eq!(upload(at_i), indices);
-        assert_eq!(geometries[1], GeometryDesc { opaque: true, ..GeometryDesc::default() }, "index 3 of 3 vertices");
-        assert_eq!(geometries[2], GeometryDesc { opaque: true, ..GeometryDesc::default() }, "57: index 3 of 3 vertices");
-        assert!(crate::rt_xbox_decode::counters()[3] >= rejected + 2);
+        // Index 3 of a VertexCount of 3: four vertices decoded, as for the first.
+        let g = &geometries[1];
+        assert_eq!((g.triangle_count, g.vertex_count), (2, 4));
+        assert_eq!(upload(g.xbox.staged_vertex.unwrap()), floats);
+        // 57: index 3 of 3, Metal's window holds 4 vertices.
+        assert_eq!((geometries[2].triangle_count, geometries[2].vertex_count), (1, 4));
+        assert_eq!(geometries[2].vertex_bytes(), Some(4 * 12));
+        assert_eq!(geometries[3], GeometryDesc { opaque: true, ..GeometryDesc::default() }, "vertex 3 not readable");
+        let after = crate::rt_xbox_decode::counters();
+        assert!(after[3] > rejected);
+        assert!(after[8] >= past + 2, "rt_decode_past_count");
 
         let mut state = ready().with_xbox_decode(false);
         let mut bridge = Bridge::default();
         let report = state.run(1, std::slice::from_ref(&command), &mut bridge, &memory);
         assert_eq!((report.builds, report.skipped_geometries, report.skips.vertex_formats), (1, 2, 2));
         let Op::BuildBlas { geometries, .. } = &bridge.encodes[0][0] else { panic!() };
-        assert_eq!(geometries.iter().map(|g| g.triangle_count).collect::<Vec<_>>(), [0, 0, 1]);
+        assert_eq!(geometries.iter().map(|g| g.triangle_count).collect::<Vec<_>>(), [0, 0, 1, 1]);
+        assert_eq!(geometries[2].vertex_count, 3, "off: VertexCount as given");
         assert!(geometries.iter().all(|g| !g.xbox.on && g.xbox.staged_vertex.is_none()));
         assert!(bridge.uploads.is_empty());
     }
@@ -5076,9 +5386,10 @@ mod tests {
 
     /// L4-AQ `skip_overlap` with the decoder on: the run settles before its
     /// first decode, and the read set covers what it reads: format 16 from
-    /// `VB − 32` through the last vertex, format 53's header and meshlet
-    /// records (as tables), its triangle entries and its u16 table to
-    /// `vbase + 127`; every read after the settle lies inside. Off, the read
+    /// `VB − 32` through vertex `max_idx`, and as tables (their contents say
+    /// how far the vertices go) format 53's header, meshlet records, triangle
+    /// entries and u16 table to `vbase + 127`; every read after the settle
+    /// lies inside. Off, the read
     /// set is the one before (a top level's table only).
     #[test]
     fn xbox_decode_read_set_covers_vb_header_and_all_of_ib() {
@@ -5100,16 +5411,15 @@ mod tests {
             }
             let set = asked[0].clone().expect("known");
             assert_eq!(asked.len(), 1, "one settle a run");
-            assert_eq!(set.tables, [Bytes { start: XIB, end: XIB + 28 }]);
             assert_eq!(
-                set.reads,
+                set.tables,
                 [
-                    table,
-                    Bytes { start: XVB - 32, end: XVB + 3 * 8 + 8 },
+                    Bytes { start: XIB, end: XIB + 28 },
                     Bytes { start: XIB + 28, end: XIB + 36 },
                     Bytes { start: XIB + 36, end: XIB + 36 + 2 * (1 + 127 + 1) },
                 ]
             );
+            assert_eq!(set.reads, [table, Bytes { start: XVB - 32, end: XVB + 3 * 8 + 8 }]);
             let after = lanes.after.borrow();
             assert!(after.iter().any(|&(va, _)| va == XVB - 32), "the decode read after the settle");
             for &(va, len) in after.iter() {
@@ -5118,6 +5428,332 @@ mod tests {
                 assert!(inside, "read {va:#x}+{len:#x} after the settle, outside {set:x?}");
             }
         }
+    }
+
+    /// `VICTORY_RT_GUARD_BAD_VF6`: a Float3 geometry whose used vertices
+    /// hold pool garbage is built empty (a shape change, so a full build)
+    /// and counted; garbage in a vertex no index names is not; the next
+    /// build that finds it clean builds it again. Off, nothing is scanned
+    /// and the geometry is built as given.
+    #[test]
+    fn guard_bad_vf6_empties_a_poisoned_geometry_until_it_is_clean() {
+        const VB: u64 = 0x8_5000_0000;
+        const IB: u64 = 0x8_6000_0000;
+        let u16s = |i: &[u16]| -> Vec<u8> { i.iter().flat_map(|i| i.to_le_bytes()).collect() };
+        let vertices = |garbage: f32| -> Vec<u8> {
+            [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, garbage, garbage, garbage].iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+        let vf6 = Triangles {
+            index_format: dxgi::R16_UINT,
+            vertex_format: dxgi::R32G32B32_FLOAT,
+            index_count: 3,
+            vertex_count: 4,
+            index_va: IB,
+            vertex_va: VB,
+            vertex_stride: 12,
+            ..Triangles::default()
+        };
+        let built = |guard: bool, memory: &Memory, frame: u64| {
+            let mut state = ready().with_guard_bad_vf6(guard);
+            let mut bridge = Bridge::default();
+            let report = state.run(frame, &[bottom_of(A, &[vf6])], &mut bridge, memory);
+            assert_eq!(report.builds, 1);
+            let Op::BuildBlas { geometries, .. } = &bridge.encodes[0][0] else { panic!() };
+            geometries[0]
+        };
+        let mut memory = Memory::default();
+        memory.0.insert(VB, vertices(-1.7e38));
+        memory.0.insert(IB, u16s(&[0, 1, 3]));
+        let [.., guarded, bad_refs] = crate::rt_xbox_decode::counters();
+        assert_eq!(built(true, &memory, 1).triangle_count, 0, "vertex 3 used and huge: emptied");
+        let [.., guarded_after, bad_refs_after] = crate::rt_xbox_decode::counters();
+        assert!(guarded_after > guarded && bad_refs_after > bad_refs);
+        assert_eq!(built(false, &memory, 1).triangle_count, 1, "off: as given");
+        // The garbage in a vertex no index names: clean.
+        memory.0.insert(IB, u16s(&[0, 1, 2]));
+        assert_eq!(built(true, &memory, 2).triangle_count, 1);
+        // Used again, now finite: clean.
+        memory.0.insert(IB, u16s(&[0, 1, 3]));
+        memory.0.insert(VB, vertices(5.0));
+        assert_eq!(built(true, &memory, 3).triangle_count, 1);
+        // In one state: emptied, then built again once clean, as a full build (the shape changed).
+        let mut state = ready().with_guard_bad_vf6(true);
+        memory.0.insert(VB, vertices(f32::NAN));
+        let mut bridge = Bridge::default();
+        state.run(1, &[bottom_of(A, &[vf6])], &mut bridge, &memory);
+        memory.0.insert(VB, vertices(5.0));
+        let mut bridge = Bridge::default();
+        state.run(2, &[bottom_of(A, &[vf6])], &mut bridge, &memory);
+        let Op::BuildBlas { geometries, .. } = &bridge.encodes[0][0] else { panic!("a full build, not a refit") };
+        assert_eq!(geometries[0].triangle_count, 1);
+    }
+
+    // ---- v3.1: decoded windows past VertexCount, past_window updates, REFIT_AS_REBUILD ----
+
+    /// A run's recorded windows as the plan asks them ([`GuestMemory::window_room`]).
+    struct Roomed<'a>(&'a Memory, HashMap<u64, u64>);
+    impl GuestMemory for Roomed<'_> {
+        fn read(&self, va: u64, len: usize) -> Option<Vec<u8>> {
+            self.0.read(va, len)
+        }
+        fn window_room(&self, va: u64) -> Option<u64> {
+            self.1.get(&va).copied()
+        }
+    }
+
+    const RVB: u64 = 0x8_5000_0000;
+    const RIB: u64 = 0x8_6000_0000;
+
+    fn v31_typed() -> Triangles {
+        Triangles {
+            index_format: dxgi::R16_UINT,
+            vertex_format: dxgi::R32G32B32_FLOAT,
+            index_count: 3,
+            vertex_count: 3,
+            index_va: RIB,
+            vertex_va: RVB,
+            vertex_stride: 12,
+            ..Triangles::default()
+        }
+    }
+
+    fn v31_u16s(i: &[u16]) -> Vec<u8> {
+        i.iter().flat_map(|i| i.to_le_bytes()).collect()
+    }
+
+    fn v31_command(flags: u32, source: u64, dest: u64) -> Command {
+        let Command::Build(mut build) = bottom_of(dest, &[v31_typed(), Triangles { index_va: XIB, ..xbox_triangles(4) }]) else { unreachable!() };
+        build.flags = flags;
+        build.source = source;
+        Command::Build(build)
+    }
+
+    /// (a): the plan empties a decoded geometry whose vertices outgrew the
+    /// recorded window; an update of it is a build; the neighbour keeps its
+    /// staging; it stays a refit while emptied and builds again once it fits.
+    #[test]
+    fn past_window_update_is_a_build() {
+        let mut memory = xbox_memory();
+        memory.0.insert(RVB, vec![0; 8 * 12]);
+        memory.0.insert(RIB, v31_u16s(&[0, 1, 3]));
+        let rooms = HashMap::from([(RVB, 48u64)]);
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let mut state = ready().with_xbox_decode(true);
+        let mut bridge = Bridge::default();
+        let mut serial = 0;
+        let mut go = |state: &mut RtState, bridge: &mut Bridge, memory: &Memory, c: Command| {
+            serial += 1;
+            let before = bridge.encodes.len();
+            let report = state.run(serial, &[c], bridge, &Roomed(memory, rooms.clone()));
+            let ops = bridge.encodes.get(before).cloned().unwrap_or_default();
+            (report, ops)
+        };
+        // 1: a build that fits (4 vertices, 48 bytes).
+        let (r, ops) = go(&mut state, &mut bridge, &memory, v31_command(allow, 0, A));
+        assert_eq!((r.builds, r.refits, r.past_window, r.made), (1, 0, 0, 1));
+        let Op::BuildBlas { geometries, .. } = &ops[0] else { panic!() };
+        assert_eq!((geometries[0].triangle_count, geometries[0].vertex_count), (1, 4));
+        // 2: an update: a refit.
+        let (r, ops) = go(&mut state, &mut bridge, &memory, v31_command(update, 0, A));
+        assert_eq!((r.builds, r.refits, r.past_window, r.made), (0, 1, 0, 0));
+        assert!(matches!(ops[0], Op::RefitBlas { .. }));
+        // 3: the indices name vertex 5 by the plan (72 bytes of a 48 byte window).
+        memory.0.insert(RIB, v31_u16s(&[0, 1, 5]));
+        let (r, ops) = go(&mut state, &mut bridge, &memory, v31_command(update, 0, A));
+        assert_eq!((r.builds, r.refits, r.past_window, r.deferred, r.failed_ops, r.made), (1, 0, 1, 0, 0, 1), "a build, not a refit");
+        let Op::BuildBlas { geometries, usage, .. } = &ops[0] else { panic!("a build") };
+        assert_eq!(geometries[0], GeometryDesc { opaque: true, ..GeometryDesc::default() });
+        assert!(geometries[1].xbox.staged_vertex.is_some() && geometries[1].xbox.staged_index.is_some(), "the neighbour keeps its staging");
+        assert_eq!(geometries[1].triangle_count, 2);
+        assert_ne!(usage & rt::usage::REFIT, 0, "refittable again");
+        // 4: still past the window: emptied again, the same (emptied) shape, a refit.
+        let (r, ops) = go(&mut state, &mut bridge, &memory, v31_command(update, 0, A));
+        assert_eq!((r.builds, r.refits, r.past_window, r.made), (0, 1, 1, 0));
+        let Op::RefitBlas { geometries, .. } = &ops[0] else { panic!("a refit") };
+        assert_eq!(geometries[0].triangle_count, 0);
+        // 5: fits again: the shape is back, a build.
+        memory.0.insert(RIB, v31_u16s(&[0, 1, 3]));
+        let (r, ops) = go(&mut state, &mut bridge, &memory, v31_command(update, 0, A));
+        assert_eq!((r.builds, r.refits, r.past_window, r.made), (1, 0, 0, 1));
+        let Op::BuildBlas { geometries, .. } = &ops[0] else { panic!("a build") };
+        assert_eq!(geometries[0].triangle_count, 1);
+        // 6: and refits from there.
+        let (r, _) = go(&mut state, &mut bridge, &memory, v31_command(update, 0, A));
+        assert_eq!((r.builds, r.refits), (0, 1));
+    }
+
+    /// (a) with source != dest: the update into B of A's structure is a
+    /// build at B; A keeps its object.
+    #[test]
+    fn past_window_update_to_another_address() {
+        let mut memory = xbox_memory();
+        memory.0.insert(RVB, vec![0; 8 * 12]);
+        memory.0.insert(RIB, v31_u16s(&[0, 1, 3]));
+        let rooms = HashMap::from([(RVB, 48u64)]);
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let mut state = ready().with_xbox_decode(true);
+        let mut bridge = Bridge::default();
+        state.run(1, &[v31_command(allow, 0, A)], &mut bridge, &Roomed(&memory, rooms.clone()));
+        let a = state.registry.bottom(A).map(|e| (e.object, e.shape)).expect("A built");
+        // A -> B, fits: a refit from A's object into B's.
+        let r = state.run(2, &[v31_command(update, A, B)], &mut bridge, &Roomed(&memory, rooms.clone()));
+        assert_eq!((r.builds, r.refits, r.made), (0, 1, 1));
+        let Op::RefitBlas { dst, src, .. } = bridge.encodes[1][0] else { panic!() };
+        let b = state.registry.bottom(B).map(|e| e.object).expect("B built");
+        assert_eq!((dst, src), (b, a.0));
+        // A -> B, past the window: a build at B (a new object: the shape changed), A as it was.
+        memory.0.insert(RIB, v31_u16s(&[0, 1, 5]));
+        let r = state.run(3, &[v31_command(update, A, B)], &mut bridge, &Roomed(&memory, rooms.clone()));
+        assert_eq!((r.builds, r.refits, r.past_window, r.deferred, r.made), (1, 0, 1, 0, 1));
+        let Op::BuildBlas { dst, ref geometries, .. } = bridge.encodes[2][0] else { panic!("a build") };
+        assert_eq!(geometries[0].triangle_count, 0);
+        let b2 = state.registry.bottom(B).map(|e| (e.object, e.shape)).expect("B built");
+        assert_eq!(dst, b2.0);
+        assert_ne!(b2.0, b, "a new object for the emptied shape");
+        assert_ne!(b2.1, a.1);
+        assert_eq!(state.registry.bottom(A).map(|e| (e.object, e.shape)), Some(a), "A untouched");
+        // B -> B next, still past: the emptied shape refits in place.
+        let r = state.run(4, &[v31_command(update, 0, B)], &mut bridge, &Roomed(&memory, rooms.clone()));
+        assert_eq!((r.builds, r.refits, r.past_window), (0, 1, 1));
+    }
+
+    /// `VICTORY_RT_REFIT_AS_REBUILD` with source != dest and in place: a
+    /// build into the destination's object, with the title's usage.
+    #[test]
+    fn refit_as_rebuild_source_and_dest() {
+        use crate::rt_xbox_decode::RefitAsRebuild;
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let with = |flags: u32, source: u64, dest: u64| {
+            let Command::Build(mut build) = bottom(dest, flags) else { unreachable!() };
+            build.source = source;
+            Command::Build(build)
+        };
+        let mem = Memory::default();
+        for mode in [RefitAsRebuild::All, RefitAsRebuild::Vf6] {
+            let mut state = ready().with_refit_as_rebuild(mode);
+            let mut bridge = Bridge::default();
+            state.run(1, &[with(allow, 0, A)], &mut bridge, &mem);
+            let a = state.registry.bottom(A).map(|e| e.object).unwrap();
+            // A -> B: a build at B.
+            let r = state.run(2, &[with(update, A, B)], &mut bridge, &mem);
+            assert_eq!((r.builds, r.refits, r.refit_rebuilds, r.made, r.deferred), (1, 0, 1, 1, 0), "{mode:?}");
+            let b = state.registry.bottom(B).map(|e| e.object).unwrap();
+            let Op::BuildBlas { dst, usage, ref geometries, .. } = bridge.encodes[1][0] else { panic!() };
+            assert_eq!(dst, b);
+            assert_ne!(b, a);
+            assert_ne!(usage & rt::usage::REFIT, 0);
+            assert_eq!(geometries[0].triangle_count, 2);
+            // B in place: a build into the same object (nothing made).
+            let r = state.run(3, &[with(update, 0, B)], &mut bridge, &mem);
+            assert_eq!((r.builds, r.refits, r.refit_rebuilds, r.made, r.deferred), (1, 0, 1, 0, 0), "{mode:?}");
+            let Op::BuildBlas { dst, .. } = bridge.encodes[2][0] else { panic!() };
+            assert_eq!(dst, b);
+            // A -> B again: into B's object.
+            let r = state.run(4, &[with(update, A, B)], &mut bridge, &mem);
+            assert_eq!((r.builds, r.refits, r.refit_rebuilds, r.made), (1, 0, 1, 0), "{mode:?}");
+        }
+        // Off: the same commands refit.
+        let mut state = ready().with_refit_as_rebuild(RefitAsRebuild::Off);
+        let mut bridge = Bridge::default();
+        state.run(1, &[with(allow, 0, A)], &mut bridge, &mem);
+        let r = state.run(2, &[with(update, A, B)], &mut bridge, &mem);
+        assert_eq!((r.builds, r.refits, r.refit_rebuilds), (0, 1, 0));
+    }
+
+    /// `VICTORY_RT_GUARD_BAD_VF6` on an update (Porty's question): poisoned
+    /// used vertices at the update empty the geometry and the update is a
+    /// build, not a refit; clean again: a build, then refits. Off: a refit
+    /// of the poisoned vertices.
+    #[test]
+    fn guard_bad_vf6_covers_an_update() {
+        let vertices = |garbage: f32| -> Vec<u8> {
+            [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, garbage, garbage, garbage].iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+        let vf6 = Triangles { vertex_count: 4, ..v31_typed() };
+        let with = |flags: u32| {
+            let Command::Build(mut build) = bottom_of(A, &[vf6]) else { unreachable!() };
+            build.flags = flags;
+            Command::Build(build)
+        };
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        for (guard, decode) in [(true, false), (true, true), (false, true)] {
+            let case = format!("guard {guard} decode {decode}");
+            let mut memory = Memory::default();
+            memory.0.insert(RVB, vertices(5.0));
+            memory.0.insert(RIB, v31_u16s(&[0, 1, 3]));
+            let mut state = ready().with_guard_bad_vf6(guard).with_xbox_decode(decode);
+            let mut bridge = Bridge::default();
+            let r = state.run(1, &[with(allow)], &mut bridge, &memory);
+            assert_eq!((r.builds, r.refits), (1, 0), "{case}");
+            let r = state.run(2, &[with(update)], &mut bridge, &memory);
+            assert_eq!((r.builds, r.refits), (0, 1), "{case}: clean, a refit");
+            memory.0.insert(RVB, vertices(f32::NAN));
+            let r = state.run(3, &[with(update)], &mut bridge, &memory);
+            if !guard {
+                assert_eq!((r.builds, r.refits), (0, 1), "{case}: off, the poisoned update is a refit");
+                continue;
+            }
+            assert_eq!((r.builds, r.refits, r.deferred, r.failed_ops), (1, 0, 0, 0), "{case}: poisoned at the update, a build");
+            let Op::BuildBlas { geometries, .. } = &bridge.encodes[2][0] else { panic!("{case}") };
+            assert_eq!(geometries[0].triangle_count, 0, "{case}");
+            memory.0.insert(RVB, vertices(5.0));
+            let r = state.run(4, &[with(update)], &mut bridge, &memory);
+            assert_eq!((r.builds, r.refits), (1, 0), "{case}: clean again, a build (the shape is back)");
+            let r = state.run(5, &[with(update)], &mut bridge, &memory);
+            assert_eq!((r.builds, r.refits), (0, 1), "{case}");
+        }
+    }
+
+    /// Format 53 at an unaligned `IB`: a build reads the stream from
+    /// `IB & !3` (`LoadTriangles`), an update from `IB` as given
+    /// (`ReloadTriangles`); the read set's tables follow it.
+    #[test]
+    fn xbox_decode_update_reads_meshlet_stream_from_unaligned_ib() {
+        use super::super::metal_rt_ordered_settle::Bytes;
+        const UIB: u64 = 0x8_1100_0002;
+        let mut memory = xbox_memory();
+        memory.0.insert(UIB, memory.read(XIB, 36 + 10).unwrap());
+        let t = Triangles { index_va: UIB, ..xbox_triangles(4) };
+        let update = rt::build_flags::PERFORM_UPDATE | rt::build_flags::ALLOW_UPDATE;
+        for (flags, from) in [(rt::build_flags::ALLOW_UPDATE, None), (update, Some(UIB))] {
+            let Command::Build(mut build) = bottom_of(A, &[t]) else { unreachable!() };
+            build.flags = flags;
+            let lanes = Reading::new(xbox_memory_with(&memory), true);
+            let mut state = ready().with_xbox_decode(true);
+            let mut bridge = Bridge::default();
+            let report = state.run(1, &[Command::Build(build)], &mut bridge, &lanes);
+            assert_eq!(report.builds, 1, "{flags:#x}");
+            let geometries = match &bridge.encodes[0][0] {
+                Op::BuildBlas { geometries, .. } | Op::RefitBlas { geometries, .. } => geometries,
+                _ => panic!(),
+            };
+            let set = lanes.asked.borrow()[0].clone();
+            match from {
+                // `UIB & !3` holds no stream: refused, kept empty (its read set unknown).
+                None => assert_eq!((geometries[0].triangle_count, set), (0, None)),
+                Some(ib) => {
+                    let set = set.expect("known");
+                    assert_eq!((geometries[0].triangle_count, geometries[0].index_va), (2, ib));
+                    let at = geometries[0].xbox.staged_index.unwrap();
+                    let indices: Vec<u8> = [2u16, 1, 0, 3, 2, 1].iter().flat_map(|i| i.to_le_bytes()).collect();
+                    assert_eq!(bridge.uploads.iter().find(|(o, _)| *o == at).unwrap().1, indices);
+                    assert_eq!(set.tables[0], Bytes { start: ib, end: ib + 28 });
+                }
+            }
+        }
+        let desc = |update| {
+            let g = Geometry { flags: 1, shape: Shape::Triangles(t) };
+            let (d, _) = GeometryDesc::classify_xbox(&g, false, rt::TypelessIndex::from_env(), true);
+            crate::rt_xbox_decode::for_build(d, &g, update).index_va
+        };
+        assert_eq!((desc(false), desc(true)), (UIB & !3, UIB));
+        let typed = Geometry { flags: 1, shape: Shape::Triangles(Triangles { index_format: dxgi::R16_UINT, index_va: UIB, ..t }) };
+        let (d, _) = GeometryDesc::classify_xbox(&typed, false, rt::TypelessIndex::from_env(), true);
+        assert_eq!(crate::rt_xbox_decode::for_build(d, &typed, true), d, "only format 53");
     }
 
     fn xbox_memory_with(memory: &Memory) -> Memory {
@@ -5292,4 +5928,169 @@ mod tests {
         assert_eq!((memory.agains.get(), report.regens), (0, 0));
     }
 
+    /// Per run, by level: bottom-level builds and refits with their
+    /// triangles (the empty box geometry has none), top-level builds and
+    /// refits with the refit ones' instances.
+    #[test]
+    fn as_ops_count_builds_and_refits_by_level() {
+        let mut memory = Memory::default();
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let mut state = ready().with_fast_as(FastAs::Strict).with_fast_trace(FastTrace(true));
+        let mut bridge = Bridge::default();
+        memory.0.insert(TABLE, instance_table(&[A, B]));
+        let r = state.run(1, &[bottom(A, allow), bottom(B, allow), top(T, TABLE, 2)], &mut bridge, &memory);
+        assert_eq!(
+            r.as_ops,
+            AsOps { blas_builds: 2, blas_build_tris: 4, tlas_builds: 1, ..AsOps::default() }
+        );
+        let mut moved = instance_table(&[A, B]);
+        moved[12..16].copy_from_slice(&3.0f32.to_le_bytes());
+        memory.0.insert(TABLE, moved);
+        state.begin_frame();
+        let r = state.run(2, &[top(T, TABLE, 2)], &mut bridge, &memory);
+        assert_eq!(r.as_ops, AsOps { tlas_refits: 1, tlas_refit_inst: 2, ..AsOps::default() });
+        state.begin_frame();
+        let r = state.run(3, &[bottom(A, update)], &mut bridge, &memory);
+        assert_eq!(
+            r.as_ops,
+            AsOps { blas_refits: 1, blas_refit_tris: 2, refit_src_pre3d: 1, refit_chain_max: 1, ..AsOps::default() }
+        );
+        assert_eq!((r.builds, r.refits), (0, 1));
+    }
+
+    /// An update given as a build counts why: no source, a source made
+    /// without `Refit`, another shape, `VICTORY_RT_REFIT_AS_REBUILD`.
+    #[test]
+    fn as_ops_count_why_an_update_is_a_build() {
+        use crate::rt_xbox_decode::RefitAsRebuild;
+        let mem = Memory::default();
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let mut bridge = Bridge::default();
+        let mut built = |state: &mut RtState, c: Command| {
+            state.begin_frame();
+            let r = state.run(1, &[c], &mut bridge, &mem);
+            assert_eq!((r.as_ops.blas_builds, r.as_ops.blas_refits), (1, 0), "{r:?}");
+            r.as_ops
+        };
+        let mut state = ready();
+        let ops = built(&mut state, bottom(A, update));
+        assert_eq!(ops.upd_built_nosrc, 1);
+        let ops = built(&mut state, bottom(B, 0));
+        assert_eq!((ops.upd_built_nosrc, ops.upd_built_norefit), (0, 0), "not an update");
+        let ops = built(&mut state, bottom(B, update));
+        assert_eq!(ops.upd_built_norefit, 1);
+        let Command::Build(mut other) = bottom_of(A, &[v31_typed()]) else { unreachable!() };
+        other.flags = update;
+        let ops = built(&mut state, Command::Build(other));
+        assert_eq!(ops.upd_built_shape, 1);
+        let mut state = ready().with_refit_as_rebuild(RefitAsRebuild::All);
+        built(&mut state, bottom(A, allow));
+        let ops = built(&mut state, bottom(A, update));
+        assert_eq!((ops.upd_built_policy, ops.upd_built_nosrc, ops.refit_src_pre3d), (1, 0, 1), "a source to refit, built by the lever");
+    }
+
+    /// The chain and its build travel with the structure: an update not in
+    /// place (A -> B) carries A's build frame, pre-3D mark and refits to
+    /// B; a build starts a new chain; under the probe B's refits compare
+    /// with A's build box, so a blow-up shows at B too.
+    #[test]
+    fn build_note_carries_to_an_update_not_in_place() {
+        let vertices = |x: f32| -> Vec<u8> {
+            [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, x, x].iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+        let vf6 = Triangles { vertex_count: 4, ..v31_typed() };
+        let with = |flags: u32, source: u64, dest: u64| {
+            let Command::Build(mut build) = bottom_of(dest, &[vf6]) else { unreachable!() };
+            build.flags = flags;
+            build.source = source;
+            Command::Build(build)
+        };
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let mut memory = Memory::default();
+        memory.0.insert(RVB, vertices(1.0));
+        memory.0.insert(RIB, v31_u16s(&[0, 1, 3]));
+        let mut state = ready().with_probe(true);
+        let mut bridge = Bridge::default();
+        let mut run = |state: &mut RtState, frame: u64, in_3d: bool, c: Command, memory: &Memory| {
+            state.set_plan(frame, in_3d);
+            state.run(frame, &[c], &mut bridge, memory).as_ops
+        };
+        run(&mut state, 10, false, with(allow, 0, A), &memory);
+        let note = |state: &RtState, va: u64| state.registry.bottom(va).expect("built").note.clone();
+        assert_eq!((note(&state, A).refits, note(&state, A).frame, note(&state, A).pre3d), (0, 10, true));
+        assert_eq!(note(&state, A).boxes.len(), 1);
+        run(&mut state, 11, true, with(update, 0, A), &memory);
+        // A -> B, the vertices ten times as far: a blow-up against A's build.
+        memory.0.insert(RVB, vertices(10.0));
+        let ops = run(&mut state, 12, true, with(update, A, B), &memory);
+        assert_eq!((ops.blas_refits, ops.refit_src_pre3d, ops.refit_blown, ops.refit_chain_max), (1, 1, 1, 2));
+        assert!(ops.refit_ratio_max >= 900, "{}", ops.refit_ratio_max);
+        let b = note(&state, B);
+        assert_eq!((b.refits, b.frame, b.pre3d, b.boxes.clone()), (2, 10, true, note(&state, A).boxes));
+        assert_eq!(u64::from(b.ratio), ops.refit_ratio_max);
+        assert_eq!(note(&state, A).refits, 1, "A as it was");
+        // B in place: still A's build to compare with.
+        let ops = run(&mut state, 13, true, with(update, 0, B), &memory);
+        assert_eq!((ops.refit_blown, ops.refit_chain_max, note(&state, B).refits), (1, 3, 3));
+        // A build at B: a new chain from this frame, after 3D.
+        let ops = run(&mut state, 14, true, with(allow, 0, B), &memory);
+        assert_eq!(ops.blas_builds, 1);
+        let b = note(&state, B);
+        assert_eq!((b.refits, b.frame, b.pre3d, b.ratio), (0, 14, false, 0));
+        let ops = run(&mut state, 15, true, with(update, 0, B), &memory);
+        assert_eq!((ops.refit_src_pre3d, ops.refit_blown, ops.refit_ratio_max), (0, 0, 100));
+        // Off: no boxes kept, no growth measured; the chain still counts.
+        let mut state = ready();
+        run(&mut state, 1, true, with(allow, 0, A), &memory);
+        assert!(note(&state, A).boxes.is_empty());
+        let ops = run(&mut state, 2, true, with(update, 0, A), &memory);
+        assert_eq!((ops.refit_blown, ops.refit_ratio_max, ops.refit_chain_max), (0, 0, 1));
+    }
+
+    /// Under the probe: a build of a single-point box is `flat`, one that
+    /// kept poisoned vertices `poison`; the updates of either count it.
+    #[test]
+    fn refit_of_a_flat_or_poisoned_build_counts() {
+        let vertices = |p: [f32; 3]| -> Vec<u8> { [p, p, p, p].iter().flatten().flat_map(|f| f.to_le_bytes()).collect() };
+        let vf6 = Triangles { vertex_count: 4, ..v31_typed() };
+        let with = |flags: u32| {
+            let Command::Build(mut build) = bottom_of(A, &[vf6]) else { unreachable!() };
+            build.flags = flags;
+            Command::Build(build)
+        };
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        for (p, flat, poison) in [([2.0, 2.0, 2.0], 1, 0), ([f32::NAN, 0.0, 0.0], 0, 1)] {
+            let mut memory = Memory::default();
+            memory.0.insert(RVB, vertices(p));
+            memory.0.insert(RIB, v31_u16s(&[0, 1, 3]));
+            let mut state = ready().with_probe(true);
+            let mut bridge = Bridge::default();
+            state.run(1, &[with(allow)], &mut bridge, &memory);
+            let ops = state.run(2, &[with(update)], &mut bridge, &memory).as_ops;
+            assert_eq!((ops.refit_src_flat, ops.refit_src_poison, ops.blas_refits), (flat, poison, 1), "{p:?}");
+        }
+    }
+
+    /// `rt_refit_chain_ge64`: each refit whose chain reached 64.
+    #[test]
+    fn long_refit_chains_count() {
+        let mem = Memory::default();
+        let allow = build_flags::ALLOW_UPDATE;
+        let update = allow | build_flags::PERFORM_UPDATE;
+        let mut state = ready();
+        let mut bridge = Bridge::default();
+        state.run(1, &[bottom(A, allow)], &mut bridge, &mem);
+        let mut long = 0;
+        for k in 1..=u64::from(LONG_CHAIN) + 1 {
+            state.begin_frame();
+            let ops = state.run(1 + k, &[bottom(A, update)], &mut bridge, &mem).as_ops;
+            assert_eq!(ops.refit_chain_max, k);
+            long += ops.refit_chain_ge64;
+        }
+        assert_eq!(long, 2);
+    }
 }

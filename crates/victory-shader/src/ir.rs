@@ -15,7 +15,7 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
@@ -739,12 +739,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy = HashMap::new();
+    let mut copy = FxHashMap::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live = HashSet::new();
-    let idle = |inst: &Inst, live: &HashSet<Value>| {
+    let mut live = FxHashSet::default();
+    let idle = |inst: &Inst, live: &FxHashSet<Value>| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -791,7 +791,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
         copy_through_phis(p, &mut copy);
     }
     let root = |v| if deep { scalar_copy_root(&copy, v) } else { v };
-    let scalar_tests: HashSet<_> = if loops_kept {
+    let scalar_tests: FxHashSet<_> = if loops_kept {
         p.blocks
             .iter()
             .flat_map(|b| &b.insts)
@@ -800,7 +800,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
             .filter_map(|&(reg, value)| (reg == Reg::Scc).then_some(value))
             .collect()
     } else {
-        HashSet::new()
+        FxHashSet::default()
     };
     let has_scalar_loop = |inside: &[bool]| {
         (0..n).filter(|&x| inside[x]).any(|x| {
@@ -930,7 +930,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
                 Exit::End | Exit::Indirect => (false, Vec::new()),
             }
         };
-        let mut seen: HashSet<State> = HashSet::new();
+        let mut seen: FxHashSet<State> = FxHashSet::default();
         let mut work = vec![(first, b, facts)];
         // Keep the skip if the analysis cannot finish within its budget.
         let mut budget = 20_000u32;
@@ -938,7 +938,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
             if !seen.insert(start.clone()) {
                 continue;
             }
-            let mut chain = HashSet::from([start.clone()]);
+            let mut chain = FxHashSet::from_iter([start.clone()]);
             let mut at = start;
             loop {
                 budget -= 1;
@@ -1056,14 +1056,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
-fn scalar_copy_root(copy: &HashMap<Value, Value>, mut value: Value) -> Value {
+fn scalar_copy_root(copy: &FxHashMap<Value, Value>, mut value: Value) -> Value {
     while let Some(&source) = copy.get(&value) {
         value = source;
     }
     value
 }
 
-fn copy_through_phis(p: &Program, copy: &mut HashMap<Value, Value>) {
+fn copy_through_phis(p: &Program, copy: &mut FxHashMap<Value, Value>) {
     let mut changed = true;
     while changed {
         changed = false;
@@ -1360,6 +1360,53 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         }
     }
     None
+}
+
+/// The users of each value of a program, found in one pass over it: the
+/// analyses that follow a value to its readers look them up here instead of
+/// scanning the whole program per value.
+#[derive(Default)]
+pub(crate) struct Users {
+    /// The phis (block, index in its phis) that take the value, each once.
+    phis: FxHashMap<Value, Vec<(usize, usize)>>,
+    /// The instructions (block, index) that read the value, each once, in
+    /// program order.
+    insts: FxHashMap<Value, Vec<(usize, usize)>>,
+}
+
+impl Users {
+    pub fn new(p: &Program) -> Self {
+        let mut users = Self::default();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (k, phi) in block.phis.iter().enumerate() {
+                for &a in &phi.args {
+                    let at = users.phis.entry(a).or_default();
+                    if at.last() != Some(&(b, k)) {
+                        at.push((b, k));
+                    }
+                }
+            }
+            for (k, i) in block.insts.iter().enumerate() {
+                for r in &i.reads {
+                    let at = users.insts.entry(r.1).or_default();
+                    if at.last() != Some(&(b, k)) {
+                        at.push((b, k));
+                    }
+                }
+            }
+        }
+        users
+    }
+
+    /// The phis that take `v`.
+    pub fn phis_of(&self, v: Value) -> &[(usize, usize)] {
+        self.phis.get(&v).map_or(&[], Vec::as_slice)
+    }
+
+    /// The instructions that read `v`.
+    pub fn insts_of(&self, v: Value) -> &[(usize, usize)] {
+        self.insts.get(&v).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The registers some path from a block's entry reads before writing.
@@ -1867,6 +1914,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "ir_random_tests.rs"]
+pub(crate) mod random;
 
 #[cfg(test)]
 mod tests {

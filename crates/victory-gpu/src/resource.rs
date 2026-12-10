@@ -1974,6 +1974,14 @@ pub(crate) fn texture_observation_id(this: This) -> u64 {
     if this.is_null() { 0 } else { resource(this).texture_observation_id }
 }
 
+#[cfg(windows)]
+pub(crate) fn texture_simultaneous_access(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    (resource(this).desc.flags as i32) & crate::backend::metal_map::d3d12_resource_flag::ALLOW_SIMULTANEOUS_ACCESS != 0
+}
+
 /// How the title backs a resource, for the texture class census
 /// (`metal_texture_classes`): 0 committed, 1 placed in a heap, 2 memory the
 /// title mapped itself, 3 no resource.
@@ -2006,6 +2014,75 @@ pub(crate) fn texture_writeback_backing(this: This) -> std::sync::Arc<crate::bac
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_buffer(this: This) -> bool {
     !this.is_null() && resource(this).desc.dimension == BUFFER
+}
+
+/// Memory/heap classification of a D3D12 buffer resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum BufferMemoryKind {
+    #[default]
+    Unknown,
+    /// `D3D12_HEAP_TYPE_DEFAULT` committed buffer.
+    Default,
+    /// `D3D12_HEAP_TYPE_DEFAULT` placed buffer.
+    Placed,
+    /// Title-mapped address buffer (`CreateResourceFromAddress`).
+    Address,
+    /// `D3D12_HEAP_TYPE_UPLOAD` (CPU-written).
+    Upload,
+    /// `D3D12_HEAP_TYPE_READBACK` (CPU-readable).
+    Readback,
+    /// `D3D12_HEAP_TYPE_CUSTOM`.
+    Custom,
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+    GpuUpload,
+}
+
+impl BufferMemoryKind {
+    /// Short label for `[vm-barrier-access]` logs.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Default => "default",
+            Self::Placed => "placed",
+            Self::Address => "address",
+            Self::Upload => "upload",
+            Self::Readback => "readback",
+            Self::Custom => "custom",
+            Self::GpuUpload => "gpu_upload",
+        }
+    }
+
+    /// Whether the game's CPU may write this heap type (E12 Part B leaves such
+    /// arguments on their own path). `GPU_UPLOAD` is CPU-written by definition; a
+    /// custom heap may have write-back CPU pages, so it counts too.
+    #[inline]
+    pub(crate) const fn is_cpu_written(self) -> bool {
+        matches!(self, Self::Upload | Self::Readback | Self::Custom | Self::GpuUpload)
+    }
+}
+
+/// Classifies a buffer resource's heap/backing memory kind.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn buffer_memory_kind(this: This) -> BufferMemoryKind {
+    if this.is_null() {
+        return BufferMemoryKind::Unknown;
+    }
+    let r = resource(this);
+    if r.desc.dimension != BUFFER {
+        return BufferMemoryKind::Unknown;
+    }
+    match r.heap.kind {
+        2 => BufferMemoryKind::Upload,
+        3 => BufferMemoryKind::Readback,
+        4 => BufferMemoryKind::Custom,
+        5 => BufferMemoryKind::GpuUpload,
+        1 => match r.backing {
+            Backing::Committed(_) => BufferMemoryKind::Default,
+            Backing::Placed { .. } => BufferMemoryKind::Placed,
+            Backing::Address(_) => BufferMemoryKind::Address,
+        },
+        _ => BufferMemoryKind::Unknown,
+    }
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -2132,6 +2209,12 @@ impl Drop for Resource {
             crate::backend::metal::texture_released(std::ptr::from_ref::<Resource>(self) as usize);
             // The cache release may have waited for a sweep that just began observing.
             crate::backend::metal_tex_observation::release_resource(self.texture_observation_id);
+            if crate::backend::metal_state_contract::enabled() {
+                crate::backend::metal_state_contract::forget(self.texture_observation_id);
+            }
+            if crate::backend::metal_deps_census::enabled() {
+                crate::backend::metal_deps_census::forget(self.texture_observation_id);
+            }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;

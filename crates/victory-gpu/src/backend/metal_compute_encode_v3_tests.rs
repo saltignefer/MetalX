@@ -375,6 +375,7 @@ fn translated_cached_root_layout_matches_uncached() {
         #[cfg(windows)]
         exact_image_refs: None,
         root_layout: OnceLock::new(),
+        msc_bounds: false,
     };
 
     let first = translated.cached_root_layout();
